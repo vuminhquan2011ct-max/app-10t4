@@ -1,19 +1,17 @@
 /**
- * Supabase Edge Function: `auth-gateway` (`P0-1` & `P0-2` Server-Side Auth Gateway).
+ * Supabase Edge Function: `auth-gateway` (`P0-1` & `P0-2` Active-Defense Auth Gateway).
  *
  * Security model:
- * - Authenticates strictly against `private.account_credentials` and
- *   `private.teacher_invite_codes` using `SUPABASE_SERVICE_ROLE_KEY`.
- * - Verifies PBKDF2-SHA256 hashes (and transparently upgrades legacy SHA-256
- *   hashes to PBKDF2-SHA256 `100_000` iterations on successful login).
- * - Enforces server-side brute-force login lockout per LoginID + IP.
- * - Mints genuine signed Supabase Auth JWTs (`access_token` + `refresh_token`)
- *   via Admin `generateLink` + `verifyOtp` without overwriting OAuth passwords.
- *
- * Supported POST actions:
- * 1. `{ action: 'verify_teacher_invite', code: string }`
- * 2. `{ action: 'login_by_id', loginId: string, password: string }`
- * 3. `{ action: 'register', role: 'student' | 'teacher', loginId: string, password: string, fullName: string, email?: string, teacherInviteCode?: string }`
+ * - Checks active IP bans (`private.security_bans`) first on every request (`403 banned`).
+ * - Persistent DB lockouts (`private.security_lockouts`) across ALL 3 actions:
+ *   1. `verify_teacher_invite`: >= 5 failed probes per IP -> automatic 24h IP ban + `critical` log.
+ *   2. `login_by_id`: persistent DB lockout (`15s -> 30s -> 60s -> 300s`), auto-ban IP on >= 10
+ *      cumulative IP failures, checks `public.profiles.status !== 'blocked'` before minting JWT,
+ *      transparently upgrades legacy SHA-256 hashes to PBKDF2-SHA256 (`100_000` iters).
+ *   3. `register`: >= 5 registrations per 15min per IP -> automatic 24h IP ban + `critical` log;
+ *      requires valid server-side `private.teacher_invite_codes` for teacher accounts.
+ * - Mints genuine signed Supabase Auth JWTs (`access_token` + `refresh_token`) via Admin
+ *   `generateLink` + `verifyOtp` without overwriting OAuth passwords.
  */
 
 import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2';
@@ -24,9 +22,25 @@ import {
   rejectDisallowedOrigin,
 } from '../_shared/cors.ts';
 import { hashPasswordV2, sha256Hex, verifyPasswordHash } from '../_shared/crypto.ts';
+import {
+  banEntity,
+  checkActiveBan,
+  clearDbLockout,
+  extractTrustedClientIp,
+  hashClientIp,
+  readDbLockout,
+  recordSecurityEvent,
+  writeDbLockout,
+} from '../_shared/security-defense.ts';
 
 const LOGIN_MAX_ATTEMPTS = 5;
+const LOGIN_IP_AUTOBAN_THRESHOLD = 10;
 const LOGIN_BACKOFF_MS = [15_000, 30_000, 60_000, 300_000] as const;
+
+const INVITE_PROBE_AUTOBAN_THRESHOLD = 5;
+const REGISTER_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const REGISTER_MAX_PER_WINDOW = 5;
+
 const MIN_REGISTER_PASSWORD_LENGTH = 6;
 const LOGIN_ID_REGEX = /^[A-Z0-9_-]{1,24}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -55,14 +69,6 @@ type TeacherInviteRow = {
   revoked: boolean;
 };
 
-type LoginLockState = {
-  failedAttempts: number;
-  lockoutCount: number;
-  lockedUntilMs: number;
-};
-
-const loginLocks = new Map<string, LoginLockState>();
-
 function normalizeLoginId(raw: string): string {
   return raw.trim().replace(/\s+/g, '').toUpperCase();
 }
@@ -74,14 +80,6 @@ function normalizeEmail(raw: string): string {
 function syntheticEmailForAccount(loginIdKey: string): string {
   const safe = loginIdKey.toLowerCase().replace(/[^a-z0-9._-]/g, '-');
   return `${safe}@accounts.class10t4.local`;
-}
-
-function extractClientIp(req: Request): string {
-  const cfIp = req.headers.get('cf-connecting-ip')?.trim();
-  if (cfIp) return cfIp;
-  const xff = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
-  if (xff) return xff;
-  return req.headers.get('x-real-ip')?.trim() || 'unknown-ip';
 }
 
 async function checkTeacherInvite(
@@ -121,7 +119,7 @@ async function checkTeacherInvite(
   }
 
   if (consume) {
-    // Atomic CAS guard on `used_count` prevents two concurrent registrations exceeding `max_uses`.
+    // Atomic CAS guard on `used_count` prevents concurrent registrations exceeding `max_uses`.
     const { data: consumed, error: updErr } = await privateClient
       .from('teacher_invite_codes')
       .update({ used_count: invite.used_count + 1 })
@@ -178,7 +176,8 @@ async function ensureAuthUserAndMintSession(params: {
 }): Promise<{ access_token: string; refresh_token: string; authUserId: string }> {
   const { adminClient, anonClient, privateClient, account } = params;
   let authUserId = account.auth_user_id;
-  let authEmail = account.email?.trim().toLowerCase() || syntheticEmailForAccount(account.login_id_key);
+  let authEmail =
+    account.email?.trim().toLowerCase() || syntheticEmailForAccount(account.login_id_key);
 
   if (authUserId) {
     const { data: existingAuth } = await adminClient.auth.admin.getUserById(authUserId);
@@ -223,21 +222,29 @@ async function ensureAuthUserAndMintSession(params: {
       .eq('account_id', account.account_id);
   }
 
-  // Ensure matching approved row exists in `public.profiles` so RLS policies recognize this user immediately.
-  const profileRole = account.kind === 'student' ? 'student' : 'teacher';
-  await adminClient
+  // Ensure matching approved row exists in `public.profiles` (without overwriting a 'blocked' profile!).
+  const { data: existingProf } = await adminClient
     .from('profiles')
-    .upsert(
-      {
-        id: authUserId,
-        email: authEmail,
-        display_name: account.display_name,
-        role: profileRole,
-        status: 'approved',
-        student_id: account.kind === 'student' ? account.account_id : null,
-      },
-      { onConflict: 'id' },
-    );
+    .select('status')
+    .eq('id', authUserId)
+    .maybeSingle<{ status?: string | null }>();
+
+  if (existingProf?.status === 'blocked' || existingProf?.status === 'rejected') {
+    throw new Error('ACCOUNT_BLOCKED');
+  }
+
+  const profileRole = account.kind === 'student' ? 'student' : 'teacher';
+  await adminClient.from('profiles').upsert(
+    {
+      id: authUserId,
+      email: authEmail,
+      display_name: account.display_name,
+      role: profileRole,
+      status: 'approved',
+      student_id: account.kind === 'student' ? account.account_id : null,
+    },
+    { onConflict: 'id' },
+  );
 
   // Mint real signed Supabase JWTs without mutating/sending any password or email.
   const { data: linkData, error: linkErr } = await adminClient.auth.admin.generateLink({
@@ -281,6 +288,64 @@ function buildPublicProfile(row: CredentialRow, authUserId: string) {
   };
 }
 
+async function recordFailedInviteProbe(
+  privateClient: SupabaseClient,
+  ipHash: string,
+  ipBanKey: string,
+  endpointAction: string,
+): Promise<{ banned: boolean; bannedUntilMs: number | null }> {
+  const inviteLockKey = `invite_ip:${ipHash}`;
+  const nowMs = Date.now();
+  const prev = await readDbLockout(privateClient, inviteLockKey);
+  const nextAttempts = prev.failedAttempts + 1;
+
+  await recordSecurityEvent(privateClient, {
+    severity: 'warn',
+    eventType: 'teacher_invite_probe_failed',
+    endpoint: 'auth-gateway',
+    ipHash,
+    detail: { action: endpointAction, attempts: nextAttempts },
+  });
+
+  if (nextAttempts >= INVITE_PROBE_AUTOBAN_THRESHOLD) {
+    const ban = await banEntity(privateClient, {
+      banKey: ipBanKey,
+      banType: 'ip',
+      reason: `teacher_invite_bruteforce (${nextAttempts} failed probes)`,
+    });
+    await Promise.all([
+      writeDbLockout(privateClient, inviteLockKey, {
+        failedAttempts: nextAttempts,
+        lockoutCount: prev.lockoutCount + 1,
+        lockedUntilMs: ban.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000,
+        updatedAtMs: nowMs,
+      }),
+      recordSecurityEvent(privateClient, {
+        severity: 'critical',
+        eventType: 'teacher_invite_ip_autobanned',
+        endpoint: 'auth-gateway',
+        ipHash,
+        detail: {
+          action: endpointAction,
+          attempts: nextAttempts,
+          bannedUntilMs: ban.bannedUntilMs,
+          strikeCount: ban.strikeCount,
+        },
+      }),
+    ]);
+    return { banned: true, bannedUntilMs: ban.bannedUntilMs };
+  }
+
+  await writeDbLockout(privateClient, inviteLockKey, {
+    failedAttempts: nextAttempts,
+    lockoutCount: prev.lockoutCount,
+    lockedUntilMs: 0,
+    updatedAtMs: nowMs,
+  });
+
+  return { banned: false, bannedUntilMs: null };
+}
+
 Deno.serve(async (req: Request) => {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
@@ -304,6 +369,39 @@ Deno.serve(async (req: Request) => {
     });
   }
 
+  const adminClient = createClient(supabaseUrl, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  const privateClient = createClient(supabaseUrl, serviceRoleKey, {
+    db: { schema: 'private' },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  const anonClient = createClient(supabaseUrl, anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+  // 1. Check active IP ban on every incoming auth-gateway request
+  const clientIp = extractTrustedClientIp(req);
+  const ipHash = await hashClientIp(clientIp);
+  const ipBanKey = `ip:${ipHash}`;
+
+  const activeIpBan = await checkActiveBan(privateClient, [ipBanKey]);
+  if (activeIpBan.banned) {
+    await recordSecurityEvent(privateClient, {
+      severity: 'warn',
+      eventType: 'auth_gateway_banned_attempt',
+      endpoint: 'auth-gateway',
+      ipHash,
+      detail: { reason: activeIpBan.reason, bannedUntilMs: activeIpBan.bannedUntilMs },
+    });
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'banned',
+      bannedUntilMs: activeIpBan.bannedUntilMs,
+      message: 'Địa chỉ truy cập đang tạm bị khóa do vi phạm bảo mật.',
+    });
+  }
+
   let body: Record<string, unknown>;
   try {
     const parsed = await req.json();
@@ -317,24 +415,28 @@ Deno.serve(async (req: Request) => {
 
   const action = typeof body.action === 'string' ? body.action.trim() : '';
 
-  const adminClient = createClient(supabaseUrl, serviceRoleKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-  const privateClient = createClient(supabaseUrl, serviceRoleKey, {
-    db: { schema: 'private' },
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-  const anonClient = createClient(supabaseUrl, anonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-
   /* ---------- Action 1: verify_teacher_invite ---------- */
   if (action === 'verify_teacher_invite') {
     const code = typeof body.code === 'string' ? body.code : '';
     const res = await checkTeacherInvite(privateClient, code, false);
     if (!res.ok) {
+      const probe = await recordFailedInviteProbe(
+        privateClient,
+        ipHash,
+        ipBanKey,
+        'verify_teacher_invite',
+      );
+      if (probe.banned) {
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          error: 'banned',
+          bannedUntilMs: probe.bannedUntilMs,
+          reason: 'Phát hiện dò mã mời giáo viên. Địa chỉ truy cập đã bị khóa 24 giờ.',
+        });
+      }
       return jsonCorsResponse(req, 200, { ok: false, reason: res.reason });
     }
+    await clearDbLockout(privateClient, `invite_ip:${ipHash}`);
     return jsonCorsResponse(req, 200, { ok: true, role: res.role });
   }
 
@@ -353,19 +455,29 @@ Deno.serve(async (req: Request) => {
 
     const isEmailLookup = rawLoginId.includes('@');
     const lookupKey = isEmailLookup ? normalizeEmail(rawLoginId) : normalizeLoginId(rawLoginId);
-    const lockKey = await sha256Hex(`login:${extractClientIp(req)}:${lookupKey}`);
+    const loginLockKey = `login:${await sha256Hex(`${ipHash}:${lookupKey}`)}`;
+    const ipLoginLockKey = `login_ip:${ipHash}`;
     const nowMs = Date.now();
-    const lockState = loginLocks.get(lockKey);
 
-    if (lockState && lockState.lockedUntilMs > nowMs) {
-      const retrySec = Math.max(1, Math.ceil((lockState.lockedUntilMs - nowMs) / 1000));
+    const [lockState, ipLoginState] = await Promise.all([
+      readDbLockout(privateClient, loginLockKey),
+      readDbLockout(privateClient, ipLoginLockKey),
+    ]);
+
+    const activeLockUntil = Math.max(
+      lockState.lockedUntilMs > nowMs ? lockState.lockedUntilMs : 0,
+      ipLoginState.lockedUntilMs > nowMs ? ipLoginState.lockedUntilMs : 0,
+    );
+
+    if (activeLockUntil > nowMs) {
+      const retrySec = Math.max(1, Math.ceil((activeLockUntil - nowMs) / 1000));
       return jsonCorsResponse(
         req,
         429,
         {
           ok: false,
           error: 'locked',
-          lockedUntilMs: lockState.lockedUntilMs,
+          lockedUntilMs: activeLockUntil,
           message: `Bạn đã nhập sai quá nhiều lần. Vui lòng thử lại sau ${retrySec} giây.`,
         },
         { 'Retry-After': String(retrySec) },
@@ -394,20 +506,79 @@ Deno.serve(async (req: Request) => {
       : { ok: false, needsRehash: false };
 
     if (!account || !verify.ok) {
-      const prev =
-        lockState && lockState.lockedUntilMs > 0 && lockState.lockedUntilMs <= nowMs
-          ? { failedAttempts: 0, lockoutCount: lockState.lockoutCount, lockedUntilMs: 0 }
-          : (lockState ?? { failedAttempts: 0, lockoutCount: 0, lockedUntilMs: 0 });
-      const nextAttempts = prev.failedAttempts + 1;
+      const baseAttempts =
+        lockState.lockedUntilMs > 0 && lockState.lockedUntilMs <= nowMs
+          ? 0
+          : lockState.failedAttempts;
+      const nextAttempts = baseAttempts + 1;
+      const nextIpTotal = ipLoginState.failedAttempts + 1;
+
+      await recordSecurityEvent(privateClient, {
+        severity: 'warn',
+        eventType: 'login_failed',
+        endpoint: 'auth-gateway',
+        ipHash,
+        loginId: lookupKey,
+        detail: { attempts: nextAttempts, ipTotalFailures: nextIpTotal },
+      });
+
+      // Auto-ban IP on >= 10 cumulative login failures (credential stuffing protection)
+      if (nextIpTotal >= LOGIN_IP_AUTOBAN_THRESHOLD) {
+        const ban = await banEntity(privateClient, {
+          banKey: ipBanKey,
+          banType: 'ip',
+          reason: `login_bruteforce (${nextIpTotal} failed attempts)`,
+        });
+        await Promise.all([
+          writeDbLockout(privateClient, ipLoginLockKey, {
+            failedAttempts: nextIpTotal,
+            lockoutCount: ipLoginState.lockoutCount + 1,
+            lockedUntilMs: ban.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000,
+            updatedAtMs: nowMs,
+          }),
+          recordSecurityEvent(privateClient, {
+            severity: 'critical',
+            eventType: 'login_ip_autobanned',
+            endpoint: 'auth-gateway',
+            ipHash,
+            loginId: lookupKey,
+            detail: { ipTotalFailures: nextIpTotal, bannedUntilMs: ban.bannedUntilMs },
+          }),
+        ]);
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          error: 'banned',
+          bannedUntilMs: ban.bannedUntilMs,
+          message: 'Phát hiện đăng nhập sai liên tục. Địa chỉ truy cập đã bị khóa 24 giờ.',
+        });
+      }
+
+      await writeDbLockout(privateClient, ipLoginLockKey, {
+        failedAttempts: nextIpTotal,
+        lockoutCount: ipLoginState.lockoutCount,
+        lockedUntilMs: 0,
+        updatedAtMs: nowMs,
+      });
 
       if (nextAttempts >= LOGIN_MAX_ATTEMPTS) {
-        const idx = Math.min(prev.lockoutCount, LOGIN_BACKOFF_MS.length - 1);
+        const idx = Math.min(lockState.lockoutCount, LOGIN_BACKOFF_MS.length - 1);
         const lockedUntilMs = nowMs + LOGIN_BACKOFF_MS[idx];
-        loginLocks.set(lockKey, {
-          failedAttempts: nextAttempts,
-          lockoutCount: prev.lockoutCount + 1,
-          lockedUntilMs,
-        });
+        await Promise.all([
+          writeDbLockout(privateClient, loginLockKey, {
+            failedAttempts: nextAttempts,
+            lockoutCount: lockState.lockoutCount + 1,
+            lockedUntilMs,
+            updatedAtMs: nowMs,
+          }),
+          recordSecurityEvent(privateClient, {
+            severity: 'critical',
+            eventType: 'login_lockout',
+            endpoint: 'auth-gateway',
+            ipHash,
+            loginId: lookupKey,
+            detail: { attempts: nextAttempts, lockedUntilMs },
+          }),
+        ]);
         return jsonCorsResponse(req, 401, {
           ok: false,
           error: 'invalid_credentials',
@@ -417,10 +588,11 @@ Deno.serve(async (req: Request) => {
         });
       }
 
-      loginLocks.set(lockKey, {
+      await writeDbLockout(privateClient, loginLockKey, {
         failedAttempts: nextAttempts,
-        lockoutCount: prev.lockoutCount,
+        lockoutCount: lockState.lockoutCount,
         lockedUntilMs: 0,
+        updatedAtMs: nowMs,
       });
       return jsonCorsResponse(req, 401, {
         ok: false,
@@ -430,8 +602,47 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // Success -> clear lockout & transparently upgrade legacy SHA-256 hashes to PBKDF2-SHA256!
-    loginLocks.delete(lockKey);
+    // Check active user ban & `public.profiles.status === 'blocked'` BEFORE minting session!
+    if (account.auth_user_id) {
+      const [userBan, profRes] = await Promise.all([
+        checkActiveBan(privateClient, [`user:${account.auth_user_id}`]),
+        adminClient
+          .from('profiles')
+          .select('status')
+          .eq('id', account.auth_user_id)
+          .maybeSingle<{ status?: string | null }>(),
+      ]);
+
+      if (
+        userBan.banned ||
+        profRes.data?.status === 'blocked' ||
+        profRes.data?.status === 'rejected'
+      ) {
+        await recordSecurityEvent(privateClient, {
+          severity: 'critical',
+          eventType: 'blocked_account_login_attempt',
+          endpoint: 'auth-gateway',
+          ipHash,
+          userId: account.auth_user_id,
+          loginId: account.login_id,
+          detail: {
+            profileStatus: profRes.data?.status ?? null,
+            userBanned: userBan.banned,
+          },
+        });
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          error: 'account_blocked',
+          message: 'Tài khoản đã bị khóa do vi phạm bảo mật.',
+        });
+      }
+    }
+
+    // Success -> clear lockouts & transparently upgrade legacy SHA-256 hashes to PBKDF2-SHA256!
+    await Promise.all([
+      clearDbLockout(privateClient, loginLockKey),
+      clearDbLockout(privateClient, ipLoginLockKey),
+    ]);
 
     if (verify.needsRehash) {
       try {
@@ -441,7 +652,7 @@ Deno.serve(async (req: Request) => {
           .update({ password_hash: upgradedHash, updated_at: new Date().toISOString() })
           .eq('account_id', account.account_id);
       } catch {
-        // Non-fatal: login still succeeds and will retry upgrade on next sign-in.
+        // Non-fatal: login still succeeds and retries upgrade on next sign-in.
       }
     }
 
@@ -461,6 +672,21 @@ Deno.serve(async (req: Request) => {
         profile: buildPublicProfile(account, minted.authUserId),
       });
     } catch (err) {
+      if (err instanceof Error && err.message === 'ACCOUNT_BLOCKED') {
+        await recordSecurityEvent(privateClient, {
+          severity: 'critical',
+          eventType: 'blocked_account_login_attempt',
+          endpoint: 'auth-gateway',
+          ipHash,
+          userId: account.auth_user_id,
+          loginId: account.login_id,
+        });
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          error: 'account_blocked',
+          message: 'Tài khoản đã bị khóa do vi phạm bảo mật.',
+        });
+      }
       return jsonCorsResponse(req, 500, {
         ok: false,
         error: 'session_mint_failed',
@@ -471,6 +697,35 @@ Deno.serve(async (req: Request) => {
 
   /* ---------- Action 3: register ---------- */
   if (action === 'register') {
+    // Persistent DB sliding-window rate-limit (>= 5 registrations / 15min per IP -> 24h IP ban!)
+    const regLockKey = `reg_ip:${ipHash}`;
+    const nowMs = Date.now();
+    const regState = await readDbLockout(privateClient, regLockKey);
+    const inCurrentWindow =
+      regState.updatedAtMs > 0 && nowMs - regState.updatedAtMs < REGISTER_WINDOW_MS;
+    const windowCount = inCurrentWindow ? regState.failedAttempts : 0;
+
+    if (windowCount >= REGISTER_MAX_PER_WINDOW) {
+      const ban = await banEntity(privateClient, {
+        banKey: ipBanKey,
+        banType: 'ip',
+        reason: `register_flood (${windowCount} registrations in 15min)`,
+      });
+      await recordSecurityEvent(privateClient, {
+        severity: 'critical',
+        eventType: 'register_ip_autobanned',
+        endpoint: 'auth-gateway',
+        ipHash,
+        detail: { windowCount, bannedUntilMs: ban.bannedUntilMs },
+      });
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'banned',
+        bannedUntilMs: ban.bannedUntilMs,
+        message: 'Đăng ký quá nhiều tài khoản liên tục. Địa chỉ truy cập đã bị khóa 24 giờ.',
+      });
+    }
+
     const role = body.role;
     const rawLoginId = typeof body.loginId === 'string' ? body.loginId : '';
     const password = typeof body.password === 'string' ? body.password : '';
@@ -562,6 +817,20 @@ Deno.serve(async (req: Request) => {
     if (role === 'teacher') {
       const inviteRes = await checkTeacherInvite(privateClient, teacherInviteCode, true);
       if (!inviteRes.ok) {
+        const probe = await recordFailedInviteProbe(
+          privateClient,
+          ipHash,
+          ipBanKey,
+          'register_teacher',
+        );
+        if (probe.banned) {
+          return jsonCorsResponse(req, 403, {
+            ok: false,
+            error: 'banned',
+            bannedUntilMs: probe.bannedUntilMs,
+            message: 'Phát hiện dò mã mời giáo viên. Địa chỉ truy cập đã bị khóa 24 giờ.',
+          });
+        }
         return jsonCorsResponse(req, 403, {
           ok: false,
           error: 'invalid_teacher_invite',
@@ -637,6 +906,25 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    // Track IP registration count in 15-min sliding window + audit log
+    await Promise.all([
+      writeDbLockout(privateClient, regLockKey, {
+        failedAttempts: windowCount + 1,
+        lockoutCount: regState.lockoutCount,
+        lockedUntilMs: 0,
+        updatedAtMs: inCurrentWindow ? regState.updatedAtMs : nowMs,
+      }),
+      recordSecurityEvent(privateClient, {
+        severity: 'info',
+        eventType: 'account_registered',
+        endpoint: 'auth-gateway',
+        ipHash,
+        userId: createdAuth.user.id,
+        loginId,
+        detail: { role: assignedKind },
+      }),
+    ]);
+
     try {
       const minted = await ensureAuthUserAndMintSession({
         adminClient,
@@ -656,7 +944,10 @@ Deno.serve(async (req: Request) => {
       return jsonCorsResponse(req, 500, {
         ok: false,
         error: 'session_mint_failed',
-        message: err instanceof Error ? err.message : 'Đăng ký thành công nhưng chưa tạo được phiên JWT.',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Đăng ký thành công nhưng chưa tạo được phiên JWT.',
       });
     }
   }

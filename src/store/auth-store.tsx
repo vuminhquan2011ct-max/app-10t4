@@ -7,7 +7,7 @@
  * - Supports Gmail + Password sign-in, registration (handling both `mailer_autoconfirm: true` and `false`),
  *   confirmation email resend, and private email password reset (`PASSWORD_RECOVERY` + `updateUser`).
  * - Preserves 100% backward-compatible personal Login ID (`Số ID` / `Mã ID`) + password login
- *   and teacher quick-access code (`K8T4`).
+ *   with server-verified teacher invite codes (`auth-gateway`).
  * - Keeps `isCloudActive: false` (unmigrated legacy RLS tables stay disabled) while enabling live
  *   Realtime + Supabase `class_state` sync (`isCloudSyncEnabled`) and Google/GitHub avatars (`profile.avatarUrl`).
  * - Preserves `NewAccountHologramWelcome` (`isNewAccountWelcomePending`) strictly for brand-new accounts.
@@ -30,7 +30,7 @@ import { Platform } from 'react-native';
 
 import { reportNonFatal } from '@/lib/logger';
 import { hasStoredPasswordHash, verifyPasswordHash } from '@/lib/password-crypto';
-import { subscribeLiveBroadcast } from '@/lib/realtime-bus';
+import { setRealtimeCloudEnabled, subscribeLiveBroadcast } from '@/lib/realtime-bus';
 import {
   callAuthGatewayLogin,
   callAuthGatewayRegister,
@@ -62,12 +62,11 @@ import {
   wipeLocalStudentAccounts,
   type StudentAccountRecord,
 } from '@/lib/student-accounts';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import { hasStoredSupabaseSession, isSupabaseConfigured, supabase } from '@/lib/supabase';
 import {
   clearWebAuthUrlParams,
   completeSupabaseAuthFromUrl,
   extractOAuthUserInfo,
-  fetchSupabaseAuthSettings,
   isRecoveryUrl,
   linkSupabaseOAuthIdentity,
   resendSupabaseConfirmationEmail,
@@ -118,8 +117,6 @@ import {
   resetAllAccountsRemote,
 } from './remote';
 
-export const APP_ACCESS_PASSWORD = 'vuquan';
-export const TEACHER_ACCESS_PASSWORD = 'K8T4';
 const MIN_EMAIL_PASSWORD_LENGTH = 6;
 
 export type AccountRole = 'student' | 'subject_teacher' | 'teacher';
@@ -473,9 +470,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isNewAccountWelcomePending, setIsNewAccountWelcomePending] = useState(false);
 
   // Supabase Auth states (OAuth onboarding, password recovery, email confirmation, settings)
-  const [supabaseAuthSettings, setSupabaseAuthSettings] = useState<SupabaseAuthSettings | null>(
-    null,
-  );
+  const [supabaseAuthSettings] = useState<SupabaseAuthSettings | null>(null);
   const [needsProfileCompletion, setNeedsProfileCompletion] = useState(false);
   const [pendingOAuthUser, setPendingOAuthUser] = useState<PendingOAuthUser | null>(null);
   const [passwordRecoveryPending, setPasswordRecoveryPending] = useState(
@@ -977,6 +972,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const verifyTeacherInviteServerMode = useCallback(
     async (rawCode: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!isServerSecurityEnabled()) {
+        return {
+          ok: false,
+          error: 'Yêu cầu bật chế độ xác thực máy chủ (P0-B) để xác thực mã mời giáo viên.',
+        };
+      }
       const cleanCode = rawCode.trim();
       if (!cleanCode) {
         return {
@@ -1330,7 +1331,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [enterMatchedStudent, enterMatchedTeacher],
   );
 
-  // Keep account counts & versions live on local changes, tab changes, and Supabase Realtime Broadcast.
+  // Gate Supabase Realtime cloud socket strictly behind an authenticated session (0 WS for anonymous cold loads).
+  useEffect(() => {
+    setRealtimeCloudEnabled(unlocked);
+  }, [unlocked]);
+
+  // Keep account counts & versions live on local changes.
   useEffect(() => {
     const unsubStudents = subscribeStudentAccountsChanged(() => {
       loadStudentAccounts({ localOnly: true })
@@ -1350,33 +1356,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         .catch(() => {});
     });
 
-    const unsubLive = subscribeLiveBroadcast((event) => {
-      if (event.type === 'accounts-reset' && event.resetAt) {
-        void applyAccountsResetIfNeeded(event.resetAt);
-        return;
-      }
-      if (event.type === 'member-registered' || event.type === 'state-updated') {
-        if (isServerSecurityEnabled()) return;
-        void Promise.all([
-          loadStudentAccounts({ forceRemote: true }),
-          loadTeacherAccounts({ forceRemote: true }),
-        ])
-          .then(([sList, tList]) => {
-            setStudentAccountCount(sList.length);
-            setTeacherAccountCount(tList.length);
-            setStudentAccountsVersion((v) => v + 1);
-            setTeacherAccountsVersion((v) => v + 1);
-          })
-          .catch((err) => reportNonFatal('auth-store', err, 'boot-refresh-accounts'));
-      }
-    });
-
     return () => {
       unsubStudents();
       unsubTeachers();
+    };
+  }, []);
+
+  // Subscribe to Supabase Realtime Broadcast ONLY after signing in so anonymous AuthGate visitors open 0 WebSockets.
+  useEffect(() => {
+    if (!unlocked) return;
+
+    const unsubLive = subscribeLiveBroadcast(
+      (event) => {
+        if (event.type === 'accounts-reset' && event.resetAt) {
+          void applyAccountsResetIfNeeded(event.resetAt);
+          return;
+        }
+        if (event.type === 'member-registered' || event.type === 'state-updated') {
+          if (isServerSecurityEnabled()) return;
+          void Promise.all([
+            loadStudentAccounts({ forceRemote: true }),
+            loadTeacherAccounts({ forceRemote: true }),
+          ])
+            .then(([sList, tList]) => {
+              setStudentAccountCount(sList.length);
+              setTeacherAccountCount(tList.length);
+              setStudentAccountsVersion((v) => v + 1);
+              setTeacherAccountsVersion((v) => v + 1);
+            })
+            .catch((err) => reportNonFatal('auth-store', err, 'boot-refresh-accounts'));
+        }
+      },
+      { requireCloud: true },
+    );
+
+    return () => {
       unsubLive();
     };
-  }, [applyAccountsResetIfNeeded]);
+  }, [unlocked, applyAccountsResetIfNeeded]);
 
   // Restore saved session, process OAuth/Recovery callback URLs, and subscribe to Supabase Auth events.
   useEffect(() => {
@@ -1388,15 +1405,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       Platform.OS === 'web' && typeof window !== 'undefined' ? window.location.href : null;
     if (isSupabaseConfigured && initialWebUrl && isRecoveryUrl(initialWebUrl)) {
       passwordRecoveryRef.current = true;
-    }
-
-    // Fetch live Supabase Auth capability settings in background (60s cached, offline-safe).
-    if (isSupabaseConfigured) {
-      fetchSupabaseAuthSettings()
-        .then((settings) => {
-          if (active) setSupabaseAuthSettings(settings);
-        })
-        .catch(() => {});
     }
 
     const handleIncomingUrl = async (url: string): Promise<{
@@ -1476,11 +1484,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           : null;
         const hasInitialCallback = Boolean(initialUrl && hasAuthCallbackMarkers(initialUrl));
 
+        // Inspect local session presence BEFORE issuing any remote Supabase registry or account fetches.
+        // Anonymous cold visitors landing on AuthGate must incur ZERO Supabase HTTP/WebSocket traffic.
+        const preResetPassRaw = await AsyncStorage.getItem(PASS_AUTH_KEY).catch(() => null);
+        if (!active) return;
+        const hasStoredSupa = hasStoredSupabaseSession();
+        const hasStoredSession = Boolean(preResetPassRaw) || hasStoredSupa;
+
         // Enforce full account reset epoch BEFORE restoring any cached local or Supabase session.
-        // In P0-B server mode (`isServerSecurityEnabled()`), skip legacy public `class10t4_accounts_v1`
-        // polling before authentication so the login screen never triggers 401/403 RLS errors.
         let targetResetAt = ACCOUNTS_RESET_EPOCH;
-        if (isSupabaseConfigured && !isServerSecurityEnabled()) {
+        if (
+          isSupabaseConfigured &&
+          !isServerSecurityEnabled() &&
+          (hasStoredSession || hasInitialCallback)
+        ) {
           let timer: ReturnType<typeof setTimeout> | null = null;
           const remoteReg = await Promise.race([
             fetchAuthRegistryRemote().catch((err) => {
@@ -1509,7 +1526,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
 
         const [raw, pendingWelcomeAccount, localStudents, localTeachers] = await Promise.all([
-          resetApplied ? Promise.resolve(null) : AsyncStorage.getItem(PASS_AUTH_KEY),
+          resetApplied ? Promise.resolve(null) : Promise.resolve(preResetPassRaw),
           resetApplied ? Promise.resolve(null) : AsyncStorage.getItem(NEW_ACCOUNT_WELCOME_PENDING_KEY),
           loadStudentAccounts({ localOnly: true }),
           loadTeacherAccounts({ localOnly: true }),
@@ -1521,9 +1538,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setStudentAccountCount(studentAccounts.length);
         setTeacherAccountCount(teacherAccounts.length);
 
-        // Background remote refresh so AuthGate always sees post-reset cloud accounts immediately
-        // (skipped in P0-B server mode where legacy `class10t4_accounts_v1` is intentionally locked).
-        if (!isServerSecurityEnabled()) {
+        // Background remote account refresh ONLY for returning sessions or active auth callbacks
+        // (anonymous visitors stay 100% local until they submit a login/register form).
+        if (!isServerSecurityEnabled() && (Boolean(raw) || hasStoredSupa || hasInitialCallback)) {
           void Promise.all([
             loadStudentAccounts({ forceRemote: true }),
             loadTeacherAccounts({ forceRemote: true }),
@@ -1536,6 +1553,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               setTeacherAccountsVersion((v) => v + 1);
             })
             .catch((err) => reportNonFatal('auth-store', err, 'boot-refresh-accounts'));
+        }
+
+        // Fast-path exit for anonymous Web cold boots: 0 network calls, instant AuthGate paint.
+        if (Platform.OS === 'web' && !hasInitialCallback && !raw && !hasStoredSupa) {
+          return;
         }
 
         // 1. Handle initial Web URL or Native deep-link BEFORE dropping loading splash.
@@ -1562,7 +1584,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         // 2. Check active Supabase session (handles OAuth return, Settings OAuth link, or returning OAuth user).
         let activeSupaUser: User | null = null;
-        if (isSupabaseConfigured) {
+        if (
+          isSupabaseConfigured &&
+          (Platform.OS !== 'web' || handledCallback || hasStoredSupa || Boolean(raw))
+        ) {
           const pendingLinkRaw = await AsyncStorage.getItem(PENDING_OAUTH_LINK_KEY).catch(
             () => null,
           );
@@ -1601,15 +1626,85 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           const savedTeacherId = parsed.teacherId?.trim() || null;
           const savedLoginId = parsed.loginId?.trim() || null;
 
-          // P0-B Server Security Mode: trust the verified live Supabase JWT (`activeSupaUser.id === parsed.authUserId`)
-          // so accounts in `private.account_credentials` (absent from legacy `class10t4_accounts_v1`) persist across reloads.
+          // P0-B Server Security Mode: verify role & block status directly against authoritative
+          // `public.profiles` (NEVER trust tampered `localStorage` `accountRole` on reload!).
           if (
             isServerSecurityEnabled() &&
             parsed.authUserId &&
             activeSupaUser?.id === parsed.authUserId
           ) {
-            const welcomePrefix = savedRole === 'student' ? 'student' : 'teacher';
-            const welcomeTargetId = savedRole === 'student' ? savedStudentId : savedTeacherId;
+            let serverProfile: {
+              role?: string | null;
+              status?: string | null;
+              student_id?: string | null;
+              display_name?: string | null;
+            } | null = null;
+            try {
+              const { data: profData, error: profErr } = await supabase
+                .from('profiles')
+                .select('role, status, student_id, display_name')
+                .eq('id', activeSupaUser.id)
+                .maybeSingle<{
+                  role?: string | null;
+                  status?: string | null;
+                  student_id?: string | null;
+                  display_name?: string | null;
+                }>();
+              if (profErr) {
+                reportNonFatal('auth-store', profErr, 'boot-fetch-server-profile');
+              } else {
+                serverProfile = profData;
+              }
+            } catch (err) {
+              reportNonFatal('auth-store', err, 'boot-fetch-server-profile');
+            }
+            if (!active) return;
+
+            if (serverProfile?.status === 'blocked' || serverProfile?.status === 'rejected') {
+              signingOutRef.current = true;
+              try {
+                await Promise.all([
+                  AsyncStorage.removeItem(PASS_AUTH_KEY).catch(() => {}),
+                  AsyncStorage.removeItem(NEW_ACCOUNT_WELCOME_PENDING_KEY).catch(() => {}),
+                  supabase.auth
+                    .signOut()
+                    .catch((err) => reportNonFatal('auth-store', err, 'blocked-user-sign-out')),
+                ]);
+              } finally {
+                signingOutRef.current = false;
+              }
+              return;
+            }
+
+            const jwtAppRole =
+              typeof activeSupaUser.app_metadata?.role === 'string'
+                ? activeSupaUser.app_metadata.role
+                : null;
+            const authoritativeBaseRole =
+              serverProfile?.role === 'teacher' ||
+              serverProfile?.role === 'editor' ||
+              serverProfile?.role === 'student'
+                ? serverProfile.role
+                : jwtAppRole === 'teacher' || jwtAppRole === 'subject_teacher'
+                  ? 'teacher'
+                  : 'student';
+
+            // Preserve `subject_teacher` sub-label ONLY when authoritative server role is `teacher`.
+            const authoritativeRole: AccountRole =
+              authoritativeBaseRole === 'teacher'
+                ? savedRole === 'subject_teacher'
+                  ? 'subject_teacher'
+                  : 'teacher'
+                : 'student';
+            const authoritativeStudentId =
+              authoritativeRole === 'student'
+                ? (serverProfile?.student_id?.trim() || savedStudentId)
+                : null;
+            const authoritativeTeacherId = authoritativeRole === 'student' ? null : savedTeacherId;
+
+            const welcomePrefix = authoritativeRole === 'student' ? 'student' : 'teacher';
+            const welcomeTargetId =
+              authoritativeRole === 'student' ? authoritativeStudentId : authoritativeTeacherId;
             const isWelcomePending = Boolean(
               welcomeTargetId && pendingWelcomeAccount === `${welcomePrefix}:${welcomeTargetId}`,
             );
@@ -1619,12 +1714,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             }
             await persistSession({
               displayName:
+                serverProfile?.display_name?.trim() ||
                 parsed.displayName?.trim() ||
-                (savedRole === 'student' ? 'Học sinh' : 'Giáo viên'),
-              accountRole: savedRole,
-              subjectName: savedRole === 'subject_teacher' ? savedSubject : null,
-              studentId: savedRole === 'student' ? savedStudentId : null,
-              teacherId: savedRole === 'student' ? null : savedTeacherId,
+                (authoritativeRole === 'student' ? 'Học sinh' : 'Giáo viên'),
+              accountRole: authoritativeRole,
+              subjectName: authoritativeRole === 'subject_teacher' ? savedSubject : null,
+              studentId: authoritativeStudentId,
+              teacherId: authoritativeTeacherId,
               loginId: savedLoginId,
               email: parsed.email ?? activeSupaUser.email ?? null,
               avatarUrl: parsed.avatarUrl ?? null,
@@ -1736,7 +1832,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             return;
           }
 
-          // Teacher quick-access session (K8T4 without personal teacherId).
+          // Teacher session without personal teacherId (legacy restore).
           setIsNewAccountWelcomePending(false);
           if (pendingWelcomeAccount) {
             void AsyncStorage.removeItem(NEW_ACCOUNT_WELCOME_PENDING_KEY).catch(() => {});
@@ -2014,21 +2110,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!code) {
           return {
             ok: false,
-            error: isServerSecurityEnabled()
-              ? 'Vui lòng nhập Mã mời giáo viên để tạo tài khoản giáo viên.'
-              : 'Vui lòng nhập Mã xác thực giáo viên (K8T4) để tạo tài khoản giáo viên.',
+            error: 'Vui lòng nhập Mã mời giáo viên để tạo tài khoản giáo viên.',
           };
         }
-        if (isServerSecurityEnabled()) {
-          const inviteCheck = await verifyTeacherInviteServerMode(code);
-          if (!inviteCheck.ok) {
-            return { ok: false, error: inviteCheck.error };
-          }
-        } else if (code !== TEACHER_ACCESS_PASSWORD) {
-          return {
-            ok: false,
-            error: 'Mã xác thực giáo viên không chính xác! Chỉ giáo viên được cấp mã mới tạo được tài khoản giáo viên.',
-          };
+        const inviteCheck = await verifyTeacherInviteServerMode(code);
+        if (!inviteCheck.ok) {
+          return { ok: false, error: inviteCheck.error };
         }
         if (input.kind === 'subject_teacher' && !input.subject?.trim()) {
           return { ok: false, error: 'Vui lòng chọn hoặc nhập bộ môn giảng dạy.' };
@@ -2237,7 +2324,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       suppressAutoResolveRef.current = true;
       try {
         // P0-B Server Security Mode: authenticate via Supabase Edge Function `auth-gateway`
-        // (never falls back silently to insecure local auth or client-side K8T4).
+        // (never falls back silently to insecure local auth or client-side hardcoded secrets).
         if (isServerSecurityEnabled()) {
           if (input.kind === 'teacher' && !cleanIdentifier) {
             const msg =
@@ -2313,26 +2400,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return { ok: true };
         }
 
-        // Teacher quick-access via class master code `K8T4` when Mã ID is intentionally left blank
+        // Teacher login requires a registered personal Mã ID or Gmail (no hardcoded quick-access code).
         if (input.kind === 'teacher' && !cleanIdentifier) {
-          if (cleanPass === TEACHER_ACCESS_PASSWORD) {
-            await AsyncStorage.removeItem(NEW_ACCOUNT_WELCOME_PENDING_KEY).catch(() => {});
-            setIsNewAccountWelcomePending(false);
-            await persistSession({
-              displayName: '',
-              accountRole: 'teacher',
-              subjectName: null,
-              studentId: null,
-              teacherId: null,
-              loginId: null,
-              authProviders: ['local'],
-              hasAccountPassword: false,
-            });
-            setLoginEventId((n) => n + 1);
-            return { ok: true };
-          }
-          const msg =
-            'Mật khẩu xác thực Giáo viên không chính xác! Hãy nhập Mã ID / Gmail giáo viên hoặc đúng mã GV lớp.';
+          const msg = 'Vui lòng nhập Mã ID hoặc Gmail giáo viên đã đăng ký để đăng nhập.';
           setError(msg);
           return { ok: false, error: msg };
         }
@@ -2434,30 +2504,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return { ok: true };
         }
 
-        // Teacher Mã ID + Password (with K8T4 quick-access fallback if identifier is GVCN / K8T4)
+        // Teacher Mã ID + Password (no client-side hardcoded fallback).
         const teacherRes = await verifyTeacherLogin(cleanIdentifier, cleanPass);
         if (teacherRes.ok) {
           await enterMatchedTeacher(teacherRes.account, { isFreshSignIn: true });
-          return { ok: true };
-        }
-
-        const upperId = cleanIdentifier.toUpperCase();
-        if (
-          cleanPass === TEACHER_ACCESS_PASSWORD &&
-          (upperId === 'GVCN' || upperId === TEACHER_ACCESS_PASSWORD)
-        ) {
-          await AsyncStorage.removeItem(NEW_ACCOUNT_WELCOME_PENDING_KEY).catch(() => {});
-          setIsNewAccountWelcomePending(false);
-          await persistSession({
-            displayName: '',
-            accountRole: 'teacher',
-            subjectName: null,
-            studentId: null,
-            teacherId: null,
-            loginId: null,
-            authProviders: ['local'],
-          });
-          setLoginEventId((n) => n + 1);
           return { ok: true };
         }
 
@@ -2478,7 +2528,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       resolveSupabaseUser,
       enterMatchedStudent,
       enterMatchedTeacher,
-      persistSession,
       enterAuthGatewaySession,
       formatServerAuthError,
     ],
@@ -2510,15 +2559,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (input.kind === 'teacher' || input.kind === 'subject_teacher') {
         const code = input.accessCode?.trim() ?? '';
         if (!code) {
-          const msg = isServerSecurityEnabled()
-            ? 'Vui lòng nhập Mã mời giáo viên để cấp quyền tạo tài khoản.'
-            : 'Vui lòng nhập Mã xác thực giáo viên để cấp quyền tạo tài khoản.';
+          const msg = 'Vui lòng nhập Mã mời giáo viên để cấp quyền tạo tài khoản.';
           setError(msg);
           return { ok: false, error: msg };
         }
-        if (!isServerSecurityEnabled() && code !== TEACHER_ACCESS_PASSWORD) {
-          const msg =
-            'Mã xác thực giáo viên không chính xác! Chỉ giáo viên được cấp mã bảo mật lớp mới tạo được tài khoản giáo viên.';
+        if (!isServerSecurityEnabled()) {
+          const msg = 'Yêu cầu bật chế độ xác thực máy chủ (P0-B) để xác thực mã mời giáo viên.';
           setError(msg);
           return { ok: false, error: msg };
         }
@@ -3117,8 +3163,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   /* ---------- Existing Local ID & Teacher Management Flows (100% Preserved) ---------- */
 
-  const verifyTeacherPassword = useCallback((rawPassword: string): boolean => {
-    return rawPassword.trim() === TEACHER_ACCESS_PASSWORD;
+  const verifyTeacherPassword = useCallback((_rawPassword: string): boolean => {
+    // Hardcoded client-side passwords purged; teacher invite verification runs strictly server-side.
+    return false;
   }, []);
 
   const signInWithPassword = useCallback(
@@ -3137,22 +3184,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const cleanSubject = options?.subjectName?.trim() || null;
 
         if (!cleanPass) {
-          setError('Vui lòng nhập mật khẩu để vào ứng dụng.');
+          setError('Vui lòng nhập mã mời giáo viên để vào ứng dụng.');
           return false;
         }
 
         if (requestedMode === 'teacher' || requestedMode === 'subject_teacher') {
-          if (isServerSecurityEnabled()) {
-            const inviteCheck = await verifyTeacherInviteServerMode(cleanPass);
-            if (!inviteCheck.ok) {
-              setError(
-                inviteCheck.error ??
-                  'Mã mời giáo viên không chính xác. Hãy đăng nhập bằng Mã ID giáo viên hoặc mã mời hợp lệ.',
-              );
-              return false;
-            }
-          } else if (cleanPass !== TEACHER_ACCESS_PASSWORD) {
-            setError('Mật khẩu tài khoản giáo viên không chính xác. Vui lòng thử lại!');
+          const inviteCheck = await verifyTeacherInviteServerMode(cleanPass);
+          if (!inviteCheck.ok) {
+            setError(
+              inviteCheck.error ??
+                'Mã mời giáo viên không chính xác. Hãy đăng nhập bằng Mã ID giáo viên hoặc mã mời hợp lệ.',
+            );
             return false;
           }
           if (requestedMode === 'subject_teacher' && !cleanSubject) {
@@ -3443,36 +3485,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return { ok: true };
         }
 
-        if (code !== TEACHER_ACCESS_PASSWORD) {
-          const msg =
-            'Mã xác thực giáo viên không chính xác! Chỉ giáo viên được cấp mã bảo mật lớp mới tạo được tài khoản giáo viên.';
-          setError(msg);
-          return { ok: false, error: msg };
-        }
-
-        const res = await registerTeacherAccount({
-          name: input.name,
-          loginId: input.loginId,
-          password: input.password,
-          role: input.role,
-          subject: input.subject ?? null,
-          writeAuditLog: true,
-        });
-        if (!res.ok) {
-          setError(res.error);
-          return {
-            ok: false,
-            duplicateId: res.duplicateId,
-            passwordMatched: res.passwordMatched,
-            error: res.error,
-          };
-        }
-
-        await enterMatchedTeacher(res.account, {
-          isFreshSignIn: true,
-          forceNewAccountWelcome: true,
-        });
-        return { ok: true };
+        const msg = 'Yêu cầu bật chế độ xác thực máy chủ (P0-B) để xác thực mã mời giáo viên.';
+        setError(msg);
+        return { ok: false, error: msg };
       } catch (err) {
         reportNonFatal('auth-store', err, 'register-teacher');
         const msg = 'Không thể tạo tài khoản giáo viên. Vui lòng thử lại.';
@@ -3483,7 +3498,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setBusy(false);
       }
     },
-    [enterMatchedTeacher, enterAuthGatewaySession, formatServerAuthError],
+    [enterAuthGatewaySession, formatServerAuthError],
   );
 
   const createTeacherAccount = useCallback(
@@ -3507,18 +3522,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!cleanCode) {
           return {
             ok: false,
-            error: isServerSecurityEnabled()
-              ? 'Vui lòng nhập Mã mời giáo viên chủ nhiệm để tạo tài khoản GVCN.'
-              : 'Vui lòng nhập Mã xác thực giáo viên chủ nhiệm để tạo tài khoản GVCN.',
+            error: 'Vui lòng nhập Mã mời giáo viên chủ nhiệm để tạo tài khoản GVCN.',
           };
         }
-        if (isServerSecurityEnabled()) {
-          const inviteCheck = await verifyTeacherInviteServerMode(cleanCode);
-          if (!inviteCheck.ok) {
-            return { ok: false, error: inviteCheck.error };
-          }
-        } else if (cleanCode !== TEACHER_ACCESS_PASSWORD) {
-          return { ok: false, error: 'Mã xác thực giáo viên chủ nhiệm không chính xác!' };
+        const inviteCheck = await verifyTeacherInviteServerMode(cleanCode);
+        if (!inviteCheck.ok) {
+          return { ok: false, error: inviteCheck.error };
         }
       }
 
@@ -3791,15 +3800,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (needsTeacherAuth) {
         const cleanPass = options?.password?.trim() ?? '';
         if (!cleanPass) {
-          return { ok: false, error: 'Vui lòng nhập mật khẩu giáo viên.' };
+          return { ok: false, error: 'Vui lòng nhập Mã mời giáo viên.' };
         }
-        if (isServerSecurityEnabled()) {
-          const inviteCheck = await verifyTeacherInviteServerMode(cleanPass);
-          if (!inviteCheck.ok) {
-            return { ok: false, error: inviteCheck.error };
-          }
-        } else if (cleanPass !== TEACHER_ACCESS_PASSWORD) {
-          return { ok: false, error: 'Mật khẩu tài khoản giáo viên không chính xác!' };
+        const inviteCheck = await verifyTeacherInviteServerMode(cleanPass);
+        if (!inviteCheck.ok) {
+          return { ok: false, error: inviteCheck.error };
         }
       }
 

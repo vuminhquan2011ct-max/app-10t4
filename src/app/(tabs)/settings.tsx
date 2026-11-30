@@ -406,7 +406,7 @@ export default function SettingsScreen() {
     }
 
     // Switching directly between teacher -> subject_teacher can just open subject picker or switch.
-    // Switching from student -> teacher/subject_teacher OR subject_teacher -> teacher requires teacher password `K8T4`.
+    // Switching from student -> teacher/subject_teacher OR subject_teacher -> teacher requires server-verified teacher invite code or credentials.
     const needsPass =
       auth.accountRole === 'student' ||
       (auth.accountRole === 'subject_teacher' && target === 'teacher');
@@ -437,7 +437,7 @@ export default function SettingsScreen() {
       displayName: teacherDisplayDraft.trim() || undefined,
     });
     if (!res.ok) {
-      setTeacherPassError(res.error ?? 'Mật khẩu giáo viên không chính xác!');
+      setTeacherPassError(res.error ?? 'Mã mời hoặc mật khẩu giáo viên không chính xác!');
       if (Platform.OS !== 'web') {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
       }
@@ -996,7 +996,7 @@ export default function SettingsScreen() {
         </FadeIn>
       ) : null}
 
-      {/* Role Switcher protected by Teacher Password (K8T4) */}
+      {/* Role Switcher protected by server-verified Teacher Invite Code / credentials */}
       {!auth.isCloudActive ? (
         <FadeIn index={5}>
           <Card style={styles.card}>
@@ -1009,7 +1009,7 @@ export default function SettingsScreen() {
                   Chuyển tài khoản & Phân quyền
                 </Text>
                 <Text style={{ color: theme.textSecondary, fontSize: 12 }}>
-                  Chuyển sang tài khoản Giáo viên / GV Bộ môn cần xác thực mật khẩu giáo viên
+                  Chuyển sang tài khoản Giáo viên / GV Bộ môn cần xác thực tài khoản hoặc mã mời giáo viên
                 </Text>
               </View>
             </View>
@@ -1133,7 +1133,7 @@ export default function SettingsScreen() {
                     <Text style={[styles.sub, { color: theme.textSecondary }]}>
                       {teacherSwitchId.trim()
                         ? 'Mật khẩu riêng của tài khoản Giáo viên'
-                        : 'Mật khẩu xác thực Giáo viên lớp'}
+                        : 'Mã mời giáo viên (xác thực máy chủ)'}
                     </Text>
                     <View
                       style={[
@@ -1153,7 +1153,7 @@ export default function SettingsScreen() {
                         placeholder={
                           teacherSwitchId.trim()
                             ? 'Nhập mật khẩu cá nhân của tài khoản...'
-                            : 'Nhập mật khẩu giáo viên...'
+                            : 'Nhập mã mời giáo viên...'
                         }
                         placeholderTextColor={theme.textMuted}
                         secureTextEntry={!showTeacherPass}

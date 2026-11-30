@@ -1,14 +1,14 @@
 /**
- * Supabase Edge Function: `drive-proxy` (`P0-3` Server-Side Google Drive Proxy).
+ * Supabase Edge Function: `drive-proxy` (`P0-3` Active-Defense Google Drive Proxy).
  *
  * Security model:
- * - Requires a valid Supabase user JWT (`Authorization: Bearer <jwt>`) verified
- *   via `supabase.auth.getUser(token)` (rejects unauthenticated requests with 401).
- * - Keeps `DRIVE_SCRIPT_URL`, `DRIVE_API_KEY`, and `DRIVE_FOLDER_ID` strictly
- *   server-side in `Deno.env` — client bundles never need `EXPO_PUBLIC_DRIVE_API_KEY`.
- * - Enforces <= 25 MB payload cap, blocks dangerous HTML/SVG/executable uploads,
- *   forces server-locked `folderId`, requires strict `driveFileId` on delete, and
- *   forwards to Google Apps Script with a 20s `AbortController` timeout.
+ * - Enforces IP & User active bans (`private.security_bans`) and `public.profiles.status !== 'blocked'`.
+ * - Requires a valid Supabase user JWT (`Authorization: Bearer <jwt>`) verified via `supabase.auth.getUser(token)`.
+ * - Fixes IDOR Delete: `action === 'delete'` strictly verifies caller is `role === 'teacher'` OR
+ *   `public.class_photos.uploader_uid === user.id`. Any unauthorized delete triggers `blockAndRevokeUser`
+ *   (bans user + IP, marks `profiles.status = 'blocked'`, revokes all JWTs globally, logs `critical` alert!).
+ * - Keeps `DRIVE_SCRIPT_URL`, `DRIVE_API_KEY`, and `DRIVE_FOLDER_ID` strictly server-side in `Deno.env`.
+ * - Enforces <= 25 MB cap, blocks dangerous HTML/SVG/executable uploads, and uses a 20s `AbortController` timeout.
  */
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
@@ -18,6 +18,13 @@ import {
   jsonCorsResponse,
   rejectDisallowedOrigin,
 } from '../_shared/cors.ts';
+import {
+  blockAndRevokeUser,
+  checkActiveBan,
+  extractTrustedClientIp,
+  hashClientIp,
+  recordSecurityEvent,
+} from '../_shared/security-defense.ts';
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 20_000;
@@ -107,7 +114,37 @@ Deno.serve(async (req: Request) => {
     return jsonCorsResponse(req, 405, { ok: false, error: 'method_not_allowed' });
   }
 
-  // 1. Verify authenticated Supabase JWT
+  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim() ?? '';
+  const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY')?.trim() ?? '';
+  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ?? '';
+  if (!supabaseUrl || !supabaseAnonKey || !serviceRoleKey) {
+    return jsonCorsResponse(req, 503, { ok: false, error: 'supabase_env_missing' });
+  }
+
+  const adminClient = createClient(supabaseUrl, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  const privateClient = createClient(supabaseUrl, serviceRoleKey, {
+    db: { schema: 'private' },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+  const clientIp = extractTrustedClientIp(req);
+  const ipHash = await hashClientIp(clientIp);
+  const ipBanKey = `ip:${ipHash}`;
+
+  // 1. Check active IP ban before anything else
+  const ipBan = await checkActiveBan(privateClient, [ipBanKey]);
+  if (ipBan.banned) {
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'banned',
+      bannedUntilMs: ipBan.bannedUntilMs,
+      message: 'Địa chỉ truy cập đang tạm bị khóa bảo vệ.',
+    });
+  }
+
+  // 2. Verify authenticated Supabase JWT
   const token = extractBearerToken(req);
   if (!token) {
     return jsonCorsResponse(req, 401, {
@@ -115,12 +152,6 @@ Deno.serve(async (req: Request) => {
       error: 'unauthorized',
       message: 'Thiếu mã xác thực phiên đăng nhập (Bearer JWT).',
     });
-  }
-
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim() ?? '';
-  const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY')?.trim() ?? '';
-  if (!supabaseUrl || !supabaseAnonKey) {
-    return jsonCorsResponse(req, 503, { ok: false, error: 'supabase_env_missing' });
   }
 
   const authClient = createClient(supabaseUrl, supabaseAnonKey, {
@@ -135,7 +166,43 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // 2. Read server-only Google Drive Apps Script configuration
+  const callerUser = userData.user;
+  const userBanKey = `user:${callerUser.id}`;
+
+  // 3. Enforce active user ban & `public.profiles.status` check
+  const userBan = await checkActiveBan(privateClient, [ipBanKey, userBanKey]);
+  if (userBan.banned) {
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'banned',
+      bannedUntilMs: userBan.bannedUntilMs,
+      message: 'Tài khoản hoặc thiết bị đang bị khóa bảo vệ.',
+    });
+  }
+
+  const { data: callerProfile } = await adminClient
+    .from('profiles')
+    .select('role, status')
+    .eq('id', callerUser.id)
+    .maybeSingle<{ role?: string | null; status?: string | null }>();
+
+  if (callerProfile?.status === 'blocked' || callerProfile?.status === 'rejected') {
+    await recordSecurityEvent(privateClient, {
+      severity: 'warn',
+      eventType: 'blocked_user_drive_attempt',
+      endpoint: 'drive-proxy',
+      ipHash,
+      userId: callerUser.id,
+      detail: { status: callerProfile.status },
+    });
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'account_blocked',
+      message: 'Tài khoản đã bị khóa do vi phạm bảo mật.',
+    });
+  }
+
+  // 4. Read server-only Google Drive Apps Script configuration
   const scriptUrl = Deno.env.get('DRIVE_SCRIPT_URL')?.trim() ?? '';
   const apiKey = Deno.env.get('DRIVE_API_KEY')?.trim() ?? '';
   const folderId = Deno.env.get('DRIVE_FOLDER_ID')?.trim() ?? '';
@@ -149,7 +216,7 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // 3. Parse and validate body
+  // 5. Parse and validate body
   let body: { action?: unknown; payload?: unknown };
   try {
     body = (await req.json()) as { action?: unknown; payload?: unknown };
@@ -222,7 +289,7 @@ Deno.serve(async (req: Request) => {
       uploaderRole:
         typeof payload.uploaderRole === 'string' ? payload.uploaderRole.trim().slice(0, 40) : '',
       category: typeof payload.category === 'string' ? payload.category.trim().slice(0, 40) : '',
-      uploaderAuthUid: userData.user.id,
+      uploaderAuthUid: callerUser.id,
     };
   } else {
     const rawFileId = typeof payload.fileId === 'string' ? payload.fileId.trim() : '';
@@ -237,6 +304,37 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    // 6. Strict Owner / GVCN Delete RBAC (IDOR Kill-Switch!)
+    const { data: photoRow } = await adminClient
+      .from('class_photos')
+      .select('id, uploader_uid')
+      .eq('drive_file_id', candidateId)
+      .maybeSingle<{ id?: string | number; uploader_uid?: string | null }>();
+
+    const isTeacher = callerProfile?.role === 'teacher';
+    const isOwner = Boolean(photoRow?.uploader_uid && photoRow.uploader_uid === callerUser.id);
+
+    if (!isTeacher && !isOwner) {
+      await blockAndRevokeUser(adminClient, privateClient, {
+        userId: callerUser.id,
+        userJwt: token,
+        ipHash,
+        endpoint: 'drive-proxy',
+        eventType: 'unauthorized_drive_delete',
+        reason: 'IDOR attempt: unauthorized delete of Drive file not owned by caller',
+        detail: {
+          driveFileId: candidateId,
+          photoUploaderUid: photoRow?.uploader_uid ?? null,
+          callerRole: callerProfile?.role ?? null,
+        },
+      });
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'forbidden_delete',
+        message: 'Phát hiện hành vi xóa tệp trái phép. Tài khoản đã bị khóa bảo vệ.',
+      });
+    }
+
     upstreamBody = {
       action: 'delete',
       apiKey,
@@ -247,7 +345,7 @@ Deno.serve(async (req: Request) => {
     };
   }
 
-  // 4. Forward to Google Apps Script with strict 20s AbortController timeout
+  // 7. Forward to Google Apps Script with strict 20s AbortController timeout
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
 

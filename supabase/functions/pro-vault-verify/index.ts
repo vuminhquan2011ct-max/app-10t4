@@ -1,17 +1,16 @@
 /**
- * Supabase Edge Function: `pro-vault-verify` (`P0-6` Server-Side Pro Vault).
+ * Supabase Edge Function: `pro-vault-verify` (`P0-6` Active-Defense Server-Side Pro Vault).
  *
  * Security model:
- * - Reads `PRO_VAULT_PASSWORD_HASH` & `PRO_VAULT_PIN_HASH` strictly from
- *   `Deno.env.get(...)` — ZERO hardcoded secrets or digests in source.
- * - Enforces server-side brute-force lockout keyed by hashed IP + `deviceId`
- *   with exponential cooldowns (`20s -> 60s -> 180s -> 600s`), persisted in
- *   Supabase (`private.security_lockouts` if available) with isolate-memory fallback.
- * - Contract:
- *   - `POST { mode: 'password' | 'pin', secret: string, deviceId?: string }`
- *   - `200 { ok: true, mode, verifiedAt }`
- *   - `401 { ok: false, error: 'invalid_secret', attemptsRemaining, lockedUntilMs? }`
- *   - `429 { ok: false, error: 'locked', lockedUntilMs }`
+ * - Reads `PRO_VAULT_PASSWORD_HASH` & `PRO_VAULT_PIN_HASH` strictly from `Deno.env.get(...)`
+ *   (ZERO hardcoded secrets or digests in source).
+ * - Checks active IP bans (`private.security_bans`) before processing.
+ * - Enforces 2-tier independent DB lockouts (`private.security_lockouts`):
+ *   (a) Pure IP lockout `pro_ip:<ipHash>` (immune to `deviceId` spoofing; 5 failures -> escalating
+ *       cooldown `20s -> 60s -> 180s`, `>= 8` cumulative failures -> automatic 24h IP ban!).
+ *   (b) Global lockout `global:pro-vault` (`>= 15` failures across all IPs -> 5-min global cooldown
+ *       + `critical` audit alert!).
+ * - Records every failure (`warn`) and lockout/ban (`critical`) in `private.security_audit_logs`.
  */
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
@@ -21,31 +20,28 @@ import {
   jsonCorsResponse,
   rejectDisallowedOrigin,
 } from '../_shared/cors.ts';
-import { sha256Hex, verifyProVaultSecret } from '../_shared/crypto.ts';
+import { verifyProVaultSecret } from '../_shared/crypto.ts';
+import {
+  banEntity,
+  checkActiveBan,
+  clearDbLockout,
+  extractTrustedClientIp,
+  hashClientIp,
+  readDbLockout,
+  recordSecurityEvent,
+  writeDbLockout,
+} from '../_shared/security-defense.ts';
 
-const MAX_ATTEMPTS = 5;
-const COOLDOWN_LADDER_MS = [20_000, 60_000, 180_000, 600_000] as const;
-const MAX_MEM_LOCKOUTS = 2_000;
+const IP_LOCKOUT_THRESHOLD = 5;
+const IP_AUTOBAN_THRESHOLD = 8;
+const IP_COOLDOWN_LADDER_MS = [20_000, 60_000, 180_000, 600_000] as const;
 
-type LockoutRecord = {
-  failedAttempts: number;
-  lockoutCount: number;
-  lockedUntilMs: number;
-  updatedAtMs: number;
-};
+const GLOBAL_LOCK_KEY = 'global:pro-vault';
+const GLOBAL_FAILURE_THRESHOLD = 15;
+const GLOBAL_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
+const GLOBAL_WINDOW_MS = 15 * 60 * 1000; // 15-minute rolling failure window
 
-const memLockouts = new Map<string, LockoutRecord>();
-
-function extractClientIp(req: Request): string {
-  const cfIp = req.headers.get('cf-connecting-ip')?.trim();
-  if (cfIp) return cfIp;
-  const xff = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
-  if (xff) return xff;
-  const realIp = req.headers.get('x-real-ip')?.trim();
-  return realIp || 'unknown-ip';
-}
-
-function getServiceClient() {
+function getPrivateClient() {
   const url = Deno.env.get('SUPABASE_URL')?.trim();
   const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
   if (!url || !serviceKey) return null;
@@ -53,91 +49,6 @@ function getServiceClient() {
     db: { schema: 'private' },
     auth: { persistSession: false, autoRefreshToken: false },
   });
-}
-
-function pruneMemLockouts(nowMs: number): void {
-  if (memLockouts.size <= MAX_MEM_LOCKOUTS) return;
-  for (const [k, rec] of memLockouts.entries()) {
-    if (nowMs - rec.updatedAtMs > 3_600_000 && rec.lockedUntilMs <= nowMs) {
-      memLockouts.delete(k);
-    }
-  }
-}
-
-async function readLockout(key: string): Promise<LockoutRecord> {
-  const nowMs = Date.now();
-  const mem = memLockouts.get(key);
-
-  const client = getServiceClient();
-  if (client) {
-    try {
-      const { data, error } = await client
-        .from('security_lockouts')
-        .select('failed_attempts, lockout_count, locked_until')
-        .eq('lock_key', key)
-        .maybeSingle<{
-          failed_attempts: number;
-          lockout_count: number;
-          locked_until: string | null;
-        }>();
-
-      if (!error && data) {
-        const dbLockedUntil = data.locked_until ? Date.parse(data.locked_until) || 0 : 0;
-        const merged: LockoutRecord = {
-          failedAttempts: Math.max(data.failed_attempts ?? 0, mem?.failedAttempts ?? 0),
-          lockoutCount: Math.max(data.lockout_count ?? 0, mem?.lockoutCount ?? 0),
-          lockedUntilMs: Math.max(dbLockedUntil, mem?.lockedUntilMs ?? 0),
-          updatedAtMs: nowMs,
-        };
-        memLockouts.set(key, merged);
-        return merged;
-      }
-    } catch {
-      // Fall back cleanly to isolate memory if `private.security_lockouts` table is not created yet.
-    }
-  }
-
-  return (
-    mem ?? {
-      failedAttempts: 0,
-      lockoutCount: 0,
-      lockedUntilMs: 0,
-      updatedAtMs: nowMs,
-    }
-  );
-}
-
-async function writeLockout(key: string, rec: LockoutRecord): Promise<void> {
-  pruneMemLockouts(Date.now());
-  memLockouts.set(key, rec);
-
-  const client = getServiceClient();
-  if (!client) return;
-  try {
-    await client.from('security_lockouts').upsert(
-      {
-        lock_key: key,
-        failed_attempts: rec.failedAttempts,
-        lockout_count: rec.lockoutCount,
-        locked_until: rec.lockedUntilMs > 0 ? new Date(rec.lockedUntilMs).toISOString() : null,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'lock_key' },
-    );
-  } catch {
-    // Isolate memory still protects current instance when optional DB table is absent.
-  }
-}
-
-async function clearLockout(key: string): Promise<void> {
-  memLockouts.delete(key);
-  const client = getServiceClient();
-  if (!client) return;
-  try {
-    await client.from('security_lockouts').delete().eq('lock_key', key);
-  } catch {
-    // Ignore optional table cleanup failure.
-  }
 }
 
 Deno.serve(async (req: Request) => {
@@ -151,6 +62,29 @@ Deno.serve(async (req: Request) => {
     return jsonCorsResponse(req, 405, { ok: false, error: 'method_not_allowed' });
   }
 
+  const privateClient = getPrivateClient();
+  const clientIp = extractTrustedClientIp(req);
+  const ipHash = await hashClientIp(clientIp);
+  const ipBanKey = `ip:${ipHash}`;
+
+  // 1. Reject actively banned IPs immediately
+  const activeBan = await checkActiveBan(privateClient, [ipBanKey]);
+  if (activeBan.banned) {
+    await recordSecurityEvent(privateClient, {
+      severity: 'warn',
+      eventType: 'pro_vault_banned_attempt',
+      endpoint: 'pro-vault-verify',
+      ipHash,
+      detail: { reason: activeBan.reason, bannedUntilMs: activeBan.bannedUntilMs },
+    });
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'banned',
+      bannedUntilMs: activeBan.bannedUntilMs,
+      message: 'Địa chỉ truy cập đang tạm bị khóa do vi phạm bảo mật.',
+    });
+  }
+
   let body: { mode?: unknown; secret?: unknown; deviceId?: unknown };
   try {
     body = (await req.json()) as { mode?: unknown; secret?: unknown; deviceId?: unknown };
@@ -160,7 +94,6 @@ Deno.serve(async (req: Request) => {
 
   const mode = body.mode;
   const secret = typeof body.secret === 'string' ? body.secret : '';
-  const rawDeviceId = typeof body.deviceId === 'string' ? body.deviceId.trim().slice(0, 128) : '';
 
   if (mode !== 'password' && mode !== 'pin') {
     return jsonCorsResponse(req, 400, { ok: false, error: 'invalid_mode' });
@@ -185,62 +118,180 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  const clientIp = extractClientIp(req);
-  const lockKey = `pro:${await sha256Hex(`${clientIp}|${rawDeviceId || 'no-device'}`)}`;
+  // 2. Enforce 2-tier independent DB lockout: (a) pure IP AND (b) global Pro Vault
+  const ipLockKey = `pro_ip:${ipHash}`;
   const nowMs = Date.now();
-  const current = await readLockout(lockKey);
+  const [ipLock, globalLock] = await Promise.all([
+    readDbLockout(privateClient, ipLockKey),
+    readDbLockout(privateClient, GLOBAL_LOCK_KEY),
+  ]);
 
-  if (current.lockedUntilMs > nowMs) {
-    const retryAfterSec = Math.max(1, Math.ceil((current.lockedUntilMs - nowMs) / 1000));
+  const activeLockedUntil = Math.max(
+    ipLock.lockedUntilMs > nowMs ? ipLock.lockedUntilMs : 0,
+    globalLock.lockedUntilMs > nowMs ? globalLock.lockedUntilMs : 0,
+  );
+
+  if (activeLockedUntil > nowMs) {
+    const retryAfterSec = Math.max(1, Math.ceil((activeLockedUntil - nowMs) / 1000));
     return jsonCorsResponse(
       req,
       429,
       {
         ok: false,
         error: 'locked',
-        lockedUntilMs: current.lockedUntilMs,
+        lockedUntilMs: activeLockedUntil,
       },
       { 'Retry-After': String(retryAfterSec) },
     );
   }
 
+  // 3. Constant-time PBKDF2-SHA256 verification
   const normalizedSecret = mode === 'pin' ? secret.trim() : secret;
   const matched = await verifyProVaultSecret(mode, normalizedSecret, expectedHash);
 
   if (matched) {
-    await clearLockout(lockKey);
+    await Promise.all([
+      clearDbLockout(privateClient, ipLockKey),
+      recordSecurityEvent(privateClient, {
+        severity: 'info',
+        eventType: 'pro_vault_unlocked',
+        endpoint: 'pro-vault-verify',
+        ipHash,
+        detail: { mode },
+      }),
+    ]);
     return jsonCorsResponse(req, 200, {
       ok: true,
       mode,
-      verifiedAt: new Date().toISOString(),
+      verifiedAt: new Date(nowMs).toISOString(),
     });
   }
 
-  // Expired lockout resets current attempt window while preserving escalation count.
-  const baseAttempts = current.lockedUntilMs > 0 && current.lockedUntilMs <= nowMs ? 0 : current.failedAttempts;
-  const nextAttempts = baseAttempts + 1;
+  // 4. Failure path: update both pure-IP cumulative counter and global Pro Vault counter
+  const nextIpCumulative = ipLock.failedAttempts + 1;
+  const globalExpiredOrStale =
+    (globalLock.lockedUntilMs > 0 && globalLock.lockedUntilMs <= nowMs) ||
+    (globalLock.updatedAtMs > 0 && nowMs - globalLock.updatedAtMs > GLOBAL_WINDOW_MS);
+  const nextGlobalAttempts = (globalExpiredOrStale ? 0 : globalLock.failedAttempts) + 1;
 
-  if (nextAttempts >= MAX_ATTEMPTS) {
-    const cooldownIdx = Math.min(current.lockoutCount, COOLDOWN_LADDER_MS.length - 1);
-    const cooldownMs = COOLDOWN_LADDER_MS[cooldownIdx];
-    const lockedUntilMs = nowMs + cooldownMs;
-    await writeLockout(lockKey, {
-      failedAttempts: nextAttempts,
-      lockoutCount: current.lockoutCount + 1,
-      lockedUntilMs,
+  let globalLockedUntilMs = 0;
+  if (nextGlobalAttempts >= GLOBAL_FAILURE_THRESHOLD) {
+    globalLockedUntilMs = nowMs + GLOBAL_COOLDOWN_MS;
+    await Promise.all([
+      writeDbLockout(privateClient, GLOBAL_LOCK_KEY, {
+        failedAttempts: nextGlobalAttempts,
+        lockoutCount: globalLock.lockoutCount + 1,
+        lockedUntilMs: globalLockedUntilMs,
+        updatedAtMs: nowMs,
+      }),
+      recordSecurityEvent(privateClient, {
+        severity: 'critical',
+        eventType: 'pro_vault_global_lockout',
+        endpoint: 'pro-vault-verify',
+        ipHash,
+        detail: {
+          mode,
+          globalFailures: nextGlobalAttempts,
+          lockedUntilMs: globalLockedUntilMs,
+        },
+      }),
+    ]);
+  } else {
+    await writeDbLockout(privateClient, GLOBAL_LOCK_KEY, {
+      failedAttempts: nextGlobalAttempts,
+      lockoutCount: globalLock.lockoutCount,
+      lockedUntilMs: 0,
       updatedAtMs: nowMs,
     });
+  }
+
+  // Log every invalid attempt (`warn`)
+  await recordSecurityEvent(privateClient, {
+    severity: 'warn',
+    eventType: 'pro_vault_invalid_secret',
+    endpoint: 'pro-vault-verify',
+    ipHash,
+    detail: {
+      mode,
+      ipCumulativeFailures: nextIpCumulative,
+      globalFailures: nextGlobalAttempts,
+    },
+  });
+
+  // Auto-ban IP for 24h at >= 8 cumulative failures
+  if (nextIpCumulative >= IP_AUTOBAN_THRESHOLD) {
+    const ban = await banEntity(privateClient, {
+      banKey: ipBanKey,
+      banType: 'ip',
+      reason: `pro_vault_bruteforce (${nextIpCumulative} failed attempts)`,
+    });
+    await Promise.all([
+      writeDbLockout(privateClient, ipLockKey, {
+        failedAttempts: nextIpCumulative,
+        lockoutCount: ipLock.lockoutCount + 1,
+        lockedUntilMs: ban.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000,
+        updatedAtMs: nowMs,
+      }),
+      recordSecurityEvent(privateClient, {
+        severity: 'critical',
+        eventType: 'pro_vault_ip_autobanned',
+        endpoint: 'pro-vault-verify',
+        ipHash,
+        detail: {
+          mode,
+          ipCumulativeFailures: nextIpCumulative,
+          bannedUntilMs: ban.bannedUntilMs,
+          strikeCount: ban.strikeCount,
+        },
+      }),
+    ]);
+
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'banned',
+      bannedUntilMs: ban.bannedUntilMs,
+      attemptsRemaining: 0,
+      message: 'Phát hiện thử mật khẩu liên tục. Địa chỉ truy cập đã bị khóa 24 giờ.',
+    });
+  }
+
+  // Trigger IP lockout cooldown at >= 5 failures
+  if (nextIpCumulative >= IP_LOCKOUT_THRESHOLD) {
+    const cooldownIdx = Math.min(ipLock.lockoutCount, IP_COOLDOWN_LADDER_MS.length - 1);
+    const ipLockedUntilMs = nowMs + IP_COOLDOWN_LADDER_MS[cooldownIdx];
+    const effectiveLockedUntilMs = Math.max(ipLockedUntilMs, globalLockedUntilMs);
+
+    await Promise.all([
+      writeDbLockout(privateClient, ipLockKey, {
+        failedAttempts: nextIpCumulative,
+        lockoutCount: ipLock.lockoutCount + 1,
+        lockedUntilMs: ipLockedUntilMs,
+        updatedAtMs: nowMs,
+      }),
+      recordSecurityEvent(privateClient, {
+        severity: 'critical',
+        eventType: 'pro_vault_ip_lockout',
+        endpoint: 'pro-vault-verify',
+        ipHash,
+        detail: {
+          mode,
+          ipCumulativeFailures: nextIpCumulative,
+          lockedUntilMs: effectiveLockedUntilMs,
+        },
+      }),
+    ]);
+
     return jsonCorsResponse(req, 401, {
       ok: false,
       error: 'invalid_secret',
       attemptsRemaining: 0,
-      lockedUntilMs,
+      lockedUntilMs: effectiveLockedUntilMs,
     });
   }
 
-  await writeLockout(lockKey, {
-    failedAttempts: nextAttempts,
-    lockoutCount: current.lockoutCount,
+  await writeDbLockout(privateClient, ipLockKey, {
+    failedAttempts: nextIpCumulative,
+    lockoutCount: ipLock.lockoutCount,
     lockedUntilMs: 0,
     updatedAtMs: nowMs,
   });
@@ -248,6 +299,7 @@ Deno.serve(async (req: Request) => {
   return jsonCorsResponse(req, 401, {
     ok: false,
     error: 'invalid_secret',
-    attemptsRemaining: Math.max(0, MAX_ATTEMPTS - nextAttempts),
+    attemptsRemaining: Math.max(0, IP_LOCKOUT_THRESHOLD - nextIpCumulative),
+    ...(globalLockedUntilMs > 0 ? { lockedUntilMs: globalLockedUntilMs } : {}),
   });
 });

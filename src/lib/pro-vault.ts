@@ -2,19 +2,18 @@
  * Pro Vault — In-memory cryptographic lock for the exclusive "Gói Pro" tab.
  *
  * Security design:
- * - Zero plaintext secrets in source or compiled bundle; only salted
- *   PBKDF2-HMAC-SHA256 digests (`60_000` iterations) are stored and compared
- *   via constant-time hex comparison.
+ * - Zero secrets or password/PIN hashes exist in client source or compiled bundles.
+ * - ALL password and PIN verification runs strictly server-side through the
+ *   `/functions/v1/pro-vault-verify` Edge Function (`EXPO_PUBLIC_SERVER_SECURITY_MODE=1`).
  * - Strictly in-memory unlock state (never persisted to AsyncStorage /
  *   localStorage) so reload, sign-out, or switching accounts always re-locks.
  * - Reload-resistant brute-force lockout: failed attempts & cooldown expiry
- *   persist in AsyncStorage so refreshing the page cannot clear cooldown.
+ *   persist in AsyncStorage (synced with server-side DB lockout/ban timestamps).
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
 
-import { derivePbkdf2Sha256Hex, timingSafeEqualHex } from '@/lib/password-crypto';
 import { isServerSecurityEnabled, verifyProVaultRemote } from '@/lib/server-security';
 
 export const PRO_PIN_LENGTH = 7;
@@ -35,13 +34,6 @@ export type ProVaultUnlockInfo = {
   unlockedAt: string;
   method: ProAuthMethod;
 };
-
-const PRO_PBKDF2_ITERATIONS = 60_000;
-const PWD_SALT = 'k8t4-pro-vault-v2:pwd:';
-const PIN_SALT = 'k8t4-pro-vault-v2:pin:';
-
-const EXPECTED_PASSWORD_HASH = '6cc156fa84d295a6d9e01b5ddaf584d052060c212b37f71cd6b5e147f343f217';
-const EXPECTED_PIN_HASH = '46f35ed634bb14a9338487fea6cbaa455b5d17b3d14d18dd63822ee0dfdcede5';
 
 const PRO_VAULT_LOCKOUT_KEY = 'class10t4:pro-vault-lockout:v1';
 const PRO_VAULT_DEVICE_ID_KEY = 'class10t4:pro-vault-device-id:v1';
@@ -256,143 +248,96 @@ export async function verifyProVaultCredential(
     };
   }
 
-  // P0-B Server Security Mode: route strictly through `/functions/v1/pro-vault-verify`
-  // (never silently falls back to local verification on server rejection or network outage).
-  if (isServerSecurityEnabled()) {
-    const mode: ProAuthMethod = preferredMethod ?? (PIN_PATTERN.test(input) ? 'pin' : 'password');
-    const deviceId = await getOrCreateProDeviceId();
-    const remote = await verifyProVaultRemote({ mode, secret: input, deviceId });
-
-    if (remote.ok) {
-      failedAttempts = 0;
-      lockedUntilMs = 0;
-      await persistLockoutState();
-      unlockInfo = {
-        unlockedAt: new Date().toISOString(),
-        method: mode,
-      };
-      notifyListeners();
-      return {
-        ok: true,
-        method: mode,
-        remainingAttempts: PRO_MAX_ATTEMPTS,
-      };
-    }
-
-    if (remote.networkError) {
-      return {
-        ok: false,
-        remainingAttempts: Math.max(0, PRO_MAX_ATTEMPTS - failedAttempts),
-        error:
-          remote.error ||
-          'Không thể kết nối máy chủ xác thực Gói PRO. Vui lòng kiểm tra mạng và thử lại.',
-      };
-    }
-
-    const now = Date.now();
-    if (remote.lockedUntilMs && remote.lockedUntilMs > now) {
-      lockedUntilMs = Math.max(lockedUntilMs, remote.lockedUntilMs);
-      failedAttempts = PRO_MAX_ATTEMPTS;
-      await persistLockoutState();
-      notifyListeners();
-      const waitSec = Math.max(1, Math.ceil((lockedUntilMs - now) / 1000));
-      return {
-        ok: false,
-        lockedUntilMs,
-        remainingAttempts: 0,
-        error: `Tạm khóa xác thực do nhập sai nhiều lần. Vui lòng thử lại sau ${waitSec} giây.`,
-      };
-    }
-
-    // Do NOT count server configuration/5xx/non-401 errors against user lockout attempts.
-    if (remote.status !== 401 && remote.status !== 429) {
-      return {
-        ok: false,
-        remainingAttempts: Math.max(0, PRO_MAX_ATTEMPTS - failedAttempts),
-        error:
-          remote.error ||
-          'Máy chủ xác thực Gói PRO chưa sẵn sàng. Vui lòng thử lại sau.',
-      };
-    }
-
-    const remainingAttempts =
-      typeof remote.attemptsRemaining === 'number'
-        ? Math.max(0, remote.attemptsRemaining)
-        : Math.max(0, PRO_MAX_ATTEMPTS - (failedAttempts + 1));
-    failedAttempts = Math.min(
-      PRO_MAX_ATTEMPTS,
-      Math.max(failedAttempts + 1, PRO_MAX_ATTEMPTS - remainingAttempts),
-    );
-    await persistLockoutState();
+  // Strict Server-Only Verification: NEVER verify hashes locally on the client.
+  if (!isServerSecurityEnabled()) {
     return {
       ok: false,
-      remainingAttempts,
+      remainingAttempts: Math.max(0, PRO_MAX_ATTEMPTS - failedAttempts),
       error:
-        mode === 'pin'
-          ? `Mã PIN không chính xác (còn ${remainingAttempts} lần thử).`
-          : `Mật khẩu không chính xác (còn ${remainingAttempts} lần thử).`,
+        'Gói PRO yêu cầu bật chế độ xác thực máy chủ bảo mật (EXPO_PUBLIC_SERVER_SECURITY_MODE=1).',
     };
   }
 
-  let matchedMethod: ProAuthMethod | null = null;
+  const mode: ProAuthMethod = preferredMethod ?? (PIN_PATTERN.test(input) ? 'pin' : 'password');
+  const deviceId = await getOrCreateProDeviceId();
+  const remote = await verifyProVaultRemote({ mode, secret: input, deviceId });
 
-  if (preferredMethod === 'password') {
-    const pwdDigest = await derivePbkdf2Sha256Hex(input, PWD_SALT, PRO_PBKDF2_ITERATIONS);
-    if (timingSafeEqualHex(pwdDigest, EXPECTED_PASSWORD_HASH)) {
-      matchedMethod = 'password';
-    }
-  } else if (preferredMethod === 'pin') {
-    const pinDigest = await derivePbkdf2Sha256Hex(input, PIN_SALT, PRO_PBKDF2_ITERATIONS);
-    if (timingSafeEqualHex(pinDigest, EXPECTED_PIN_HASH)) {
-      matchedMethod = 'pin';
-    }
-  } else {
-    const [pwdDigest, pinDigest] = await Promise.all([
-      derivePbkdf2Sha256Hex(input, PWD_SALT, PRO_PBKDF2_ITERATIONS),
-      derivePbkdf2Sha256Hex(input, PIN_SALT, PRO_PBKDF2_ITERATIONS),
-    ]);
-    if (timingSafeEqualHex(pwdDigest, EXPECTED_PASSWORD_HASH)) {
-      matchedMethod = 'password';
-    } else if (PIN_PATTERN.test(input) && timingSafeEqualHex(pinDigest, EXPECTED_PIN_HASH)) {
-      matchedMethod = 'pin';
-    }
-  }
-
-  if (matchedMethod) {
+  if (remote.ok) {
     failedAttempts = 0;
     lockedUntilMs = 0;
     await persistLockoutState();
     unlockInfo = {
       unlockedAt: new Date().toISOString(),
-      method: matchedMethod,
+      method: mode,
     };
     notifyListeners();
     return {
       ok: true,
-      method: matchedMethod,
+      method: mode,
       remainingAttempts: PRO_MAX_ATTEMPTS,
     };
   }
 
-  failedAttempts += 1;
-  if (failedAttempts >= PRO_MAX_ATTEMPTS) {
-    lockedUntilMs = Date.now() + PRO_LOCKOUT_SECONDS * 1000;
+  if (remote.networkError) {
+    return {
+      ok: false,
+      remainingAttempts: Math.max(0, PRO_MAX_ATTEMPTS - failedAttempts),
+      error:
+        remote.error ||
+        'Không thể kết nối máy chủ xác thực Gói PRO. Vui lòng kiểm tra mạng và thử lại.',
+    };
+  }
+
+  const now = Date.now();
+  if (remote.lockedUntilMs && remote.lockedUntilMs > now) {
+    lockedUntilMs = Math.max(lockedUntilMs, remote.lockedUntilMs);
+    failedAttempts = PRO_MAX_ATTEMPTS;
     await persistLockoutState();
+    notifyListeners();
+    const waitSec = Math.max(1, Math.ceil((lockedUntilMs - now) / 1000));
     return {
       ok: false,
       lockedUntilMs,
       remainingAttempts: 0,
-      error: `Nhập sai quá ${PRO_MAX_ATTEMPTS} lần. Tạm khóa xác thực trong ${PRO_LOCKOUT_SECONDS} giây.`,
+      error: `Tạm khóa xác thực do nhập sai nhiều lần. Vui lòng thử lại sau ${waitSec} giây.`,
     };
   }
 
+  if (remote.status === 403 && remote.code === 'banned') {
+    return {
+      ok: false,
+      remainingAttempts: 0,
+      error:
+        remote.error ||
+        'Thiết bị hoặc địa chỉ mạng tạm thời bị chặn do vi phạm quy định bảo mật.',
+    };
+  }
+
+  // Do NOT count server configuration/5xx/non-401 errors against user lockout attempts.
+  if (remote.status !== 401 && remote.status !== 429) {
+    return {
+      ok: false,
+      remainingAttempts: Math.max(0, PRO_MAX_ATTEMPTS - failedAttempts),
+      error:
+        remote.error ||
+        'Máy chủ xác thực Gói PRO chưa sẵn sàng. Vui lòng thử lại sau.',
+    };
+  }
+
+  const remainingAttempts =
+    typeof remote.attemptsRemaining === 'number'
+      ? Math.max(0, remote.attemptsRemaining)
+      : Math.max(0, PRO_MAX_ATTEMPTS - (failedAttempts + 1));
+  failedAttempts = Math.min(
+    PRO_MAX_ATTEMPTS,
+    Math.max(failedAttempts + 1, PRO_MAX_ATTEMPTS - remainingAttempts),
+  );
   await persistLockoutState();
-  const remainingAttempts = Math.max(0, PRO_MAX_ATTEMPTS - failedAttempts);
   return {
     ok: false,
     remainingAttempts,
     error:
-      preferredMethod === 'pin'
+      mode === 'pin'
         ? `Mã PIN không chính xác (còn ${remainingAttempts} lần thử).`
         : `Mật khẩu không chính xác (còn ${remainingAttempts} lần thử).`,
   };

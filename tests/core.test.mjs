@@ -188,6 +188,9 @@ const edgeCrypto = await import(
 const edgeCors = await import(
   pathToFileURL(path.join(ROOT_DIR, 'supabase', 'functions', '_shared', 'cors.ts')).href
 );
+const edgeDefense = await import(
+  pathToFileURL(path.join(ROOT_DIR, 'supabase', 'functions', '_shared', 'security-defense.ts')).href
+);
 
 /* ---------- 1. Cloud Merge & Announcement Privacy / Replies / Pinned ---------- */
 
@@ -493,23 +496,61 @@ describe('password-crypto.ts & pro-vault.ts', () => {
     assert.equal(syncOk.ok, true);
   });
 
-  it('rejects wrong Pro Vault credentials and enforces lockout after PRO_MAX_ATTEMPTS', async () => {
+  it('enforces server-only Pro Vault verification with zero hardcoded client secrets/hashes', async () => {
     memoryStorage.clear();
     lockProVault();
     assert.equal(isProVaultUnlocked(), false);
+    assert.equal(getProLockoutRemainingMs(), 0);
 
-    const badPinFormat = await verifyProVaultCredential('pin', '123');
+    const emptyPin = await verifyProVaultCredential('', 'pin');
+    assert.equal(emptyPin.ok, false);
+
+    const badPinFormat = await verifyProVaultCredential('123', 'pin');
     assert.equal(badPinFormat.ok, false);
 
-    let lastResult = null;
-    for (let i = 0; i < PRO_MAX_ATTEMPTS; i += 1) {
-      lastResult = await verifyProVaultCredential('pin', '0000000');
-      assert.equal(lastResult.ok, false);
+    // Without EXPO_PUBLIC_SERVER_SECURITY_MODE=1, valid-shaped credentials MUST fail closed
+    // with server-required error and NEVER perform local hash verification.
+    const pinAttempt = await verifyProVaultCredential('0000000', 'pin');
+    assert.equal(pinAttempt.ok, false);
+    assert.match(pinAttempt.error ?? '', /EXPO_PUBLIC_SERVER_SECURITY_MODE=1/);
+    assert.equal(pinAttempt.remainingAttempts, PRO_MAX_ATTEMPTS);
+
+    const pwdAttempt = await verifyProVaultCredential('NotAValidSecret#2026', 'password');
+    assert.equal(pwdAttempt.ok, false);
+    assert.match(pwdAttempt.error ?? '', /EXPO_PUBLIC_SERVER_SECURITY_MODE=1/);
+    assert.equal(isProVaultUnlocked(), false);
+
+    // Static source-scan: zero hardcoded hashes or legacy passwords remain in client bundles
+    const proVaultSrc = fs.readFileSync(path.join(SRC_DIR, 'lib', 'pro-vault.ts'), 'utf8');
+    for (const forbidden of [
+      'EXPECTED_PASSWORD_HASH',
+      'EXPECTED_PIN_HASH',
+      'PWD_SALT',
+      'PIN_SALT',
+      'PRO_PBKDF2_ITERATIONS',
+    ]) {
+      assert.equal(
+        proVaultSrc.includes(forbidden),
+        false,
+        `src/lib/pro-vault.ts must not contain ${forbidden}`,
+      );
     }
 
-    assert.ok(lastResult.lockedUntilMs > Date.now());
-    assert.ok(getProLockoutRemainingMs() > 0);
-    assert.equal(isProVaultUnlocked(), false);
+    const authStoreSrc = fs.readFileSync(path.join(SRC_DIR, 'store', 'auth-store.tsx'), 'utf8');
+    for (const forbidden of ['APP_ACCESS_PASSWORD', 'TEACHER_ACCESS_PASSWORD']) {
+      assert.equal(
+        authStoreSrc.includes(forbidden),
+        false,
+        `src/store/auth-store.tsx must not contain ${forbidden}`,
+      );
+    }
+    const legacyLiteralPattern = new RegExp(`'${'vu'}${'quan'}'`, 'i');
+    assert.equal(
+      legacyLiteralPattern.test(authStoreSrc),
+      false,
+      'src/store/auth-store.tsx must not contain legacy hardcoded access password',
+    );
+
     memoryStorage.clear();
   });
 });
@@ -896,5 +937,248 @@ describe('supabase/functions/_shared/crypto.ts & cors.ts (P0-B parity)', () => {
     assert.ok(badPreflight);
     assert.equal(badPreflight.status, 403);
     assert.equal(badPreflight.headers.get('Access-Control-Allow-Origin'), null);
+  });
+});
+
+/* ---------- 10. 5-Layer Active Defense Engine (security-defense.ts) ---------- */
+
+describe('supabase/functions/_shared/security-defense.ts (5-Layer Active Defense)', () => {
+  function createMockClients() {
+    const bansTable = new Map();
+    const lockoutsTable = new Map();
+    const auditLogs = [];
+    const profileUpdates = [];
+    const authBans = [];
+    const signOuts = [];
+
+    const privateClient = {
+      from(table) {
+        if (table === 'security_bans') {
+          return {
+            select() {
+              return {
+                in: async (_col, keys) => ({
+                  data: keys.map((k) => bansTable.get(k)).filter(Boolean),
+                  error: null,
+                }),
+                eq: (_col, key) => ({
+                  maybeSingle: async () => ({ data: bansTable.get(key) ?? null, error: null }),
+                }),
+              };
+            },
+            upsert: async (row) => {
+              bansTable.set(row.ban_key, { ...row });
+              return { error: null };
+            },
+          };
+        }
+        if (table === 'security_lockouts') {
+          return {
+            select() {
+              return {
+                eq: (_col, key) => ({
+                  maybeSingle: async () => ({
+                    data: lockoutsTable.get(key) ?? null,
+                    error: null,
+                  }),
+                }),
+              };
+            },
+            upsert: async (row) => {
+              lockoutsTable.set(row.lock_key, { ...row });
+              return { error: null };
+            },
+            delete() {
+              return {
+                eq: async (_col, key) => {
+                  lockoutsTable.delete(key);
+                  return { error: null };
+                },
+              };
+            },
+          };
+        }
+        if (table === 'security_audit_logs') {
+          return {
+            insert: async (row) => {
+              auditLogs.push(row);
+              return { error: null };
+            },
+          };
+        }
+        throw new Error(`Unexpected private table: ${table}`);
+      },
+    };
+
+    const adminClient = {
+      from(table) {
+        if (table === 'profiles') {
+          return {
+            update(patch) {
+              return {
+                eq: async (col, val) => {
+                  profileUpdates.push({ col, val, patch });
+                  return { error: null };
+                },
+              };
+            },
+          };
+        }
+        throw new Error(`Unexpected public table: ${table}`);
+      },
+      auth: {
+        admin: {
+          updateUserById: async (uid, attrs) => {
+            authBans.push({ uid, attrs });
+            return { data: null, error: null };
+          },
+          signOut: async (jwt, scope) => {
+            signOuts.push({ jwt, scope });
+            return { data: null, error: null };
+          },
+        },
+      },
+    };
+
+    return {
+      privateClient,
+      adminClient,
+      bansTable,
+      lockoutsTable,
+      auditLogs,
+      profileUpdates,
+      authBans,
+      signOuts,
+    };
+  }
+
+  it('extractTrustedClientIp resists leading X-Forwarded-For spoofing and normalizes IPv4/IPv6', () => {
+    // 1. Prefers cf-connecting-ip over x-real-ip & x-forwarded-for
+    const reqCf = new Request('https://fn.local/test', {
+      headers: {
+        'cf-connecting-ip': '198.51.100.42',
+        'x-real-ip': '203.0.113.10',
+        'x-forwarded-for': '1.2.3.4, 203.0.113.99',
+      },
+    });
+    assert.equal(edgeDefense.extractTrustedClientIp(reqCf), '198.51.100.42');
+
+    // 2. Prefers x-real-ip when cf-connecting-ip is absent/invalid
+    const reqReal = new Request('https://fn.local/test', {
+      headers: {
+        'cf-connecting-ip': 'not-an-ip',
+        'x-real-ip': '203.0.113.10:54321',
+        'x-forwarded-for': '1.2.3.4, 203.0.113.99',
+      },
+    });
+    assert.equal(edgeDefense.extractTrustedClientIp(reqReal), '203.0.113.10');
+
+    // 3. Uses LAST valid IP in x-forwarded-for so spoofed leading attacker IPs cannot bypass bans
+    const reqXffSpoof = new Request('https://fn.local/test', {
+      headers: {
+        'x-forwarded-for': '1.2.3.4, 10.0.0.1, 203.0.113.9',
+      },
+    });
+    assert.equal(edgeDefense.extractTrustedClientIp(reqXffSpoof), '203.0.113.9');
+
+    // 4. Skips trailing garbage and normalizes bracketed IPv6 with port
+    const reqIpv6 = new Request('https://fn.local/test', {
+      headers: {
+        'x-forwarded-for': '1.1.1.1, [2001:DB8::1]:443, garbage',
+      },
+    });
+    assert.equal(edgeDefense.extractTrustedClientIp(reqIpv6), '2001:db8::1');
+
+    // 5. Safe fallback when no valid headers exist
+    const reqEmpty = new Request('https://fn.local/test');
+    assert.equal(edgeDefense.extractTrustedClientIp(reqEmpty), 'unknown-ip');
+  });
+
+  it('enforces escalating bans, DB lockouts, and active kill-switch revocation', async () => {
+    const mocks = createMockClients();
+    const ipHash1 = await edgeDefense.hashClientIp('203.0.113.9');
+    const ipHash2 = await edgeDefense.hashClientIp('  203.0.113.9  ');
+    assert.equal(ipHash1, ipHash2);
+    assert.match(ipHash1, /^[0-9a-f]{64}$/);
+
+    // Escalating bans: 1x -> 3x -> 7x duration across repeat strikes
+    const banKey = `ip:test-esc-${Date.now()}`;
+    const baseMs = 60_000;
+    const s1 = await edgeDefense.banEntity(mocks.privateClient, {
+      banKey,
+      banType: 'ip',
+      reason: 'strike-1',
+      durationMs: baseMs,
+    });
+    assert.equal(s1.strikeCount, 1);
+
+    const active1 = await edgeDefense.checkActiveBan(mocks.privateClient, [banKey]);
+    assert.equal(active1.banned, true);
+    assert.equal(active1.banKey, banKey);
+
+    const s2 = await edgeDefense.banEntity(mocks.privateClient, {
+      banKey,
+      banType: 'ip',
+      reason: 'strike-2',
+      durationMs: baseMs,
+    });
+    assert.equal(s2.strikeCount, 2);
+    assert.ok(s2.bannedUntilMs - s1.bannedUntilMs >= baseMs * 1.5);
+
+    const s3 = await edgeDefense.banEntity(mocks.privateClient, {
+      banKey,
+      banType: 'ip',
+      reason: 'strike-3',
+      durationMs: baseMs,
+    });
+    assert.equal(s3.strikeCount, 3);
+    assert.ok(s3.bannedUntilMs - s2.bannedUntilMs >= baseMs * 3.5);
+
+    // Persistent DB lockouts: write -> read -> clear
+    const lockKey = `test_lock_${Date.now()}`;
+    const lockedUntilMs = Date.now() + 30_000;
+    await edgeDefense.writeDbLockout(mocks.privateClient, lockKey, {
+      failedAttempts: 5,
+      lockoutCount: 1,
+      lockedUntilMs,
+      updatedAtMs: Date.now(),
+    });
+    const readBack = await edgeDefense.readDbLockout(mocks.privateClient, lockKey);
+    assert.equal(readBack.failedAttempts, 5);
+    assert.equal(readBack.lockoutCount, 1);
+    assert.equal(readBack.lockedUntilMs, lockedUntilMs);
+
+    await edgeDefense.clearDbLockout(mocks.privateClient, lockKey);
+    const afterClear = await edgeDefense.readDbLockout(mocks.privateClient, lockKey);
+    assert.equal(afterClear.failedAttempts, 0);
+    assert.equal(afterClear.lockedUntilMs, 0);
+
+    // Active kill-switch: bans user + IP, blocks profile, bans GoTrue user, signs out JWT, logs critical
+    const userId = `uid-idor-${Date.now()}`;
+    const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.payload.sig';
+    await edgeDefense.blockAndRevokeUser(mocks.adminClient, mocks.privateClient, {
+      userId,
+      userJwt: fakeJwt,
+      ipHash: ipHash1,
+      endpoint: 'drive-proxy',
+      eventType: 'unauthorized_drive_delete',
+      reason: 'IDOR test',
+      detail: { driveFileId: 'drv-victim-1' },
+    });
+
+    assert.equal(mocks.bansTable.has(`user:${userId}`), true);
+    assert.equal(mocks.bansTable.has(`ip:${ipHash1}`), true);
+    assert.equal(mocks.profileUpdates.length, 1);
+    assert.equal(mocks.profileUpdates[0].val, userId);
+    assert.equal(mocks.profileUpdates[0].patch.status, 'blocked');
+    assert.equal(mocks.authBans.length, 1);
+    assert.equal(mocks.authBans[0].uid, userId);
+    assert.equal(mocks.authBans[0].attrs.ban_duration, '24h');
+    assert.equal(mocks.signOuts.length, 1);
+    assert.equal(mocks.signOuts[0].jwt, fakeJwt);
+    assert.equal(mocks.signOuts[0].scope, 'global');
+    assert.equal(mocks.auditLogs.length, 1);
+    assert.equal(mocks.auditLogs[0].severity, 'critical');
+    assert.equal(mocks.auditLogs[0].event_type, 'unauthorized_drive_delete');
   });
 });

@@ -5,7 +5,7 @@
  * 1. 1-tap Google & GitHub OAuth sign-in (returning users enter immediately;
  *    first-time OAuth users complete profile onboarding or link an existing Mã ID).
  * 2. Gmail + Password registration & login (preserving full backward compatibility
- *    with Mã ID lớp + personal password and teacher quick-login code `K8T4`).
+ *    with Mã ID lớp + personal password and server-verified teacher invite codes).
  * 3. Self-service "Quên mật khẩu?" email reset + dedicated "Đặt mật khẩu mới"
  *    recovery screen when opening the private reset link from Gmail.
  * 4. Graceful handling for pending Gmail confirmation and unconfigured OAuth providers.
@@ -14,7 +14,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useEffect, useState, type ReactNode } from 'react';
+import { memo, useEffect, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -117,7 +117,7 @@ function triggerHaptic(type: 'light' | 'success' | 'error' = 'light'): void {
 
 /* ---------- Shared Visual Primitives ---------- */
 
-function AuthBackdrop({ children }: { children: ReactNode }) {
+const AuthBackdrop = memo(function AuthBackdrop({ children }: { children: ReactNode }) {
   const theme = useTheme();
   const isDark = useIsDark();
   const gradient = useBrandGradient();
@@ -175,9 +175,9 @@ function AuthBackdrop({ children }: { children: ReactNode }) {
       </KeyboardAvoidingView>
     </View>
   );
-}
+});
 
-function GlassAuthCard({ children }: { children: ReactNode }) {
+const GlassAuthCard = memo(function GlassAuthCard({ children }: { children: ReactNode }) {
   const isDark = useIsDark();
   const theme = useTheme();
 
@@ -187,15 +187,9 @@ function GlassAuthCard({ children }: { children: ReactNode }) {
         styles.glassCard,
         Shadow.floating,
         {
-          backgroundColor: isDark ? 'rgba(24, 17, 14, 0.86)' : 'rgba(255, 253, 249, 0.92)',
-          borderColor: isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(180, 140, 90, 0.26)',
+          backgroundColor: isDark ? 'rgba(24, 17, 14, 0.94)' : 'rgba(255, 253, 249, 0.96)',
+          borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(180, 140, 90, 0.28)',
         },
-        Platform.OS === 'web'
-          ? ({
-              backdropFilter: 'blur(26px) saturate(180%)',
-              WebkitBackdropFilter: 'blur(26px) saturate(180%)',
-            } as object)
-          : null,
       ]}>
       <View
         pointerEvents="none"
@@ -207,9 +201,9 @@ function GlassAuthCard({ children }: { children: ReactNode }) {
       {children}
     </View>
   );
-}
+});
 
-function BrandHeroHeader({
+const BrandHeroHeader = memo(function BrandHeroHeader({
   isCloudSyncEnabled,
   studentCount,
   teacherCount,
@@ -282,7 +276,7 @@ function BrandHeroHeader({
       </View>
     </View>
   );
-}
+});
 
 type StyledInputProps = {
   label?: string;
@@ -304,7 +298,7 @@ type StyledInputProps = {
   editable?: boolean;
 };
 
-function AuthInput({
+const AuthInput = memo(function AuthInput({
   label,
   value,
   onChangeText,
@@ -401,7 +395,7 @@ function AuthInput({
       ) : null}
     </View>
   );
-}
+});
 
 function PasswordStrengthMeter({ password }: { password: string }) {
   const theme = useTheme();
@@ -916,7 +910,7 @@ function OAuthOnboardingView({ user }: { user: PendingOAuthUser }) {
     }
 
     if (roleKind !== 'student' && !accessCode.trim()) {
-      setLocalError('Vui lòng nhập Mã xác thực Giáo viên của lớp 10T4.');
+      setLocalError('Vui lòng nhập Mã mời giáo viên của lớp 10T4.');
       triggerHaptic('error');
       return;
     }
@@ -1335,18 +1329,18 @@ function OAuthOnboardingView({ user }: { user: PendingOAuthUser }) {
                   ) : null}
 
                   <AuthInput
-                    label="Mã xác thực Giáo viên"
+                    label="Mã mời giáo viên"
                     value={accessCode}
                     onChangeText={(v) => {
                       setAccessCode(v);
                       setLocalError(null);
                     }}
-                    placeholder="Nhập mã xác thực GV lớp 10T4"
+                    placeholder="Nhập mã mời giáo viên do GVCN cấp"
                     icon="key-outline"
                     secure
                     showPassword={showAccessCode}
                     onToggleShowPassword={() => setShowAccessCode((v) => !v)}
-                    hint="Chỉ giáo viên được cấp mã mới tạo được tài khoản GV."
+                    hint="Xác thực trên máy chủ — chỉ giáo viên được cấp mã mời mới tạo được tài khoản GV."
                   />
                 </>
               )}
@@ -2002,7 +1996,7 @@ function MainAuthPortal() {
     }
 
     if (regRole !== 'student' && !regAccessCode.trim()) {
-      setLocalError('Vui lòng nhập Mã xác thực Giáo viên của lớp 10T4.');
+      setLocalError('Vui lòng nhập Mã mời giáo viên của lớp 10T4.');
       triggerHaptic('error');
       return;
     }
@@ -2292,7 +2286,7 @@ function MainAuthPortal() {
                     }}
                     placeholder={
                       loginRole === 'teacher' && !loginIdentifier.trim()
-                        ? 'Nhập mật khẩu cá nhân hoặc mã xác thực GV'
+                        ? 'Nhập mật khẩu cá nhân hoặc mã mời giáo viên'
                         : 'Nhập mật khẩu của bạn'
                     }
                     icon="lock-closed-outline"
@@ -2594,18 +2588,18 @@ function MainAuthPortal() {
                       ) : null}
 
                       <AuthInput
-                        label="Mã xác thực Giáo viên"
+                        label="Mã mời giáo viên"
                         value={regAccessCode}
                         onChangeText={(v) => {
                           setRegAccessCode(v);
                           setLocalError(null);
                         }}
-                        placeholder="Nhập mã xác thực GV lớp 10T4"
+                        placeholder="Nhập mã mời giáo viên do GVCN cấp"
                         icon="key-outline"
                         secure
                         showPassword={showRegAccessCode}
                         onToggleShowPassword={() => setShowRegAccessCode((v) => !v)}
-                        hint="Bảo vệ quyền quản trị — chỉ Giáo viên có mã mới đăng ký được."
+                        hint="Xác thực trên máy chủ — chỉ Giáo viên có mã mời hợp lệ mới đăng ký được."
                       />
                     </>
                   )}
