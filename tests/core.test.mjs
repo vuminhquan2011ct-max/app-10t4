@@ -177,9 +177,23 @@ const { isSafeHttpUrl, sanitizeHttpUrl } = await import('@/lib/url-safety');
 const {
   cacheLocalPreviewUri,
   evictLocalPreviewUri,
+  formatUploaderRoleLabel,
   getLocalPreviewUri,
   revokeAllLocalPreviewUris,
 } = await import('@/lib/drive');
+const {
+  TIMETABLE_PHOTO_TAG,
+  isTimetablePhotoItem,
+  stripTimetableTag,
+} = await import('@/lib/drive-gallery');
+const {
+  activateShieldLock,
+  clearShieldLock,
+  detectClientAutomationSignals,
+  getShieldLockState,
+  isHoneypotDecoyPath,
+  isShieldLocked,
+} = await import('@/lib/client-shield');
 const { isAccountTombstoned, isBeforeResetEpoch } = await import('@/lib/account-core');
 const { buildWeeklyZaloReport } = await import('@/lib/weekly-zalo-report');
 const edgeCrypto = await import(
@@ -375,6 +389,97 @@ describe('computeOfficerPermissions (src/lib/officer-roles.ts)', () => {
     assert.equal(teacher.canRecordStudyClassWide, true);
     assert.equal(teacher.canRecordStudyForStudent({ id: 'stu-x', group: 'Tổ 4' }), true);
     assert.equal(teacher.canPostAnnouncements, true);
+    assert.equal(teacher.canManageTimetablePhoto, true);
+  });
+
+  it('restricts Timetable photo management strictly to Ban cán sự (officers/editor) & GVCN', () => {
+    const allowedCases = [
+      {
+        label: 'GVCN',
+        params: { isTeacher: true, isSubjectTeacher: false, memberRole: 'teacher', currentStudent: null },
+      },
+      {
+        label: 'Editor role (Ban cán sự)',
+        params: { isTeacher: false, isSubjectTeacher: false, memberRole: 'editor', currentStudent: null },
+      },
+      {
+        label: 'Lớp trưởng',
+        params: {
+          isTeacher: false,
+          isSubjectTeacher: false,
+          memberRole: 'student',
+          currentStudent: { id: 'stu-1', positions: ['Lớp trưởng'], group: 'Tổ 1' },
+        },
+      },
+      {
+        label: 'Lớp phó học tập',
+        params: {
+          isTeacher: false,
+          isSubjectTeacher: false,
+          memberRole: 'student',
+          currentStudent: { id: 'stu-2', positions: ['Lớp phó học tập'], group: 'Tổ 2' },
+        },
+      },
+      {
+        label: 'Tổ trưởng',
+        params: {
+          isTeacher: false,
+          isSubjectTeacher: false,
+          memberRole: 'student',
+          currentStudent: { id: 'stu-3', positions: ['Tổ trưởng'], group: 'Tổ 3' },
+        },
+      },
+      {
+        label: 'Custom officer position',
+        params: {
+          isTeacher: false,
+          isSubjectTeacher: false,
+          memberRole: 'student',
+          currentStudent: { id: 'stu-4', positions: ['Thủ quỹ lớp'], group: 'Tổ 4' },
+        },
+      },
+    ];
+
+    for (const c of allowedCases) {
+      const perms = computeOfficerPermissions(c.params);
+      assert.equal(perms.canManageTimetablePhoto, true, `${c.label} must be allowed to upload/manage timetable photo`);
+    }
+
+    const regularStudent = computeOfficerPermissions({
+      isTeacher: false,
+      isSubjectTeacher: false,
+      memberRole: 'student',
+      currentStudent: { id: 'stu-9', positions: [], position: null, group: 'Tổ 1' },
+    });
+    assert.equal(regularStudent.canManageTimetablePhoto, false);
+
+    const subjectTeacher = computeOfficerPermissions({
+      isTeacher: false,
+      isSubjectTeacher: true,
+      memberRole: 'subject_teacher',
+      currentStudent: null,
+    });
+    assert.equal(subjectTeacher.canManageTimetablePhoto, false);
+
+    assert.equal(formatUploaderRoleLabel('editor', 'Lớp trưởng'), 'Ban cán sự · Lớp trưởng');
+    assert.equal(formatUploaderRoleLabel('editor', null), 'Ban cán sự');
+    assert.equal(
+      isTimetablePhotoItem({
+        itemType: 'photo',
+        caption: `${TIMETABLE_PHOTO_TAG} Thời khóa biểu lớp 10T4`,
+        category: 'class_photo',
+      }),
+      true,
+    );
+    assert.equal(
+      isTimetablePhotoItem({
+        itemType: 'photo',
+        caption: 'Ảnh sinh hoạt lớp',
+        category: 'class_photo',
+      }),
+      false,
+    );
+    assert.equal(stripTimetableTag('[TKB] Ảnh lớp [tkb] vui vẻ'), 'Ảnh lớp vui vẻ');
   });
 });
 
@@ -1180,5 +1285,154 @@ describe('supabase/functions/_shared/security-defense.ts (5-Layer Active Defense
     assert.equal(mocks.auditLogs.length, 1);
     assert.equal(mocks.auditLogs[0].severity, 'critical');
     assert.equal(mocks.auditLogs[0].event_type, 'unauthorized_drive_delete');
+  });
+});
+
+/* ---------- 11. Shield v2 AI-Bot Catcher, Rate Limiter, Honeypot & Anti-AI Headers ---------- */
+
+describe('Shield v2 AI-Bot Detection, Rate Limiter & Client Lockout', () => {
+  it('catches AI scrapers, headless browsers, exploit scanners, SQLi/XSS & honeypots with zero human false positives', () => {
+    // Normal Chrome student browser -> clean (score 0)
+    const cleanChrome = edgeDefense.inspectRequestThreat(
+      new Request('https://fn.local/auth-gateway', {
+        method: 'POST',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+      }),
+      { action: 'login_by_id', loginId: '10T4-01', password: 'normal-password' },
+    );
+    assert.equal(cleanChrome.shouldBan, false);
+    assert.equal(cleanChrome.category, 'none');
+
+    // Normal Expo / Android OkHttp mobile app -> clean (score 0)
+    const cleanMobile = edgeDefense.inspectRequestThreat(
+      new Request('https://fn.local/drive-proxy', {
+        method: 'POST',
+        headers: { 'User-Agent': 'okhttp/4.12.0' },
+      }),
+      { action: 'upload', fileName: 'tkb.jpg', fileBase64: 'AAA' },
+    );
+    assert.equal(cleanMobile.shouldBan, false);
+
+    // AI scraper User-Agent (GPTBot / ClaudeBot / Firecrawl) -> instant ban
+    const aiBot = edgeDefense.inspectRequestThreat(
+      new Request('https://fn.local/auth-gateway', {
+        method: 'POST',
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)' },
+      }),
+    );
+    assert.equal(aiBot.shouldBan, true);
+    assert.equal(aiBot.category, 'ai_bot');
+
+    // Headless Playwright / Puppeteer / Selenium -> instant ban
+    const headless = edgeDefense.inspectRequestThreat(
+      new Request('https://fn.local/auth-gateway', {
+        method: 'POST',
+        headers: { 'User-Agent': 'Mozilla/5.0 HeadlessChrome/130.0.0.0 Playwright/1.48' },
+      }),
+    );
+    assert.equal(headless.shouldBan, true);
+    assert.equal(headless.category, 'headless_automation');
+
+    // Exploit scanner (sqlmap / nuclei) -> instant ban
+    const scanner = edgeDefense.inspectRequestThreat(
+      new Request('https://fn.local/auth-gateway', {
+        method: 'POST',
+        headers: { 'User-Agent': 'sqlmap/1.8.4#stable' },
+      }),
+    );
+    assert.equal(scanner.shouldBan, true);
+    assert.equal(scanner.category, 'exploit_scanner');
+
+    // Invisible Honeypot field filled by bot -> instant ban
+    const hpTrip = edgeDefense.inspectRequestThreat(
+      new Request('https://fn.local/auth-gateway', {
+        method: 'POST',
+        headers: { 'User-Agent': 'Mozilla/5.0 Chrome/131.0' },
+      }),
+      { action: 'login_by_id', loginId: '10T4-01', _hp_field: 'https://bot-spam.example' },
+    );
+    assert.equal(hpTrip.shouldBan, true);
+    assert.equal(hpTrip.category, 'honeypot_trap');
+
+    // SQLi / XSS payload -> instant ban
+    const sqli = edgeDefense.inspectRequestThreat(
+      new Request('https://fn.local/auth-gateway', {
+        method: 'POST',
+        headers: { 'User-Agent': 'Mozilla/5.0 Chrome/131.0' },
+      }),
+      { action: 'login_by_id', loginId: "admin' UNION SELECT password FROM users--" },
+    );
+    assert.equal(sqli.shouldBan, true);
+    assert.equal(sqli.category, 'injection_payload');
+
+    assert.match(edgeDefense.generateIncidentId(), /^SHD-[0-9A-F]{8}$/);
+  });
+
+  it('enforces sliding-window rate limits per IP cleanly', async () => {
+    const key = `rl:test:${Date.now()}`;
+    const r1 = await edgeDefense.checkRateLimit(null, key, 2, 60_000);
+    const r2 = await edgeDefense.checkRateLimit(null, key, 2, 60_000);
+    const r3 = await edgeDefense.checkRateLimit(null, key, 2, 60_000);
+
+    assert.equal(r1.allowed, true);
+    assert.equal(r2.allowed, true);
+    assert.equal(r3.allowed, false);
+    assert.equal(r3.count, 3);
+    assert.ok(r3.retryAfterSec >= 1);
+  });
+
+  it('detects client automation signals, honeypot decoy routes, lockdown store & anti-AI headers', () => {
+    assert.deepEqual(
+      detectClientAutomationSignals({
+        userAgent: 'Mozilla/5.0 Chrome/131.0 Safari/537.36',
+        webdriver: false,
+        windowKeys: ['localStorage', 'fetch'],
+        documentKeys: ['title', 'body'],
+      }),
+      [],
+    );
+
+    const botSignals = detectClientAutomationSignals({
+      userAgent: 'Mozilla/5.0 HeadlessChrome/131.0',
+      webdriver: true,
+      windowKeys: ['__playwright'],
+      documentKeys: ['$cdc_asdjflasutopfhvcZLmcfl_'],
+    });
+    assert.ok(botSignals.includes('navigator_webdriver'));
+    assert.ok(botSignals.includes('win___playwright'));
+    assert.ok(botSignals.includes('doc_chromedriver_cdc'));
+
+    // Decoy hacker routes trigger trap; normal app routes & typos do NOT
+    assert.equal(isHoneypotDecoyPath('/wp-admin'), true);
+    assert.equal(isHoneypotDecoyPath('/.env.production'), true);
+    assert.equal(isHoneypotDecoyPath('/phpmyadmin/index.php'), true);
+    assert.equal(isHoneypotDecoyPath('/api/internal-admin-dump'), true);
+    assert.equal(isHoneypotDecoyPath('/schedule'), false);
+    assert.equal(isHoneypotDecoyPath('/gallery'), false);
+    assert.equal(isHoneypotDecoyPath('/typo-page-123'), false);
+
+    // Shield lockdown reactive store
+    clearShieldLock();
+    assert.equal(isShieldLocked(), false);
+    const locked = activateShieldLock({
+      category: 'honeypot_trap',
+      reason: 'Decoy test',
+      bannedUntilMs: Date.now() + 60_000,
+    });
+    assert.equal(isShieldLocked(), true);
+    assert.equal(getShieldLockState()?.incidentId, locked.incidentId);
+    clearShieldLock();
+    assert.equal(isShieldLocked(), false);
+
+    // Anti-AI robots.txt & X-Robots-Tag headers present
+    const robots = fs.readFileSync(path.join(ROOT_DIR, 'public', 'robots.txt'), 'utf8');
+    assert.match(robots, /User-agent:\s*GPTBot/i);
+    assert.match(robots, /User-agent:\s*ClaudeBot/i);
+    const vercelCfg = fs.readFileSync(path.join(ROOT_DIR, 'vercel.json'), 'utf8');
+    assert.match(vercelCfg, /X-Robots-Tag/);
+    assert.match(vercelCfg, /noai/);
   });
 });

@@ -27,6 +27,7 @@ import {
   View,
 } from 'react-native';
 
+import { ProSecurityRadar } from '@/components/pro-security-radar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -37,9 +38,11 @@ import { useToast } from '@/components/ui/toast';
 import { formatPoints } from '@/constants/entry-meta';
 import { Radius, Shadow, Spacing, type ThemeColor } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
+import { activateShieldLock } from '@/lib/client-shield';
 import { todayIso } from '@/lib/date';
 import { DRIVE_CONFIG } from '@/lib/drive';
 import { useDriveGallery } from '@/lib/drive-gallery';
+import { reportSecurityTrapRemote } from '@/lib/server-security';
 import {
   buildClassRecordsExcelCsv,
   buildDriveMediaExcelCsv,
@@ -164,6 +167,7 @@ function ProLockedVault() {
 
   const [authTab, setAuthTab] = useState<ProAuthMethod>('password');
   const [password, setPassword] = useState('');
+  const [hpTrap, setHpTrap] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [pin, setPin] = useState('');
   const [isFocused, setIsFocused] = useState(true);
@@ -251,6 +255,19 @@ function ProLockedVault() {
   );
 
   const handlePasswordSubmit = () => {
+    if (hpTrap.trim().length > 0) {
+      activateShieldLock({
+        category: 'honeypot_trap',
+        reason: 'Phát hiện bot tự động điền trường bẫy Honeypot tại Gói Pro.',
+        signals: ['honeypot_pro_vault'],
+      });
+      void reportSecurityTrapRemote({
+        trapType: 'honeypot_form',
+        path: '/pro',
+        signals: ['honeypot_pro_vault'],
+      });
+      return;
+    }
     if (!password) {
       setErrorMsg('Vui lòng nhập mật khẩu xác thực.');
       return;
@@ -423,6 +440,20 @@ function ProLockedVault() {
 
           {authTab === 'password' ? (
             <View style={styles.pwdPanel}>
+              {/* Invisible Honeypot field: ignored by humans & screen readers, catches form-filling AI bots */}
+              <View
+                pointerEvents="none"
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+                style={styles.honeypotWrap}>
+                <TextInput
+                  value={hpTrap}
+                  onChangeText={setHpTrap}
+                  autoComplete="off"
+                  tabIndex={-1}
+                  placeholder="company_website"
+                />
+              </View>
               <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
                 MẬT KHẨU XÁC THỰC GÓI PRO
               </Text>
@@ -616,6 +647,7 @@ function ProUnlockedCenter({
   const { showToast } = useToast();
   const {
     classInfo,
+    isTeacher,
     students,
     entries,
     attendance,
@@ -1175,6 +1207,13 @@ function ProUnlockedCenter({
         ))}
       </FadeIn>
 
+      {/* GVCN Live AI-Bot & Intrusion Security Radar */}
+      {isTeacher ? (
+        <FadeIn index={5}>
+          <ProSecurityRadar />
+        </FadeIn>
+      ) : null}
+
       {/* Pro System Audit Log */}
       <FadeIn index={5}>
         <SectionHeader
@@ -1302,6 +1341,15 @@ const styles = StyleSheet.create({
   flex: { flex: 1 },
   pressed: { opacity: 0.82, transform: [{ scale: 0.98 }] },
   disabledBtn: { opacity: 0.5 },
+  honeypotWrap: {
+    position: 'absolute',
+    left: -9999,
+    top: -9999,
+    width: 1,
+    height: 1,
+    opacity: 0,
+    overflow: 'hidden',
+  },
 
   /* Locked Obsidian + Gold Hero */
   vaultHero: {

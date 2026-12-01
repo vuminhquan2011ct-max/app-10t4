@@ -22,11 +22,15 @@ import {
 } from '../_shared/cors.ts';
 import { verifyProVaultSecret } from '../_shared/crypto.ts';
 import {
+  applyTarpitDelay,
   banEntity,
   checkActiveBan,
+  checkRateLimit,
   clearDbLockout,
   extractTrustedClientIp,
+  generateIncidentId,
   hashClientIp,
+  inspectRequestThreat,
   readDbLockout,
   recordSecurityEvent,
   writeDbLockout,
@@ -67,7 +71,7 @@ Deno.serve(async (req: Request) => {
   const ipHash = await hashClientIp(clientIp);
   const ipBanKey = `ip:${ipHash}`;
 
-  // 1. Reject actively banned IPs immediately
+  // 1. Reject actively banned IPs immediately (with bounded server tarpit)
   const activeBan = await checkActiveBan(privateClient, [ipBanKey]);
   if (activeBan.banned) {
     await recordSecurityEvent(privateClient, {
@@ -77,6 +81,7 @@ Deno.serve(async (req: Request) => {
       ipHash,
       detail: { reason: activeBan.reason, bannedUntilMs: activeBan.bannedUntilMs },
     });
+    await applyTarpitDelay(1_600);
     return jsonCorsResponse(req, 403, {
       ok: false,
       error: 'banned',
@@ -85,11 +90,86 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  let body: { mode?: unknown; secret?: unknown; deviceId?: unknown };
+  // 1b. Burst rate-limit guard on Pro Vault (20 req / 60s per IP)
+  const rl = await checkRateLimit(privateClient, `rl:provault:${ipHash}`, 20, 60_000);
+  if (!rl.allowed) {
+    if (rl.count >= 40) {
+      const incidentId = generateIncidentId();
+      const ban = await banEntity(privateClient, {
+        banKey: ipBanKey,
+        banType: 'ip',
+        reason: 'Automated brute-force burst on pro-vault-verify (>= 40 req/min)',
+      });
+      await recordSecurityEvent(privateClient, {
+        severity: 'critical',
+        eventType: 'pro_vault_burst_autoban',
+        endpoint: 'pro-vault-verify',
+        ipHash,
+        detail: { incidentId, count: rl.count, bannedUntilMs: ban.bannedUntilMs },
+      });
+      await applyTarpitDelay(2_000);
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'banned',
+        incidentId,
+        bannedUntilMs: ban.bannedUntilMs,
+        message: 'Phát hiện dò mã Pro Vault tự động. Địa chỉ đã bị khóa bảo vệ.',
+      });
+    }
+    return jsonCorsResponse(
+      req,
+      429,
+      {
+        ok: false,
+        error: 'rate_limited',
+        message: `Thao tác quá nhanh. Vui lòng thử lại sau ${rl.retryAfterSec} giây.`,
+      },
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
+  }
+
+  let body: Record<string, unknown>;
   try {
-    body = (await req.json()) as { mode?: unknown; secret?: unknown; deviceId?: unknown };
+    const parsed = await req.json();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return jsonCorsResponse(req, 400, { ok: false, error: 'invalid_json' });
+    }
+    body = parsed as Record<string, unknown>;
   } catch {
     return jsonCorsResponse(req, 400, { ok: false, error: 'invalid_json' });
+  }
+
+  // 1c. Multi-signal AI Bot, Headless Automation, Exploit Scanner & Honeypot Detection
+  const threat = inspectRequestThreat(req, body);
+  if (threat.shouldBan) {
+    const incidentId = generateIncidentId();
+    const ban = await banEntity(privateClient, {
+      banKey: ipBanKey,
+      banType: 'ip',
+      reason: `Shield v2 (${threat.category}) on pro-vault: ${threat.reasons.join(', ')}`,
+    });
+    await recordSecurityEvent(privateClient, {
+      severity: 'critical',
+      eventType: `blocked_${threat.category}`,
+      endpoint: 'pro-vault-verify',
+      ipHash,
+      detail: {
+        incidentId,
+        category: threat.category,
+        reasons: threat.reasons,
+        userAgent: threat.userAgent,
+        bannedUntilMs: ban.bannedUntilMs,
+      },
+    });
+    await applyTarpitDelay(2_200);
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'banned',
+      incidentId,
+      category: threat.category,
+      bannedUntilMs: ban.bannedUntilMs,
+      message: 'Phát hiện công cụ tự động / AI bot tại Gói Pro. Phiên truy cập đã bị khóa.',
+    });
   }
 
   const mode = body.mode;

@@ -9,6 +9,7 @@
  *   timeouts, Supabase Bearer JWTs when signed in, and non-fatal diagnostics.
  */
 
+import { activateShieldLock, type ShieldLockCategory } from '@/lib/client-shield';
 import { reportNonFatal } from '@/lib/logger';
 import { isSupabaseConfigured, supabase, supabaseAnonKey, supabaseUrl } from '@/lib/supabase';
 
@@ -126,6 +127,37 @@ async function invokeEdgeFunction<T extends Record<string, unknown>>(
           ? parsed.message.trim()
           : undefined;
 
+    // Automatically trigger in-app Security Lockdown Overlay if server confirms an active ban.
+    if (
+      response.status === 403 &&
+      parsed &&
+      (parsed.error === 'banned' || parsed.error === 'forbidden_delete' || parsed.error === 'account_blocked')
+    ) {
+      const rawCat = typeof parsed.category === 'string' ? parsed.category : 'intrusion_ban';
+      const validCategories: ShieldLockCategory[] = [
+        'ai_bot',
+        'headless_automation',
+        'exploit_scanner',
+        'honeypot_trap',
+        'injection_payload',
+        'intrusion_ban',
+      ];
+      const category: ShieldLockCategory = validCategories.includes(rawCat as ShieldLockCategory)
+        ? (rawCat as ShieldLockCategory)
+        : 'intrusion_ban';
+      activateShieldLock({
+        category,
+        reason:
+          (typeof parsed.message === 'string' && parsed.message.trim()) ||
+          'Địa chỉ hoặc tài khoản của bạn đã bị khóa bởi hệ thống phòng thủ 10T4.',
+        incidentId: typeof parsed.incidentId === 'string' ? parsed.incidentId : undefined,
+        bannedUntilMs:
+          typeof parsed.bannedUntilMs === 'number' && Number.isFinite(parsed.bannedUntilMs)
+            ? parsed.bannedUntilMs
+            : undefined,
+      });
+    }
+
     return {
       ok: response.ok,
       status: response.status,
@@ -156,6 +188,7 @@ export type ProVaultRemoteInput = {
   mode: 'password' | 'pin';
   secret: string;
   deviceId?: string;
+  _hp_field?: string;
 };
 
 export type ProVaultRemoteResponse = {
@@ -183,6 +216,7 @@ export async function verifyProVaultRemote(
       mode: input.mode,
       secret: input.secret,
       ...(input.deviceId ? { deviceId: input.deviceId } : {}),
+      ...(input._hp_field ? { _hp_field: input._hp_field } : {}),
     },
     {
       timeoutMs: DEFAULT_EDGE_TIMEOUT_MS,
@@ -415,4 +449,176 @@ export async function callAuthGatewayVerifyTeacherInvite(
     reason: data?.reason,
     error: ok ? undefined : (data?.reason ?? data?.message ?? data?.error ?? res.error),
   };
+}
+
+/* ---------- 4. Shield v2 Security Trap & GVCN Live Security Radar ---------- */
+
+export interface SecurityTrapReportInput {
+  trapType: 'decoy_route' | 'honeypot_form' | 'headless_bot';
+  path?: string;
+  signals?: string[];
+}
+
+export interface SecurityTrapReportResponse {
+  ok: boolean;
+  trapped: boolean;
+  teacherBypass?: boolean;
+  incidentId?: string;
+  bannedUntilMs?: number | null;
+}
+
+/**
+ * Reports confirmed honeypot/decoy route probes or high-confidence headless AI browser
+ * automation to the `security-trap` Edge Function so the IP/account is logged and banned.
+ */
+export async function reportSecurityTrapRemote(
+  input: SecurityTrapReportInput,
+): Promise<SecurityTrapReportResponse> {
+  if (!isSupabaseConfigured) {
+    return { ok: false, trapped: false };
+  }
+
+  const res = await invokeEdgeFunction<{
+    ok?: boolean;
+    trapped?: boolean;
+    teacherBypass?: boolean;
+    incidentId?: string;
+    bannedUntilMs?: number | null;
+  }>(
+    'security-trap',
+    {
+      action: 'trap',
+      trapType: input.trapType,
+      path: input.path ?? '',
+      signals: (input.signals ?? []).slice(0, 12),
+    },
+    {
+      timeoutMs: 10_000,
+      requireAuth: false,
+      context: `security-trap:${input.trapType}`,
+    },
+  );
+
+  return {
+    ok: res.ok,
+    trapped: Boolean(res.data?.trapped || res.status === 403),
+    teacherBypass: Boolean(res.data?.teacherBypass),
+    incidentId: typeof res.data?.incidentId === 'string' ? res.data.incidentId : undefined,
+    bannedUntilMs:
+      typeof res.data?.bannedUntilMs === 'number' ? res.data.bannedUntilMs : null,
+  };
+}
+
+export interface SecurityBanItem {
+  banKey: string;
+  banType: 'ip' | 'user' | 'device';
+  reason: string;
+  strikeCount: number;
+  bannedUntil: string | null;
+  permanent: boolean;
+  updatedAt: string;
+}
+
+export interface SecurityAuditLogItem {
+  id: number;
+  createdAt: string;
+  severity: 'info' | 'warn' | 'critical';
+  eventType: string;
+  endpoint: string;
+  ipHashPrefix: string;
+  userId: string | null;
+  loginId: string | null;
+  detail: Record<string, unknown>;
+}
+
+export interface SecurityOverviewSnapshot {
+  generatedAt: string;
+  summary: {
+    totalActiveBans: number;
+    critical24h: number;
+    botsCaught24h: number;
+    trapsTriggered24h: number;
+    totalLogs24h: number;
+  };
+  activeBans: SecurityBanItem[];
+  recentLogs: SecurityAuditLogItem[];
+}
+
+/** GVCN-only RPC: fetches live active bans and forensic bot/intrusion logs. */
+export async function fetchSecurityOverviewRemote(
+  maxLogs = 40,
+): Promise<{ ok: boolean; data: SecurityOverviewSnapshot | null; error?: string }> {
+  if (!isSupabaseConfigured) {
+    return { ok: false, data: null, error: 'Chưa cấu hình kết nối máy chủ Supabase.' };
+  }
+  try {
+    const { data, error } = await supabase.rpc('app_security_overview', {
+      max_logs: maxLogs,
+    });
+    if (error) {
+      return { ok: false, data: null, error: error.message };
+    }
+    return { ok: true, data: (data as SecurityOverviewSnapshot) ?? null };
+  } catch (err) {
+    return {
+      ok: false,
+      data: null,
+      error: err instanceof Error ? err.message : 'Không thể tải dữ liệu Radar bảo mật.',
+    };
+  }
+}
+
+/** GVCN-only RPC: removes an active ban (and restores blocked profile if `user:<uuid>`). */
+export async function unbanSecurityKeyRemote(
+  banKey: string,
+): Promise<{ ok: boolean; removed?: boolean; restoredProfile?: boolean; error?: string }> {
+  if (!isSupabaseConfigured) {
+    return { ok: false, error: 'Chưa cấu hình kết nối máy chủ Supabase.' };
+  }
+  try {
+    const { data, error } = await supabase.rpc('app_security_unban', {
+      target_ban_key: banKey,
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    const parsed = (data ?? {}) as { ok?: boolean; removed?: boolean; restoredProfile?: boolean };
+    return {
+      ok: Boolean(parsed.ok ?? true),
+      removed: Boolean(parsed.removed),
+      restoredProfile: Boolean(parsed.restoredProfile),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Không thể gỡ khóa đối tượng này.',
+    };
+  }
+}
+
+/** GVCN-only RPC: manually bans an IP hash or user key for `durationHours` (<=0 = permanent). */
+export async function banSecurityKeyManualRemote(params: {
+  banKey: string;
+  banType?: 'ip' | 'user' | 'device';
+  reason?: string;
+  durationHours?: number;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!isSupabaseConfigured) {
+    return { ok: false, error: 'Chưa cấu hình kết nối máy chủ Supabase.' };
+  }
+  try {
+    const { error } = await supabase.rpc('app_security_ban_manual', {
+      target_ban_key: params.banKey,
+      target_ban_type: params.banType ?? 'ip',
+      ban_reason: params.reason ?? 'GVCN khóa thủ công',
+      duration_hours: params.durationHours ?? 24,
+    });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Không thể áp dụng lệnh khóa.',
+    };
+  }
 }

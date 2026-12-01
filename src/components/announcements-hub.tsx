@@ -19,16 +19,19 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useLocalSearchParams } from 'expo-router';
-import { useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useMemo, useRef, useState } from 'react';
 import {
+  FlatList,
   Platform,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { PageHeader } from '@/components/page-header';
 import { Avatar } from '@/components/ui/avatar';
@@ -53,7 +56,14 @@ import { Screen } from '@/components/ui/screen';
 import { TextField } from '@/components/ui/text-field';
 import { useToast } from '@/components/ui/toast';
 import { GROUP_PRESETS } from '@/constants/entry-meta';
-import { Radius, Shadow, Spacing, type ThemeColor } from '@/constants/theme';
+import {
+  MaxContentWidth,
+  Radius,
+  Shadow,
+  Spacing,
+  TabBarSpace,
+  type ThemeColor,
+} from '@/constants/theme';
 import {
   ANNOUNCEMENT_TAGS,
   ANNOUNCEMENT_TAG_LIST,
@@ -838,6 +848,74 @@ function AnnouncementComposer({
   );
 }
 
+/* ==================== ISOLATED REPLY COMPOSER & LIST HELPERS ==================== */
+
+const keyByAnnouncementId = (item: Announcement) => item.id;
+
+const ListItemGap = memo(function ListItemGap() {
+  return <View style={styles.itemGap} />;
+});
+
+/**
+ * Isolated reply input so typing a message never re-renders the announcements
+ * feed or any sibling post card.
+ */
+const AnnouncementReplyComposer = memo(function AnnouncementReplyComposer({
+  announcementId,
+  onSend,
+}: {
+  announcementId: string;
+  onSend: (announcementId: string, text: string) => void;
+}) {
+  const theme = useTheme();
+  const [draft, setDraft] = useState('');
+  const trimmed = draft.trim();
+
+  const submit = useCallback(() => {
+    const clean = draft.trim();
+    if (!clean) return;
+    onSend(announcementId, clean);
+    setDraft('');
+  }, [announcementId, draft, onSend]);
+
+  return (
+    <View
+      style={[
+        styles.replyComposerRow,
+        { backgroundColor: theme.card, borderColor: theme.border },
+      ]}>
+      <TextInput
+        value={draft}
+        onChangeText={setDraft}
+        placeholder={'Nhắn tin phản hồi...'}
+        placeholderTextColor={theme.textMuted}
+        returnKeyType="send"
+        onSubmitEditing={submit}
+        style={[styles.replyInput, { color: theme.text }]}
+      />
+      <Pressable
+        disabled={!trimmed}
+        onPress={submit}
+        hitSlop={8}
+        accessibilityRole="button"
+        accessibilityLabel="Gửi tin nhắn phản hồi"
+        style={({ pressed }) => [
+          styles.replySendBtn,
+          {
+            backgroundColor: trimmed ? theme.accent : theme.backgroundElement,
+          },
+          pressed && styles.pressed,
+        ]}>
+        <Ionicons
+          name="send"
+          size={14}
+          color={trimmed ? theme.accentOnFill : theme.textMuted}
+        />
+      </Pressable>
+    </View>
+  );
+});
+
 /* ==================== MAIN SHARED HUB COMPONENT ==================== */
 
 export function AnnouncementsHub({
@@ -860,6 +938,7 @@ export function AnnouncementsHub({
   const decor = useDecor();
   const theme = useTheme();
   const gradient = useBrandGradient();
+  const insets = useSafeAreaInsets();
   const { showToast } = useToast();
 
   const {
@@ -919,7 +998,9 @@ export function AnnouncementsHub({
     setComposerToggle({ sig: prefillSig, open: next });
   };
 
+  const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [filter, setFilter] = useState<HubFilter>('all');
   const [likedIds, setLikedIds] = useState<Record<string, boolean>>({});
   const [deletingAttachmentIds, setDeletingAttachmentIds] = useState<Record<string, boolean>>({});
@@ -932,7 +1013,40 @@ export function AnnouncementsHub({
   // Inline readers drawer & reply threads
   const [openReadersId, setOpenReadersId] = useState<string | null>(null);
   const [openRepliesIds, setOpenRepliesIds] = useState<Record<string, boolean>>({});
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await pullNow();
+    } finally {
+      setRefreshing(false);
+    }
+  }, [pullNow]);
+
+  const refreshControl = useMemo(
+    () => (
+      <RefreshControl
+        refreshing={refreshing}
+        onRefresh={handleRefresh}
+        tintColor={theme.accent}
+        colors={[theme.accent]}
+      />
+    ),
+    [refreshing, handleRefresh, theme.accent],
+  );
+
+  const listContentStyle = useMemo(
+    () => [
+      styles.listContent,
+      {
+        paddingTop: insets.top + Spacing.three,
+        paddingBottom: withTabBar
+          ? TabBarSpace + insets.bottom
+          : Math.max(24, insets.bottom + Spacing.three),
+      },
+    ],
+    [insets.top, insets.bottom, withTabBar],
+  );
 
   // 2-tap safe deletion for announcements AND replies (shared hook with unmount cleanup)
   const { isArmed: isDeleteArmed, armOrConfirm: armOrConfirmTwoTap } = useTwoTapConfirm(3_500);
@@ -979,7 +1093,7 @@ export function AnnouncementsHub({
   }, [announcements]);
 
   const visibleList = useMemo(() => {
-    const q = stripVietnamese(query);
+    const q = stripVietnamese(deferredQuery);
     return announcements.filter((item) => {
       const vis = item.visibility ?? 'public';
       if (filter === 'public' && vis !== 'public') return false;
@@ -994,7 +1108,7 @@ export function AnnouncementsHub({
         `${item.title} ${item.content} ${item.author} ${item.authorPosition ?? ''} ${item.subject ?? ''} ${attNames} ${replyTexts}`,
       ).includes(q);
     });
-  }, [announcements, filter, query]);
+  }, [announcements, filter, deferredQuery]);
 
   const resolvedPrefillTag: AnnouncementTag =
     params.prefillTag && ANNOUNCEMENT_TAG_LIST.includes(params.prefillTag as AnnouncementTag)
@@ -1104,13 +1218,15 @@ export function AnnouncementsHub({
     showToast(alreadyAcked ? 'Đã bỏ đánh dấu Đã xem' : 'Đã xác nhận xem thông tin ✓', 'info');
   };
 
-  const handleSendReply = (announcementId: string) => {
-    const draft = (replyDrafts[announcementId] ?? '').trim();
-    if (!draft) return;
-    addAnnouncementReply(announcementId, draft);
-    setReplyDrafts((prev) => ({ ...prev, [announcementId]: '' }));
-    if (Platform.OS !== 'web') Haptics.selectionAsync().catch(() => {});
-  };
+  const handleSendReply = useCallback(
+    (announcementId: string, content: string) => {
+      const draft = content.trim();
+      if (!draft) return;
+      addAnnouncementReply(announcementId, draft);
+      if (Platform.OS !== 'web') Haptics.selectionAsync().catch(() => {});
+    },
+    [addAnnouncementReply],
+  );
 
   const handleRemovePublishedAttachment = async (announcementId: string, att: DriveAttachment) => {
     setDeletingAttachmentIds((prev) => ({ ...prev, [att.id]: true }));
@@ -1169,8 +1285,8 @@ export function AnnouncementsHub({
       : 'Thành viên lớp';
   };
 
-  return (
-    <Screen withTabBar={withTabBar} onRefresh={pullNow}>
+  const listHeader = (
+    <View style={styles.listHeader}>
       {showBackButton ? (
         <PageHeader
           title={`Trang Thông Tin Lớp ${classInfo.name}`}
@@ -1434,55 +1550,56 @@ export function AnnouncementsHub({
           </ScrollView>
         </Card>
       </FadeIn>
+    </View>
+  );
 
-      {/* Post Feed */}
-      {visibleList.length === 0 ? (
-        <EmptyState
-          icon={'newspaper-outline'}
-          title={'Chưa có bài đăng phù hợp'}
-          message={
-            canPostAnnouncements
-              ? 'Bấm “+ Đăng tin · Ảnh · File” ở trên để gửi thông báo, chia sẻ ảnh/tệp hoặc nhắn tin cho thành viên lớp.'
-              : 'Các thông báo công khai và tin nhắn gửi riêng cho bạn sẽ tự động hiển thị tại đây.'
-          }
-        />
-      ) : (
-        visibleList.map((item, i) => {
-          const meta = ANNOUNCEMENT_TAGS[item.tag] ?? ANNOUNCEMENT_TAGS.important;
-          const vis: AnnouncementVisibility = item.visibility ?? 'public';
-          const selectedCount = (item.visibleToStudentIds ?? []).length;
-          const isFromSubjectTeacher =
-            item.authorRole === 'subject_teacher' || Boolean(item.subject);
-          const isFromOfficer = item.authorRole === 'officer' || Boolean(item.authorPosition);
-          const deptMeta = getOfficerDepartmentMeta(item.department);
-          const isAuthor = isAuthorOf(item);
-          const manageable = canManageItem(item);
-          const canEditAudience = isTeacher || isClassMonitor || isAuthor;
-          const liked = Boolean(likedIds[item.id]);
-          const ackList = item.acknowledgedBy ?? [];
-          const hasAcked = ackList.includes(ackKey);
-          const replies = item.replies ?? [];
-          const repliesOpen = Boolean(openRepliesIds[item.id]);
-          const readersOpen = openReadersId === item.id;
-          const audienceOpen = editingAudienceId === item.id;
-          const delPostKey = `ann:${item.id}`;
-          const confirmingDelPost = isDeleteArmed(delPostKey);
+  const listEmpty = (
+    <EmptyState
+      icon={'newspaper-outline'}
+      title={'Chưa có bài đăng phù hợp'}
+      message={
+        canPostAnnouncements
+          ? 'Bấm “+ Đăng tin · Ảnh · File” ở trên để gửi thông báo, chia sẻ ảnh/tệp hoặc nhắn tin cho thành viên lớp.'
+          : 'Các thông báo công khai và tin nhắn gửi riêng cho bạn sẽ tự động hiển thị tại đây.'
+      }
+    />
+  );
 
-          const recipientNames = (item.visibleToStudentIds ?? [])
-            .map((sid) => rosterById.get(sid)?.name ?? 'Thành viên')
-            .filter(Boolean);
+  const renderPostItem = ({ item }: { item: Announcement }) => {
+    const meta = ANNOUNCEMENT_TAGS[item.tag] ?? ANNOUNCEMENT_TAGS.important;
+    const vis: AnnouncementVisibility = item.visibility ?? 'public';
+    const selectedCount = (item.visibleToStudentIds ?? []).length;
+    const isFromSubjectTeacher =
+      item.authorRole === 'subject_teacher' || Boolean(item.subject);
+    const isFromOfficer = item.authorRole === 'officer' || Boolean(item.authorPosition);
+    const deptMeta = getOfficerDepartmentMeta(item.department);
+    const isAuthor = isAuthorOf(item);
+    const manageable = canManageItem(item);
+    const canEditAudience = isTeacher || isClassMonitor || isAuthor;
+    const liked = Boolean(likedIds[item.id]);
+    const ackList = item.acknowledgedBy ?? [];
+    const hasAcked = ackList.includes(ackKey);
+    const replies = item.replies ?? [];
+    const repliesOpen = Boolean(openRepliesIds[item.id]);
+    const readersOpen = openReadersId === item.id;
+    const audienceOpen = editingAudienceId === item.id;
+    const delPostKey = `ann:${item.id}`;
+    const confirmingDelPost = isDeleteArmed(delPostKey);
 
-          return (
-            <FadeIn key={item.id} index={Math.min(i + 2, 8)}>
-              <Card
-                style={[
-                  styles.postCard,
-                  item.pinned && { borderColor: theme.accent, borderWidth: 1.5 },
-                  vis === 'private' &&
-                    !item.pinned && { borderColor: `${theme.warning}88`, borderWidth: 1.2 },
-                  vis === 'selected' &&
-                    !item.pinned && { borderColor: `${theme.purple}88`, borderWidth: 1.2 },
-                ]}>
+    const recipientNames = (item.visibleToStudentIds ?? [])
+      .map((sid) => rosterById.get(sid)?.name ?? 'Thành viên')
+      .filter(Boolean);
+
+    return (
+      <Card
+        style={[
+          styles.postCard,
+          item.pinned && { borderColor: theme.accent, borderWidth: 1.5 },
+          vis === 'private' &&
+            !item.pinned && { borderColor: `${theme.warning}88`, borderWidth: 1.2 },
+          vis === 'selected' &&
+            !item.pinned && { borderColor: `${theme.purple}88`, borderWidth: 1.2 },
+        ]}>
                 {/* Top Metadata & Visibility Badges */}
                 <View style={styles.topRow}>
                   <Badge
@@ -1980,54 +2097,36 @@ export function AnnouncementsHub({
                       </View>
                     )}
 
-                    {/* Reply Input Row */}
-                    <View
-                      style={[
-                        styles.replyComposerRow,
-                        { backgroundColor: theme.card, borderColor: theme.border },
-                      ]}>
-                      <TextInput
-                        value={replyDrafts[item.id] ?? ''}
-                        onChangeText={(txt) =>
-                          setReplyDrafts((prev) => ({ ...prev, [item.id]: txt }))
-                        }
-                        placeholder={'Nhắn tin phản hồi...'}
-                        placeholderTextColor={theme.textMuted}
-                        returnKeyType="send"
-                        onSubmitEditing={() => handleSendReply(item.id)}
-                        style={[styles.replyInput, { color: theme.text }]}
-                      />
-                      <Pressable
-                        disabled={!(replyDrafts[item.id] ?? '').trim()}
-                        onPress={() => handleSendReply(item.id)}
-                        hitSlop={8}
-                        accessibilityRole="button"
-                        accessibilityLabel="Gửi tin nhắn phản hồi"
-                        style={({ pressed }) => [
-                          styles.replySendBtn,
-                          {
-                            backgroundColor: (replyDrafts[item.id] ?? '').trim()
-                              ? theme.accent
-                              : theme.backgroundElement,
-                          },
-                          pressed && styles.pressed,
-                        ]}>
-                        <Ionicons
-                          name="send"
-                          size={14}
-                          color={
-                            (replyDrafts[item.id] ?? '').trim() ? theme.accentOnFill : theme.textMuted
-                          }
-                        />
-                      </Pressable>
-                    </View>
+                    {/* Reply Input Row (isolated local draft state) */}
+                    <AnnouncementReplyComposer
+                      announcementId={item.id}
+                      onSend={handleSendReply}
+                    />
                   </View>
                 ) : null}
               </Card>
-            </FadeIn>
-          );
-        })
-      )}
+    );
+  };
+
+  return (
+    <Screen withTabBar={withTabBar} scrollable={false}>
+      <FlatList
+        data={visibleList}
+        keyExtractor={keyByAnnouncementId}
+        renderItem={renderPostItem}
+        ListHeaderComponent={listHeader}
+        ListEmptyComponent={listEmpty}
+        ItemSeparatorComponent={ListItemGap}
+        refreshControl={refreshControl}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        windowSize={5}
+        initialNumToRender={8}
+        maxToRenderPerBatch={6}
+        removeClippedSubviews={Platform.OS !== 'web' && !editingAudienceId && !openReadersId}
+        style={styles.list}
+        contentContainerStyle={listContentStyle}
+      />
     </Screen>
   );
 }
@@ -2369,5 +2468,19 @@ const styles = StyleSheet.create({
     borderRadius: 17,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  list: { flex: 1 },
+  listContent: {
+    width: '100%',
+    maxWidth: MaxContentWidth + Spacing.three * 2,
+    alignSelf: 'center',
+    paddingHorizontal: Spacing.three,
+  },
+  listHeader: {
+    gap: Spacing.three,
+    marginBottom: Spacing.three,
+  },
+  itemGap: {
+    height: Spacing.three,
   },
 });

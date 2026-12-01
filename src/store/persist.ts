@@ -1,4 +1,10 @@
-/** Initial state and defensive parsing of the persisted payload. */
+/**
+ * Initial state, defensive parsing, memoized hydration, and idle-coalesced
+ * async persistence for the Class 10T4 store.
+ */
+
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Platform } from 'react-native';
 
 import { DEFAULT_CLASS, buildInitialEntries, buildInitialStudents } from '@/data/seed';
 import {
@@ -15,6 +21,7 @@ import {
   buildInitialSeating,
   buildInitialTasks,
 } from '@/data/seed-extras';
+import { reportNonFatal } from '@/lib/logger';
 import {
   formatPositionsDisplay,
   normalizeCustomGrants,
@@ -50,12 +57,20 @@ import type { PersistedState } from './types';
 export const STORAGE_KEY = 'class10t4:state:v1';
 export const CLEAR_STUDENTS_MIGRATION_KEY = 'class10t4:students-cleared:v1';
 
+/** WeakSet tracking already-normalized `PersistedState` instances to skip redundant re-hydration. */
+const hydratedStates = new WeakSet<PersistedState>();
+
+function markHydrated(state: PersistedState): PersistedState {
+  hydratedStates.add(state);
+  return state;
+}
+
 export function freshState(): PersistedState {
   const students = buildInitialStudents();
   const initialSeating = buildInitialSeating(students);
   const seating: SeatingPlan =
     students.length === 0 ? { ...initialSeating, updatedAt: '' } : initialSeating;
-  return {
+  return markHydrated({
     version: 1,
     classInfo: { ...DEFAULT_CLASS, goalPoints: DEFAULT_CLASS.goalPoints ?? 200 },
     students,
@@ -84,7 +99,7 @@ export function freshState(): PersistedState {
     deletedDriveFileIds: {},
     deletedItemIds: {},
     accountsResetAt: null,
-  };
+  });
 }
 
 function isRole(value: unknown): value is Role {
@@ -198,7 +213,10 @@ function sanitizeAnnouncementReplies(raw: unknown): AnnouncementReply[] {
 function sanitizeAnnouncements(raw: unknown, fallback: Announcement[]): Announcement[] {
   if (!Array.isArray(raw)) return fallback;
   return (raw as Announcement[])
-    .filter((item): item is Announcement => Boolean(item) && typeof item === 'object' && typeof item.id === 'string')
+    .filter(
+      (item): item is Announcement =>
+        Boolean(item) && typeof item === 'object' && typeof item.id === 'string',
+    )
     .map((ann) => {
       const visibility: AnnouncementVisibility = isAnnouncementVisibility(ann.visibility)
         ? ann.visibility
@@ -291,6 +309,9 @@ function sanitizeDutyLogs(raw: unknown): Record<string, DutyDayLog> {
 /** Backfill any missing fields so older saved / synced states upgrade cleanly. */
 export function hydrateState(parsed: Partial<PersistedState> | null | undefined): PersistedState {
   if (!parsed || parsed.version !== 1) return freshState();
+  if (hydratedStates.has(parsed as PersistedState)) {
+    return parsed as PersistedState;
+  }
   if (!Array.isArray(parsed.students) || !Array.isArray(parsed.entries)) return freshState();
 
   const customPositions = Array.isArray(parsed.classInfo?.customPositions)
@@ -320,7 +341,7 @@ export function hydrateState(parsed: Partial<PersistedState> | null | undefined)
     ...(classInfoUpdatedAt ? { updatedAt: classInfoUpdatedAt } : {}),
   };
 
-  return {
+  return markHydrated({
     version: 1,
     classInfo,
     students: (parsed.students as Student[]).map((s) => {
@@ -419,7 +440,7 @@ export function hydrateState(parsed: Partial<PersistedState> | null | undefined)
       typeof parsed.accountsResetAt === 'string' && parsed.accountsResetAt.trim()
         ? parsed.accountsResetAt.trim()
         : null,
-  };
+  });
 }
 
 /** Anything unexpected falls back to the seed data. */
@@ -430,4 +451,317 @@ export function parseState(raw: string): PersistedState {
   } catch {
     return freshState();
   }
+}
+
+/* ---------- Coalesced Idle Async Storage Writer (Zero Main-Thread Thrashing) ---------- */
+
+/** Fast 32-bit FNV-1a hash + length digest to skip redundant identical storage writes. */
+export function fastContentDigest(raw: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < raw.length; i += 1) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${raw.length}:${(hash >>> 0).toString(36)}`;
+}
+
+export function isStorageQuotaError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (
+    e.name === 'QuotaExceededError' ||
+    e.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    e.code === 22 ||
+    e.code === 1014
+  ) {
+    return true;
+  }
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+  return msg.includes('quota') || msg.includes('storage full') || msg.includes('disk full');
+}
+
+type IdleHandle = { kind: 'ric'; id: number } | { kind: 'timeout'; id: ReturnType<typeof setTimeout> };
+
+function scheduleIdleCallback(task: () => void, timeoutMs = 1_200): IdleHandle {
+  if (
+    Platform.OS === 'web' &&
+    typeof window !== 'undefined' &&
+    typeof (window as Window & { requestIdleCallback?: unknown }).requestIdleCallback === 'function'
+  ) {
+    const ric = (
+      window as Window & {
+        requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number;
+      }
+    ).requestIdleCallback;
+    return { kind: 'ric', id: ric(task, { timeout: timeoutMs }) };
+  }
+  return { kind: 'timeout', id: setTimeout(task, 0) };
+}
+
+function cancelIdleCallbackSafe(handle: IdleHandle | null): void {
+  if (!handle) return;
+  if (handle.kind === 'ric') {
+    if (
+      typeof window !== 'undefined' &&
+      typeof (window as Window & { cancelIdleCallback?: unknown }).cancelIdleCallback === 'function'
+    ) {
+      (
+        window as Window & { cancelIdleCallback: (id: number) => void }
+      ).cancelIdleCallback(handle.id);
+    }
+  } else {
+    clearTimeout(handle.id);
+  }
+}
+
+export interface DebouncedStorageWriterOptions<T> {
+  key: string;
+  delayMs?: number;
+  maxWaitMs?: number;
+  serialize?: (value: T) => string;
+  onError?: (err: unknown) => void;
+  /** Optional fallback reducer returning a smaller payload when storage quota is exceeded. */
+  onQuotaExceeded?: (value: T) => T | null;
+}
+
+export interface DebouncedStorageWriter<T> {
+  schedule: (value: T, overrideDelayMs?: number) => void;
+  flush: () => Promise<boolean>;
+  writeNow: (value: T) => Promise<boolean>;
+  markPersisted: (value: T, rawJson?: string) => void;
+  cancel: () => void;
+  hasPending: () => boolean;
+}
+
+export function createDebouncedStorageWriter<T>(
+  options: DebouncedStorageWriterOptions<T>,
+): DebouncedStorageWriter<T> {
+  const {
+    key,
+    delayMs = 500,
+    maxWaitMs = 2_500,
+    serialize = (v: T) => JSON.stringify(v),
+    onError,
+    onQuotaExceeded,
+  } = options;
+
+  let pendingValue: T | null = null;
+  let hasPendingValue = false;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let maxWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleHandle: IdleHandle | null = null;
+
+  let lastWrittenRef: T | null = null;
+  let lastWrittenDigest: string | null = null;
+  let writeChain: Promise<boolean> = Promise.resolve(true);
+
+  const clearTimers = () => {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (maxWaitTimer) {
+      clearTimeout(maxWaitTimer);
+      maxWaitTimer = null;
+    }
+    if (idleHandle) {
+      cancelIdleCallbackSafe(idleHandle);
+      idleHandle = null;
+    }
+  };
+
+  const executeWrite = (value: T): Promise<boolean> => {
+    const run = async (): Promise<boolean> => {
+      if (value === lastWrittenRef) return true;
+
+      let raw: string;
+      try {
+        raw = serialize(value);
+      } catch (err) {
+        onError?.(err);
+        return false;
+      }
+
+      const digest = fastContentDigest(raw);
+      if (digest === lastWrittenDigest) {
+        lastWrittenRef = value;
+        return true;
+      }
+
+      try {
+        await AsyncStorage.setItem(key, raw);
+        lastWrittenRef = value;
+        lastWrittenDigest = digest;
+        return true;
+      } catch (err) {
+        if (isStorageQuotaError(err) && onQuotaExceeded) {
+          try {
+            const trimmed = onQuotaExceeded(value);
+            if (trimmed !== null) {
+              const trimmedRaw = serialize(trimmed);
+              const trimmedDigest = fastContentDigest(trimmedRaw);
+              await AsyncStorage.setItem(key, trimmedRaw);
+              lastWrittenRef = value;
+              lastWrittenDigest = trimmedDigest;
+              return true;
+            }
+          } catch (retryErr) {
+            onError?.(retryErr);
+            return false;
+          }
+        }
+        onError?.(err);
+        return false;
+      }
+    };
+
+    const next = writeChain.then(run, run);
+    writeChain = next.catch(() => false);
+    return next;
+  };
+
+  const flushPendingNow = (): Promise<boolean> => {
+    clearTimers();
+    if (!hasPendingValue) return writeChain;
+
+    const target = pendingValue as T;
+    pendingValue = null;
+    hasPendingValue = false;
+    return executeWrite(target);
+  };
+
+  const scheduleIdleDrain = (): void => {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (maxWaitTimer) {
+      clearTimeout(maxWaitTimer);
+      maxWaitTimer = null;
+    }
+    if (!hasPendingValue || idleHandle) return;
+
+    // Keep `pendingValue` & `hasPendingValue` intact until execution begins so a
+    // synchronous `flush()` (e.g. on `pagehide`) never drops an idle-queued write!
+    idleHandle = scheduleIdleCallback(() => {
+      idleHandle = null;
+      void flushPendingNow();
+    });
+  };
+
+  return {
+    schedule(value: T, overrideDelayMs?: number) {
+      if (value === lastWrittenRef && !hasPendingValue) return;
+      pendingValue = value;
+      hasPendingValue = true;
+
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+      }
+      if (idleHandle) {
+        cancelIdleCallbackSafe(idleHandle);
+        idleHandle = null;
+      }
+
+      const wait = Math.max(0, overrideDelayMs ?? delayMs);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        scheduleIdleDrain();
+      }, wait);
+
+      if (!maxWaitTimer && maxWaitMs > wait) {
+        maxWaitTimer = setTimeout(() => {
+          maxWaitTimer = null;
+          scheduleIdleDrain();
+        }, maxWaitMs);
+      }
+    },
+
+    flush() {
+      return flushPendingNow();
+    },
+
+    writeNow(value: T) {
+      clearTimers();
+      pendingValue = null;
+      hasPendingValue = false;
+      return executeWrite(value);
+    },
+
+    markPersisted(value: T, rawJson?: string) {
+      lastWrittenRef = value;
+      if (typeof rawJson === 'string') {
+        lastWrittenDigest = fastContentDigest(rawJson);
+      }
+    },
+
+    cancel() {
+      clearTimers();
+      pendingValue = null;
+      hasPendingValue = false;
+    },
+
+    hasPending() {
+      return hasPendingValue;
+    },
+  };
+}
+
+function trimStateForQuota(state: PersistedState): PersistedState {
+  // Preserve all core student/entry/grade/fund/announcement data; trim non-critical logs & old tombstones.
+  const trimRecord = (rec: Record<string, string> | undefined, maxEntries: number) => {
+    if (!rec) return {};
+    const entries = Object.entries(rec);
+    if (entries.length <= maxEntries) return rec;
+    entries.sort((a, b) => (b[1] || '').localeCompare(a[1] || ''));
+    return Object.fromEntries(entries.slice(0, maxEntries));
+  };
+
+  return {
+    ...state,
+    activityLog: state.activityLog.slice(0, 10),
+    kudos: state.kudos.slice(0, 60),
+    deletedItemIds: trimRecord(state.deletedItemIds, 200),
+    deletedDriveFileIds: trimRecord(state.deletedDriveFileIds, 200),
+  };
+}
+
+const classStateWriter = createDebouncedStorageWriter<PersistedState>({
+  key: STORAGE_KEY,
+  delayMs: 500,
+  maxWaitMs: 2_500,
+  onQuotaExceeded: trimStateForQuota,
+  onError: (err) => reportNonFatal('persist', err, 'persist-class-state'),
+});
+
+/**
+ * Debounced, coalesced, idle-scheduled persistence for `PersistedState`.
+ * Skips redundant writes via reference + content digest comparison and recovers
+ * safely from `QuotaExceededError`.
+ */
+export function schedulePersistState(
+  state: PersistedState,
+  options?: { delayMs?: number },
+): void {
+  classStateWriter.schedule(state, options?.delayMs);
+}
+
+/** Immediately flush any queued `PersistedState` write (for `pagehide` / backgrounding). */
+export async function flushPersistState(): Promise<void> {
+  await classStateWriter.flush();
+}
+
+/** Cancel any scheduled (not yet flushed) `PersistedState` write. */
+export function cancelScheduledPersist(): void {
+  classStateWriter.cancel();
+}
+
+/** Immediately persist `state` bypassing debounce timers. */
+export async function persistStateNow(state: PersistedState): Promise<boolean> {
+  return classStateWriter.writeNow(state);
+}
+
+/** Record an already-hydrated snapshot so initial hydration does not re-write identical JSON. */
+export function markStatePersisted(state: PersistedState, rawJson?: string): void {
+  classStateWriter.markPersisted(state, rawJson);
 }

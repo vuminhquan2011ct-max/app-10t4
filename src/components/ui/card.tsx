@@ -1,10 +1,10 @@
-import type { ReactNode } from 'react';
-import { Platform, Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import { memo, type ReactNode } from 'react';
+import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 import Svg, { Circle, Path } from 'react-native-svg';
 
 import { Shadow, Spacing } from '@/constants/theme';
 import { useIsDark, useTheme } from '@/hooks/use-theme';
-import { useDecor } from '@/store/decor-store';
+import { useDecorAppearance } from '@/store/decor-store';
 
 type CardProps = {
   children: ReactNode;
@@ -31,10 +31,10 @@ function hexToRgba(hex: string, alpha: number): string {
 }
 
 /** Rounded surface respecting the user's chosen visual card theme with dynamic accent heritage accents. */
-export function Card({ children, onPress, style, ornate = false }: CardProps) {
+export const Card = memo(function Card({ children, onPress, style, ornate = false }: CardProps) {
   const theme = useTheme();
   const isDark = useIsDark();
-  const { cardStyle } = useDecor();
+  const { cardStyle } = useDecorAppearance();
 
   let surfaceStyle: ViewStyle;
   let innerGlowColor: string | null = null;
@@ -51,26 +51,21 @@ export function Card({ children, onPress, style, ornate = false }: CardProps) {
 
   switch (cardStyle) {
     case 'glass':
+      // Crisp translucent frosted glass surface without continuous GPU backdrop-filter repaints during scroll.
       surfaceStyle = {
         backgroundColor: isHeritageAmber
           ? isDark
-            ? 'rgba(26, 15, 9, 0.78)'
-            : 'rgba(255, 250, 240, 0.86)'
+            ? 'rgba(26, 15, 9, 0.90)'
+            : 'rgba(255, 250, 240, 0.93)'
           : isDark
-            ? 'rgba(18, 22, 32, 0.78)'
-            : 'rgba(255, 255, 255, 0.84)',
+            ? 'rgba(18, 22, 32, 0.90)'
+            : 'rgba(255, 255, 255, 0.92)',
         borderColor: isHeritageAmber
           ? isDark
-            ? 'rgba(251, 191, 36, 0.36)'
-            : 'rgba(217, 119, 6, 0.32)'
-          : hexToRgba(theme.accent, isDark ? 0.38 : 0.3),
+            ? 'rgba(251, 191, 36, 0.38)'
+            : 'rgba(217, 119, 6, 0.34)'
+          : hexToRgba(theme.accent, isDark ? 0.4 : 0.32),
         borderWidth: 1,
-        ...(Platform.OS === 'web'
-          ? ({
-              backdropFilter: 'blur(22px) saturate(180%)',
-              WebkitBackdropFilter: 'blur(22px) saturate(180%)',
-            } as ViewStyle)
-          : null),
       };
       break;
     case 'neon':
@@ -220,7 +215,7 @@ export function Card({ children, onPress, style, ornate = false }: CardProps) {
       {content}
     </Pressable>
   );
-}
+});
 
 const styles = StyleSheet.create({
   card: {

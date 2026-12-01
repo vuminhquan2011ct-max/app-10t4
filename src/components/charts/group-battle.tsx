@@ -5,6 +5,7 @@
 
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { LinearGradient } from 'expo-linear-gradient';
+import { memo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
 import { Card } from '@/components/ui/card';
@@ -17,7 +18,7 @@ type GroupBattleProps = {
   groups: GroupStat[];
 };
 
-export function GroupBattle({ groups }: GroupBattleProps) {
+export const GroupBattle = memo(function GroupBattle({ groups }: GroupBattleProps) {
   const theme = useTheme();
   const gradient = useBrandGradient();
 
@@ -78,7 +79,7 @@ export function GroupBattle({ groups }: GroupBattleProps) {
       </View>
     </Card>
   );
-}
+});
 
 const styles = StyleSheet.create({
   card: { gap: Spacing.three },

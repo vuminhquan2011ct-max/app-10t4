@@ -19,10 +19,15 @@ import {
   rejectDisallowedOrigin,
 } from '../_shared/cors.ts';
 import {
+  applyTarpitDelay,
+  banEntity,
   blockAndRevokeUser,
   checkActiveBan,
+  checkRateLimit,
   extractTrustedClientIp,
+  generateIncidentId,
   hashClientIp,
+  inspectRequestThreat,
   recordSecurityEvent,
 } from '../_shared/security-defense.ts';
 
@@ -60,6 +65,43 @@ const BLOCKED_MIME_TYPES = new Set([
   'application/x-bat',
   'application/x-powershell',
 ]);
+
+const ALLOWED_TIMETABLE_IMAGE_EXTENSIONS = new Set([
+  'jpg',
+  'jpeg',
+  'png',
+  'webp',
+  'gif',
+  'bmp',
+  'heic',
+  'heif',
+  'avif',
+]);
+
+const ALLOWED_TIMETABLE_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+  'image/heic',
+  'image/heif',
+  'image/avif',
+]);
+
+function isAllowedTimetableImage(fileName: string, mimeType: string): boolean {
+  const dotIdx = fileName.lastIndexOf('.');
+  const ext = dotIdx > 0 && dotIdx < fileName.length - 1 ? fileName.slice(dotIdx + 1).toLowerCase() : '';
+  const cleanMime = mimeType.split(';')[0].trim().toLowerCase();
+  if (ext && !ALLOWED_TIMETABLE_IMAGE_EXTENSIONS.has(ext)) {
+    return false;
+  }
+  if (cleanMime && ALLOWED_TIMETABLE_IMAGE_MIMES.has(cleanMime)) {
+    return true;
+  }
+  return Boolean(ext && ALLOWED_TIMETABLE_IMAGE_EXTENSIONS.has(ext));
+}
 
 function extractDriveFileIdFromUrl(rawUrl: string): string {
   const input = rawUrl.trim();
@@ -103,6 +145,93 @@ function extractBearerToken(req: Request): string | null {
   return token.length > 0 ? token : null;
 }
 
+function isTimetablePhotoMeta(caption?: string | null, category?: string | null): boolean {
+  if (category && category.trim().toLowerCase() === 'timetable') return true;
+  if (caption && /\[tkb\]/i.test(caption)) return true;
+  return false;
+}
+
+/**
+ * Verifies server-side whether the authenticated caller is GVCN (`teacher`),
+ * a Ban cán sự editor (`editor`), or a student assigned any officer position /
+ * custom permission in `private.account_credentials` or `public.class_state`.
+ */
+async function isCallerTimetableManager(
+  adminClient: ReturnType<typeof createClient>,
+  privateClient: ReturnType<typeof createClient>,
+  callerUserId: string,
+  callerProfile: { role?: string | null; status?: string | null; student_id?: string | null } | null,
+): Promise<boolean> {
+  if (callerProfile?.role === 'teacher' || callerProfile?.role === 'editor') {
+    return true;
+  }
+
+  let resolvedStudentId = callerProfile?.student_id?.trim() || '';
+
+  try {
+    const { data: credByUid } = await privateClient
+      .from('account_credentials')
+      .select('account_id, kind, positions, custom_permissions')
+      .eq('auth_user_id', callerUserId)
+      .maybeSingle<{
+        account_id?: string | null;
+        kind?: string | null;
+        positions?: string[] | null;
+        custom_permissions?: string[] | null;
+      }>();
+
+    if (credByUid) {
+      if (credByUid.kind === 'teacher') return true;
+      if (
+        (Array.isArray(credByUid.positions) && credByUid.positions.some((p) => String(p).trim())) ||
+        (Array.isArray(credByUid.custom_permissions) &&
+          credByUid.custom_permissions.some((p) => String(p).trim()))
+      ) {
+        return true;
+      }
+      if (!resolvedStudentId && credByUid.account_id) {
+        resolvedStudentId = credByUid.account_id.trim();
+      }
+    }
+  } catch {
+    // Non-fatal: continue with public.class_state lookup below.
+  }
+
+  if (!resolvedStudentId) return false;
+
+  try {
+    const { data: stateRow } = await adminClient
+      .from('class_state')
+      .select('data')
+      .eq('id', 'class10t4')
+      .maybeSingle<{ data?: { students?: unknown[] } | null }>();
+
+    const students = Array.isArray(stateRow?.data?.students) ? stateRow.data.students : [];
+    const match = students.find(
+      (s): s is Record<string, unknown> =>
+        Boolean(
+          s && typeof s === 'object' && (s as Record<string, unknown>).id === resolvedStudentId,
+        ),
+    );
+    if (match) {
+      const posStr = typeof match.position === 'string' ? match.position.trim() : '';
+      const posArr = Array.isArray(match.positions)
+        ? match.positions.filter((p) => typeof p === 'string' && p.trim())
+        : [];
+      const permsArr = Array.isArray(match.customPermissions)
+        ? match.customPermissions.filter((p) => typeof p === 'string' && p.trim())
+        : [];
+      if (posStr || posArr.length > 0 || permsArr.length > 0) {
+        return true;
+      }
+    }
+  } catch {
+    // Fail closed if class_state cannot be read.
+  }
+
+  return false;
+}
+
 Deno.serve(async (req: Request) => {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
@@ -133,15 +262,63 @@ Deno.serve(async (req: Request) => {
   const ipHash = await hashClientIp(clientIp);
   const ipBanKey = `ip:${ipHash}`;
 
-  // 1. Check active IP ban before anything else
+  // 1. Check active IP ban before anything else (with bounded server tarpit)
   const ipBan = await checkActiveBan(privateClient, [ipBanKey]);
   if (ipBan.banned) {
+    await applyTarpitDelay(1_600);
     return jsonCorsResponse(req, 403, {
       ok: false,
       error: 'banned',
       bannedUntilMs: ipBan.bannedUntilMs,
       message: 'Địa chỉ truy cập đang tạm bị khóa bảo vệ.',
     });
+  }
+
+  // 1b. Early AI Bot / Exploit Scanner header screen + burst rate limit (45 req / 60s per IP)
+  const headerThreat = inspectRequestThreat(req);
+  if (headerThreat.shouldBan) {
+    const incidentId = generateIncidentId();
+    const ban = await banEntity(privateClient, {
+      banKey: ipBanKey,
+      banType: 'ip',
+      reason: `Shield v2 (${headerThreat.category}) on drive-proxy: ${headerThreat.reasons.join(', ')}`,
+    });
+    await recordSecurityEvent(privateClient, {
+      severity: 'critical',
+      eventType: `blocked_${headerThreat.category}`,
+      endpoint: 'drive-proxy',
+      ipHash,
+      detail: {
+        incidentId,
+        category: headerThreat.category,
+        reasons: headerThreat.reasons,
+        userAgent: headerThreat.userAgent,
+        bannedUntilMs: ban.bannedUntilMs,
+      },
+    });
+    await applyTarpitDelay(2_200);
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'banned',
+      incidentId,
+      category: headerThreat.category,
+      bannedUntilMs: ban.bannedUntilMs,
+      message: 'Phát hiện công cụ tự động / AI bot. Phiên truy cập đã bị khóa bảo vệ.',
+    });
+  }
+
+  const rl = await checkRateLimit(privateClient, `rl:drive:${ipHash}`, 45, 60_000);
+  if (!rl.allowed) {
+    return jsonCorsResponse(
+      req,
+      429,
+      {
+        ok: false,
+        error: 'rate_limited',
+        message: `Thao tác Drive quá nhanh. Vui lòng thử lại sau ${rl.retryAfterSec} giây.`,
+      },
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
   }
 
   // 2. Verify authenticated Supabase JWT
@@ -182,9 +359,9 @@ Deno.serve(async (req: Request) => {
 
   const { data: callerProfile } = await adminClient
     .from('profiles')
-    .select('role, status')
+    .select('role, status, student_id')
     .eq('id', callerUser.id)
-    .maybeSingle<{ role?: string | null; status?: string | null }>();
+    .maybeSingle<{ role?: string | null; status?: string | null; student_id?: string | null }>();
 
   if (callerProfile?.status === 'blocked' || callerProfile?.status === 'rejected') {
     await recordSecurityEvent(privateClient, {
@@ -274,6 +451,49 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    const category =
+      typeof payload.category === 'string' ? payload.category.trim().slice(0, 40) : '';
+    const isTimetableUpload =
+      category.toLowerCase() === 'timetable' || /\[tkb\]/i.test(safeName);
+
+    let effectiveUploaderRole =
+      typeof payload.uploaderRole === 'string' ? payload.uploaderRole.trim().slice(0, 40) : '';
+
+    if (isTimetableUpload) {
+      const canManageTimetable = await isCallerTimetableManager(
+        adminClient,
+        privateClient,
+        callerUser.id,
+        callerProfile,
+      );
+      if (!canManageTimetable) {
+        await recordSecurityEvent(privateClient, {
+          severity: 'warn',
+          eventType: 'unauthorized_timetable_upload',
+          endpoint: 'drive-proxy',
+          ipHash,
+          userId: callerUser.id,
+          detail: {
+            callerRole: callerProfile?.role ?? null,
+            category,
+          },
+        });
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          error: 'forbidden_timetable_upload',
+          message: 'Chỉ Ban cán sự lớp hoặc GVCN mới được đăng ảnh Thời khóa biểu.',
+        });
+      }
+      if (!isAllowedTimetableImage(safeName, mimeType)) {
+        return jsonCorsResponse(req, 400, {
+          ok: false,
+          error: 'invalid_timetable_file_type',
+          message: 'Ảnh Thời khóa biểu chỉ chấp nhận định dạng hình ảnh (JPG, PNG, WEBP, HEIC...).',
+        });
+      }
+      effectiveUploaderRole = callerProfile?.role === 'teacher' ? 'teacher' : 'editor';
+    }
+
     upstreamBody = {
       action: 'upload',
       apiKey,
@@ -286,9 +506,8 @@ Deno.serve(async (req: Request) => {
         typeof payload.uploaderName === 'string'
           ? payload.uploaderName.trim().slice(0, 120)
           : '',
-      uploaderRole:
-        typeof payload.uploaderRole === 'string' ? payload.uploaderRole.trim().slice(0, 40) : '',
-      category: typeof payload.category === 'string' ? payload.category.trim().slice(0, 40) : '',
+      uploaderRole: effectiveUploaderRole,
+      category: isTimetableUpload ? 'timetable' : category,
       uploaderAuthUid: callerUser.id,
     };
   } else {
@@ -304,26 +523,60 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // 6. Strict Owner / GVCN Delete RBAC (IDOR Kill-Switch!)
-    const { data: photoRow } = await adminClient
-      .from('class_photos')
-      .select('id, uploader_uid')
-      .eq('drive_file_id', candidateId)
-      .maybeSingle<{ id?: string | number; uploader_uid?: string | null }>();
+    // 6. Strict Owner / GVCN / Timetable Officer Delete RBAC (IDOR Kill-Switch!)
+    let photoRow: {
+      id?: string | number;
+      uploader_uid?: string | null;
+      caption?: string | null;
+      category?: string | null;
+    } | null = null;
 
+    const primaryPhotoRes = await adminClient
+      .from('class_photos')
+      .select('id, uploader_uid, caption, category')
+      .eq('drive_file_id', candidateId)
+      .maybeSingle<{
+        id?: string | number;
+        uploader_uid?: string | null;
+        caption?: string | null;
+        category?: string | null;
+      }>();
+
+    if (!primaryPhotoRes.error) {
+      photoRow = primaryPhotoRes.data ?? null;
+    } else {
+      const fallbackPhotoRes = await adminClient
+        .from('class_photos')
+        .select('id, uploader_uid, caption')
+        .eq('drive_file_id', candidateId)
+        .maybeSingle<{
+          id?: string | number;
+          uploader_uid?: string | null;
+          caption?: string | null;
+        }>();
+      photoRow = fallbackPhotoRes.data ?? null;
+    }
+
+    const isTimetableRow = isTimetablePhotoMeta(photoRow?.caption, photoRow?.category);
     const isTeacher = callerProfile?.role === 'teacher';
     const isOwner = Boolean(photoRow?.uploader_uid && photoRow.uploader_uid === callerUser.id);
+    const allowedDelete = isTimetableRow
+      ? await isCallerTimetableManager(adminClient, privateClient, callerUser.id, callerProfile)
+      : isTeacher || isOwner;
 
-    if (!isTeacher && !isOwner) {
+    if (!allowedDelete) {
       await blockAndRevokeUser(adminClient, privateClient, {
         userId: callerUser.id,
         userJwt: token,
         ipHash,
         endpoint: 'drive-proxy',
         eventType: 'unauthorized_drive_delete',
-        reason: 'IDOR attempt: unauthorized delete of Drive file not owned by caller',
+        reason: isTimetableRow
+          ? 'IDOR attempt: unauthorized delete of official class timetable photo'
+          : 'IDOR attempt: unauthorized delete of Drive file not owned by caller',
         detail: {
           driveFileId: candidateId,
+          isTimetableRow,
           photoUploaderUid: photoRow?.uploader_uid ?? null,
           callerRole: callerProfile?.role ?? null,
         },
@@ -335,6 +588,14 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    const serverActorRole = isTeacher
+      ? 'teacher'
+      : isTimetableRow
+        ? 'editor'
+        : callerProfile?.role === 'editor'
+          ? 'editor'
+          : 'student';
+
     upstreamBody = {
       action: 'delete',
       apiKey,
@@ -342,6 +603,8 @@ Deno.serve(async (req: Request) => {
       folderName,
       fileId: candidateId,
       fileName: typeof payload.fileName === 'string' ? payload.fileName.trim().slice(0, 200) : '',
+      actorRole: serverActorRole,
+      category: isTimetableRow ? 'timetable' : '',
     };
   }
 

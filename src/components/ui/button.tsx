@@ -1,5 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { LinearGradient } from 'expo-linear-gradient';
+import { memo } from 'react';
 import { Pressable, StyleSheet, Text, type StyleProp, type ViewStyle } from 'react-native';
 
 import { Radius, Spacing } from '@/constants/theme';
@@ -23,7 +24,7 @@ const SMALL_HIT_SLOP = { top: 6, bottom: 6, left: 6, right: 6 } as const;
 const MEDIUM_HIT_SLOP = { top: 2, bottom: 2, left: 2, right: 2 } as const;
 
 /** Pill-shaped action button; the primary variant uses the brand gradient with an inner highlight border. */
-export function Button({
+export const Button = memo(function Button({
   label,
   onPress,
   variant = 'primary',
@@ -82,7 +83,7 @@ export function Button({
       </Text>
     </Pressable>
   );
-}
+});
 
 const styles = StyleSheet.create({
   button: {

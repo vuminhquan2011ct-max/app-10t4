@@ -1,4 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { memo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Badge } from '@/components/ui/badge';
@@ -22,7 +23,7 @@ type EntryCardProps = {
 };
 
 /** Compact entry row reused by the feed, the student page and the search. */
-export function EntryCard({ entry, studentName, onPress }: EntryCardProps) {
+export const EntryCard = memo(function EntryCard({ entry, studentName, onPress }: EntryCardProps) {
   const theme = useTheme();
   const isViolation = entry.kind === 'violation' || entry.points < 0;
   const isStudy = entry.kind === 'study';
@@ -134,7 +135,7 @@ export function EntryCard({ entry, studentName, onPress }: EntryCardProps) {
       <Ionicons name="chevron-forward" size={16} style={styles.chevron} color={theme.textMuted} />
     </Pressable>
   );
-}
+});
 
 const styles = StyleSheet.create({
   card: {

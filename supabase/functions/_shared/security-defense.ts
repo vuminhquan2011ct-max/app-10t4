@@ -69,6 +69,63 @@ export interface SecurityAdminClient {
 const DEFAULT_BAN_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours
 const WEBHOOK_TIMEOUT_MS = 4_000;
 const MAX_MEM_ENTRIES = 2_000;
+const MAX_TARPIT_DELAY_MS = 3_500;
+
+export type ThreatCategory =
+  | 'none'
+  | 'ai_bot'
+  | 'headless_automation'
+  | 'exploit_scanner'
+  | 'honeypot_trap'
+  | 'injection_payload';
+
+export interface ThreatInspectionResult {
+  threatScore: number;
+  category: ThreatCategory;
+  reasons: string[];
+  shouldBan: boolean;
+  shouldTarpit: boolean;
+  userAgent: string;
+}
+
+export interface RateLimitResult {
+  allowed: boolean;
+  count: number;
+  limit: number;
+  retryAfterSec: number;
+}
+
+type MemRateLimitRecord = {
+  count: number;
+  windowStartMs: number;
+  updatedAtMs: number;
+};
+
+const AI_BOT_UA_REGEX =
+  /\b(gptbot|chatgpt-user|oai-searchbot|claudebot|claude-web|anthropic-ai|google-extended|ccbot|bytespider|perplexitybot|amazonbot|meta-externalagent|diffbot|omgilibot|applebot-extended|scrapy|firecrawl|crawl4ai|browser-use|stagehand|skyvern|cohere-ai|youbot|petalbot|semrushbot|ahrefsbot|mj12bot|dotbot)\b/i;
+
+const HEADLESS_AUTOMATION_UA_REGEX =
+  /\b(headlesschrome|phantomjs|playwright|puppeteer|selenium|webdriver|nightmare|slimerjs|casperjs|cypress)\b/i;
+
+const EXPLOIT_SCANNER_UA_REGEX =
+  /\b(sqlmap|nikto|nuclei|gobuster|ffuf|dirbuster|wpscan|burpsuite|acunetix|nessus|masscan|zgrab|hydra|commix|wfuzz|nmap|openvas|havij|netsparker|metasploit|jaeles|dalfox)\b/i;
+
+const INJECTION_PAYLOAD_PATTERNS: readonly { name: string; regex: RegExp }[] = [
+  {
+    name: 'sqli_union_or_comment',
+    regex: /(?:\bunion\s+(?:all\s+)?select\b|\bor\s+1\s*=\s*1\b|'\s*or\s*'1'\s*=\s*'1|;\s*drop\s+table\b|\bpg_sleep\s*\(|\bwaitfor\s+delay\b|\binformation_schema\b)/i,
+  },
+  {
+    name: 'path_traversal_secret_probe',
+    regex: /(?:\.\.[/\\]\.\.[/\\]|\/etc\/passwd|\/proc\/self\/environ|\/\.env(?:\.local|\.production)?\b|\/wp-admin\b|\/phpmyadmin\b)/i,
+  },
+  {
+    name: 'xss_or_proto_pollution',
+    regex: /(?:<\s*script\b|javascript\s*:\s*[^/\s]|on(?:error|load)\s*=\s*['"]?[^'"]*\(|__proto__|constructor\s*\.\s*prototype)/i,
+  },
+];
+
+const HONEYPOT_BODY_KEYS = ['_hp_field', 'hp_trap', 'company_website', 'trapToken'] as const;
 
 const IPV4_REGEX =
   /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
@@ -85,6 +142,7 @@ type MemBanRecord = {
 
 const memLockouts = new Map<string, DbLockoutRecord>();
 const memBans = new Map<string, MemBanRecord>();
+const memRateLimits = new Map<string, MemRateLimitRecord>();
 
 function readEnvVar(key: string): string | undefined {
   const denoEnv = (
@@ -545,4 +603,241 @@ export async function clearDbLockout(
   } catch {
     // Ignore optional table cleanup error.
   }
+}
+
+/** Generate a concise, traceable incident ID for lockdown screens and security logs. */
+export function generateIncidentId(): string {
+  const bytes = new Uint8Array(4);
+  globalThis.crypto.getRandomValues(bytes);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return `SHD-${hex.toUpperCase()}`;
+}
+
+/** Safe, bounded server-side tarpit delay that slows down banned attackers & bots cleanly. */
+export async function applyTarpitDelay(delayMs = 1_800): Promise<void> {
+  const safeMs = Math.max(0, Math.min(MAX_TARPIT_DELAY_MS, Math.floor(delayMs)));
+  if (safeMs <= 0) return;
+  await new Promise((resolve) => setTimeout(resolve, safeMs));
+}
+
+/** Scan arbitrary short text fields for SQLi, path traversal, or XSS/prototype-pollution probes. */
+export function detectInjectionPayload(text: string): string | null {
+  if (!text || text.length > 4_096) return null;
+  for (const pattern of INJECTION_PAYLOAD_PATTERNS) {
+    if (pattern.regex.test(text)) {
+      return pattern.name;
+    }
+  }
+  return null;
+}
+
+function collectInspectableStrings(
+  value: unknown,
+  out: string[],
+  depth = 0,
+): void {
+  if (depth > 3 || out.length >= 24 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    if (value.length > 0 && value.length <= 2_048) {
+      out.push(value);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < Math.min(value.length, 10); i += 1) {
+      collectInspectableStrings(value[i], out, depth + 1);
+    }
+    return;
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).slice(0, 20);
+    for (const key of keys) {
+      // Skip large binary base64 payloads so legitimate Drive uploads are never scanned as text.
+      if (key === 'fileBase64' || key === 'password' || key === 'secret') continue;
+      if (key === '__proto__' || key === 'prototype') {
+        out.push('__proto__');
+      }
+      collectInspectableStrings(obj[key], out, depth + 1);
+    }
+  }
+}
+
+/**
+ * Multi-signal server-side threat inspector catching AI scrapers, headless browser
+ * automation (Playwright/Puppeteer/Selenium), exploit scanners (sqlmap/nuclei/nikto),
+ * honeypot decoy field trips, and SQLi/XSS/path-traversal attack payloads.
+ *
+ * Designed for ZERO false positives on normal web browsers & React Native/Expo clients.
+ */
+export function inspectRequestThreat(
+  req: Request,
+  body?: Record<string, unknown> | null,
+): ThreatInspectionResult {
+  const userAgent = (req.headers.get('user-agent') ?? '').trim().slice(0, 300);
+  const reasons: string[] = [];
+  let threatScore = 0;
+  let category: ThreatCategory = 'none';
+
+  // 1. Honeypot decoy fields (invisible to human users; filled only by dumb/AI bots)
+  if (body && typeof body === 'object') {
+    for (const hpKey of HONEYPOT_BODY_KEYS) {
+      const val = body[hpKey];
+      if (typeof val === 'string' && val.trim().length > 0) {
+        threatScore += 100;
+        category = 'honeypot_trap';
+        reasons.push(`honeypot:${hpKey}`);
+        break;
+      }
+    }
+  }
+
+  // 2. Exploit scanner User-Agent signatures
+  const scannerMatch = userAgent.match(EXPLOIT_SCANNER_UA_REGEX);
+  if (scannerMatch) {
+    threatScore += 100;
+    if (category === 'none') category = 'exploit_scanner';
+    reasons.push(`scanner_ua:${scannerMatch[1].toLowerCase()}`);
+  }
+
+  // 3. AI scraper & autonomous browser-agent User-Agent signatures
+  const aiMatch = userAgent.match(AI_BOT_UA_REGEX);
+  if (aiMatch) {
+    threatScore += 95;
+    if (category === 'none') category = 'ai_bot';
+    reasons.push(`ai_bot_ua:${aiMatch[1].toLowerCase()}`);
+  }
+
+  // 4. Headless / WebDriver automation User-Agent signatures
+  const headlessMatch = userAgent.match(HEADLESS_AUTOMATION_UA_REGEX);
+  if (headlessMatch) {
+    threatScore += 90;
+    if (category === 'none') category = 'headless_automation';
+    reasons.push(`headless_ua:${headlessMatch[1].toLowerCase()}`);
+  }
+
+  // 5. Explicit client-side automation header signal or URL path traversal probe
+  const urlPath = (() => {
+    try {
+      return new URL(req.url).pathname + new URL(req.url).search;
+    } catch {
+      return '';
+    }
+  })();
+  const urlProbe = detectInjectionPayload(urlPath);
+  if (urlProbe) {
+    threatScore += 95;
+    if (category === 'none') category = 'injection_payload';
+    reasons.push(`url_${urlProbe}`);
+  }
+
+  // 6. Inspect non-binary request body strings for SQLi / XSS / path traversal
+  if (body && typeof body === 'object') {
+    const strings: string[] = [];
+    collectInspectableStrings(body, strings);
+    for (const s of strings) {
+      const matchName = detectInjectionPayload(s);
+      if (matchName) {
+        threatScore += 90;
+        if (category === 'none') category = 'injection_payload';
+        reasons.push(`body_${matchName}`);
+        break;
+      }
+    }
+  }
+
+  const shouldBan = threatScore >= 85;
+  const shouldTarpit = threatScore >= 50;
+
+  return {
+    threatScore,
+    category,
+    reasons,
+    shouldBan,
+    shouldTarpit,
+    userAgent,
+  };
+}
+
+/**
+ * Sliding-window per-IP burst rate limiter backed by `private.security_rate_limits`
+ * (with fast isolate-memory mirror so bursts are caught even across cold starts).
+ */
+export async function checkRateLimit(
+  privateClient: SecurityPrivateClient | null,
+  rateKey: string,
+  limit: number,
+  windowMs: number,
+): Promise<RateLimitResult> {
+  const nowMs = Date.now();
+  const safeLimit = Math.max(1, Math.floor(limit));
+  const safeWindowMs = Math.max(1_000, Math.floor(windowMs));
+
+  const mem = memRateLimits.get(rateKey);
+  let count = 0;
+  let windowStartMs = nowMs;
+
+  if (mem && nowMs - mem.windowStartMs < safeWindowMs) {
+    count = mem.count;
+    windowStartMs = mem.windowStartMs;
+  }
+
+  if (privateClient) {
+    try {
+      const { data, error } = await privateClient
+        .from('security_rate_limits')
+        .select('hit_count, window_started_at')
+        .eq('rate_key', rateKey)
+        .maybeSingle();
+
+      if (!error && data) {
+        const dbStartMs = data.window_started_at ? Date.parse(data.window_started_at) || 0 : 0;
+        if (dbStartMs > 0 && nowMs - dbStartMs < safeWindowMs) {
+          const dbCount = typeof data.hit_count === 'number' ? data.hit_count : 0;
+          if (dbCount > count) {
+            count = dbCount;
+            windowStartMs = dbStartMs;
+          }
+        }
+      }
+    } catch {
+      // Gracefully fall back to isolate memory if table migration hasn't run yet.
+    }
+  }
+
+  const nextCount = count + 1;
+  pruneMapIfNeeded(memRateLimits);
+  memRateLimits.set(rateKey, {
+    count: nextCount,
+    windowStartMs,
+    updatedAtMs: nowMs,
+  });
+
+  if (privateClient) {
+    try {
+      await privateClient.from('security_rate_limits').upsert(
+        {
+          rate_key: rateKey,
+          hit_count: nextCount,
+          window_started_at: new Date(windowStartMs).toISOString(),
+          updated_at: new Date(nowMs).toISOString(),
+        },
+        { onConflict: 'rate_key' },
+      );
+    } catch {
+      // Isolate memory rate limit remains active.
+    }
+  }
+
+  const allowed = nextCount <= safeLimit;
+  const remainingWindowMs = Math.max(1_000, windowStartMs + safeWindowMs - nowMs);
+  return {
+    allowed,
+    count: nextCount,
+    limit: safeLimit,
+    retryAfterSec: allowed ? 0 : Math.ceil(remainingWindowMs / 1_000),
+  };
 }

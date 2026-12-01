@@ -20,7 +20,13 @@ import {
   normalizePositionsList,
 } from '@/lib/officer-roles';
 import { emitLiveBroadcast } from '@/lib/realtime-bus';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  CircuitOpenError,
+  computeJitteredBackoffMs,
+  isSupabaseConfigured,
+  supabase,
+  supabaseCircuitBreaker,
+} from '@/lib/supabase';
 import { createId } from '@/lib/utils';
 import type { StudentPrivateData } from '@/types/auth';
 import type {
@@ -142,15 +148,31 @@ function hydrateRemotePayload(raw: Partial<PersistedState>): PersistedState {
 /** Remove device-local & sensitive contact fields before uploading `class_state`. */
 export function stripForSharedSync(state: PersistedState): Record<string, unknown> {
   const { role: _r, currentStudentId: _s, ...rest } = state;
+  let studentsNeedStrip = false;
+  for (let i = 0; i < state.students.length; i += 1) {
+    const s = state.students[i];
+    if (s.phone !== null || s.email !== null || s.address !== null || s.note !== null) {
+      studentsNeedStrip = true;
+      break;
+    }
+  }
+  const safeStudents = studentsNeedStrip
+    ? state.students.map((s) =>
+        s.phone === null && s.email === null && s.address === null && s.note === null
+          ? s
+          : {
+              ...s,
+              phone: null,
+              email: null,
+              address: null,
+              note: null,
+            },
+      )
+    : state.students;
+
   return {
     ...rest,
-    students: state.students.map((s) => ({
-      ...s,
-      phone: null,
-      email: null,
-      address: null,
-      note: null,
-    })),
+    students: safeStudents,
     registeredTeachers: state.registeredTeachers ?? [],
     dutyLogs: state.dutyLogs ?? {},
     deletedStudentIds: state.deletedStudentIds ?? {},
@@ -161,9 +183,15 @@ export function stripForSharedSync(state: PersistedState): Record<string, unknow
   };
 }
 
-/** Stable comparison signature for shared synced fields. */
+const sharedSignatureCache = new WeakMap<PersistedState, string>();
+
+/** Stable comparison signature for shared synced fields (WeakMap-memoized per immutable state object). */
 export function sharedSyncSignature(state: PersistedState): string {
-  return JSON.stringify(stripForSharedSync(state));
+  const cached = sharedSignatureCache.get(state);
+  if (cached !== undefined) return cached;
+  const computed = JSON.stringify(stripForSharedSync(state));
+  sharedSignatureCache.set(state, computed);
+  return computed;
 }
 
 /* ---------- Non-Destructive State Merge ---------- */
@@ -172,6 +200,17 @@ function ts(iso?: string | null): number {
   if (!iso) return 0;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : 0;
+}
+
+/** O(N) timestamp pre-computation before sorting to avoid O(N log N) `Date.parse` calls. */
+function sortByCreatedAt<T extends { createdAt?: string | null }>(
+  items: T[],
+  direction: 'asc' | 'desc',
+): T[] {
+  if (items.length <= 1) return items;
+  const keyed = items.map((item) => ({ item, time: ts(item.createdAt) }));
+  keyed.sort(direction === 'desc' ? (a, b) => b.time - a.time : (a, b) => a.time - b.time);
+  return keyed.map((k) => k.item);
 }
 
 function normText(value?: string | null): string {
@@ -400,24 +439,26 @@ function mergeEntries(
     map.set(lE.id, chooseLocal ? lE : rE);
   }
 
-  return Array.from(map.values())
-    .filter(
-      (e) =>
-        !isItemTombstoned(deletedItemIds, e.id) &&
-        !isTombstoned(deletedStudentIds, e.studentId, e.updatedAt, e.createdAt),
-    )
-    .map((e) => {
-      const safePoints = roundPoints(e.points);
-      let nextEntry = safePoints !== e.points ? { ...e, points: safePoints } : e;
-      if (nextEntry.proofUrl) {
-        const proofDriveId = extractDriveFileIdFromUrl(nextEntry.proofUrl);
-        if (isDriveFileTombstoned(deletedDriveFileIds, proofDriveId)) {
-          nextEntry = { ...nextEntry, proofUrl: null };
+  return sortByCreatedAt(
+    Array.from(map.values())
+      .filter(
+        (e) =>
+          !isItemTombstoned(deletedItemIds, e.id) &&
+          !isTombstoned(deletedStudentIds, e.studentId, e.updatedAt, e.createdAt),
+      )
+      .map((e) => {
+        const safePoints = roundPoints(e.points);
+        let nextEntry = safePoints !== e.points ? { ...e, points: safePoints } : e;
+        if (nextEntry.proofUrl) {
+          const proofDriveId = extractDriveFileIdFromUrl(nextEntry.proofUrl);
+          if (isDriveFileTombstoned(deletedDriveFileIds, proofDriveId)) {
+            nextEntry = { ...nextEntry, proofUrl: null };
+          }
         }
-      }
-      return nextEntry;
-    })
-    .sort((a, b) => ts(b.createdAt) - ts(a.createdAt));
+        return nextEntry;
+      }),
+    'desc',
+  );
 }
 
 function normalizeAnnouncementVisibility(value: unknown): AnnouncementVisibility {
@@ -462,7 +503,7 @@ function mergeAnnouncementReplies(
   // Primary inserted first so primary metadata wins on duplicate reply IDs.
   push(primaryReplies);
   push(secondaryReplies);
-  return Array.from(byId.values()).sort((a, b) => ts(a.createdAt) - ts(b.createdAt));
+  return sortByCreatedAt(Array.from(byId.values()), 'asc');
 }
 
 function latestIso(a?: string | null, b?: string | null): string | undefined {
@@ -581,7 +622,7 @@ function mergeAnnouncements(
     }
   }
 
-  return Array.from(byContent.values()).sort((a, b) => ts(b.createdAt) - ts(a.createdAt));
+  return sortByCreatedAt(Array.from(byContent.values()), 'desc');
 }
 
 function mergePolls(
@@ -628,7 +669,7 @@ function mergePolls(
     }
   }
 
-  return Array.from(byContent.values()).sort((a, b) => ts(b.createdAt) - ts(a.createdAt));
+  return sortByCreatedAt(Array.from(byContent.values()), 'desc');
 }
 
 function mergeTasks(
@@ -690,7 +731,7 @@ function mergeTasks(
     }
   }
 
-  return Array.from(byContent.values()).sort((a, b) => ts(b.createdAt) - ts(a.createdAt));
+  return sortByCreatedAt(Array.from(byContent.values()), 'desc');
 }
 
 function mergeKudos(
@@ -734,9 +775,7 @@ function mergeKudos(
     }
   }
 
-  return Array.from(byContent.values())
-    .sort((a, b) => ts(b.createdAt) - ts(a.createdAt))
-    .slice(0, 120);
+  return sortByCreatedAt(Array.from(byContent.values()), 'desc').slice(0, 120);
 }
 
 function mergeResources(
@@ -770,7 +809,7 @@ function mergeResources(
     }
   }
 
-  return Array.from(byContent.values()).sort((a, b) => ts(b.createdAt) - ts(a.createdAt));
+  return sortByCreatedAt(Array.from(byContent.values()), 'desc');
 }
 
 function mergeFeedback(
@@ -817,7 +856,7 @@ function mergeFeedback(
     }
   }
 
-  return Array.from(byContent.values()).sort((a, b) => ts(b.createdAt) - ts(a.createdAt));
+  return sortByCreatedAt(Array.from(byContent.values()), 'desc');
 }
 
 function mergeFundTransactions(
@@ -850,7 +889,7 @@ function mergeFundTransactions(
     }
   }
 
-  return Array.from(byContent.values()).sort((a, b) => ts(b.createdAt) - ts(a.createdAt));
+  return sortByCreatedAt(Array.from(byContent.values()), 'desc');
 }
 
 function mergeActivityLog(
@@ -861,9 +900,7 @@ function mergeActivityLog(
   for (const item of [...remoteList, ...localList]) {
     if (item?.id) byId.set(item.id, item);
   }
-  return Array.from(byId.values())
-    .sort((a, b) => ts(b.createdAt) - ts(a.createdAt))
-    .slice(0, 40);
+  return sortByCreatedAt(Array.from(byId.values()), 'desc').slice(0, 40);
 }
 
 function mergeAttendance(
@@ -1287,7 +1324,23 @@ type ClassStateRow = {
   updated_at?: string | null;
 };
 
+type FetchedClassStateRaw = {
+  state: PersistedState;
+  updatedAt: string;
+  rawUpdatedAt: string | null;
+};
+
 const CAS_MAX_ATTEMPTS = 3;
+const CLASS_STATE_COALESCE_TTL_MS = 400;
+
+let inFlightClassStateRaw: Promise<FetchedClassStateRaw | null> | null = null;
+let lastClassStateCache: { value: FetchedClassStateRaw; fetchedAt: number } | null = null;
+let inFlightUpdatedAt: Promise<string | null> | null = null;
+
+function sleepWithJitter(attempt: number, baseMs = 90, maxMs = 600): Promise<void> {
+  const delay = computeJitteredBackoffMs(attempt, { baseMs, maxMs, jitterRatio: 0.4 });
+  return new Promise((resolve) => setTimeout(resolve, delay));
+}
 
 function nextMonotonicIso(previousIso?: string | null): string {
   const nowMs = Date.now();
@@ -1298,41 +1351,112 @@ function nextMonotonicIso(previousIso?: string | null): string {
   return new Date(nowMs).toISOString();
 }
 
-async function fetchClassStateRaw(): Promise<{
-  state: PersistedState;
-  updatedAt: string;
-  rawUpdatedAt: string | null;
-} | null> {
-  if (!isSupabaseConfigured) return null;
-  const { data, error } = await supabase
-    .from('class_state')
-    .select('data, updated_at')
-    .eq('id', REMOTE_ROW_ID)
-    .maybeSingle<ClassStateRow>();
-
-  if (error) throw error;
-  if (!data?.data) return null;
-
-  const rawUpdatedAt =
-    typeof data.updated_at === 'string' && data.updated_at.trim() ? data.updated_at : null;
-  return {
-    state: hydrateRemotePayload(data.data),
-    updatedAt: rawUpdatedAt || new Date().toISOString(),
-    rawUpdatedAt,
+/**
+ * Hydrate an inline `public.class_state` Realtime payload (`payload.new`) directly
+ * without issuing an extra PostgREST HTTP fetch.
+ */
+export function hydrateRemoteClassStateRow(
+  rawData: Partial<PersistedState> | null | undefined,
+  updatedAt?: string | null,
+): { state: PersistedState; updatedAt: string } | null {
+  if (!rawData || typeof rawData !== 'object') return null;
+  const rawUpdatedAt = typeof updatedAt === 'string' && updatedAt.trim() ? updatedAt : null;
+  const hydrated = hydrateRemotePayload(rawData);
+  const resolvedUpdatedAt = rawUpdatedAt || new Date().toISOString();
+  lastClassStateCache = {
+    value: { state: hydrated, updatedAt: resolvedUpdatedAt, rawUpdatedAt },
+    fetchedAt: Date.now(),
   };
+  return { state: hydrated, updatedAt: resolvedUpdatedAt };
 }
 
-/** Lightweight (~48-byte) check for the latest `updated_at` of `class10t4` in `public.class_state`. */
+function assertCircuitReady(): void {
+  if (!supabaseCircuitBreaker.beginAttempt()) {
+    const snap = supabaseCircuitBreaker.getSnapshot();
+    throw new CircuitOpenError(snap.remainingMs, snap.openUntilMs);
+  }
+}
+
+async function fetchClassStateRaw(options?: {
+  bypassCache?: boolean;
+}): Promise<FetchedClassStateRaw | null> {
+  if (!isSupabaseConfigured) return null;
+
+  const bypassCache = Boolean(options?.bypassCache);
+  if (
+    !bypassCache &&
+    lastClassStateCache &&
+    Date.now() - lastClassStateCache.fetchedAt < CLASS_STATE_COALESCE_TTL_MS
+  ) {
+    return lastClassStateCache.value;
+  }
+
+  if (!bypassCache && inFlightClassStateRaw) {
+    return inFlightClassStateRaw;
+  }
+
+  assertCircuitReady();
+
+  const task = (async (): Promise<FetchedClassStateRaw | null> => {
+    const { data, error } = await supabase
+      .from('class_state')
+      .select('data, updated_at')
+      .eq('id', REMOTE_ROW_ID)
+      .maybeSingle<ClassStateRow>();
+
+    if (error) throw error;
+    if (!data?.data) return null;
+
+    const rawUpdatedAt =
+      typeof data.updated_at === 'string' && data.updated_at.trim() ? data.updated_at : null;
+    const result: FetchedClassStateRaw = {
+      state: hydrateRemotePayload(data.data),
+      updatedAt: rawUpdatedAt || new Date().toISOString(),
+      rawUpdatedAt,
+    };
+    lastClassStateCache = { value: result, fetchedAt: Date.now() };
+    return result;
+  })();
+
+  if (!bypassCache) {
+    inFlightClassStateRaw = task;
+    try {
+      return await task;
+    } finally {
+      if (inFlightClassStateRaw === task) {
+        inFlightClassStateRaw = null;
+      }
+    }
+  }
+  return task;
+}
+
+/** Lightweight (~48-byte) in-flight deduplicated check for the latest `updated_at` of `class10t4`. */
 export async function fetchClassStateUpdatedAtRemote(): Promise<string | null> {
   if (!isSupabaseConfigured) return null;
-  const { data, error } = await supabase
-    .from('class_state')
-    .select('updated_at')
-    .eq('id', REMOTE_ROW_ID)
-    .maybeSingle<{ updated_at?: string | null }>();
+  if (inFlightUpdatedAt) return inFlightUpdatedAt;
 
-  if (error) throw error;
-  return data?.updated_at ?? null;
+  assertCircuitReady();
+
+  const task = (async (): Promise<string | null> => {
+    const { data, error } = await supabase
+      .from('class_state')
+      .select('updated_at')
+      .eq('id', REMOTE_ROW_ID)
+      .maybeSingle<{ updated_at?: string | null }>();
+
+    if (error) throw error;
+    return data?.updated_at ?? null;
+  })();
+
+  inFlightUpdatedAt = task;
+  try {
+    return await task;
+  } finally {
+    if (inFlightUpdatedAt === task) {
+      inFlightUpdatedAt = null;
+    }
+  }
 }
 
 /** Pull the shared `class10t4` state directly from `public.class_state`. */
@@ -1346,7 +1470,7 @@ export async function fetchClassStateRemote(): Promise<{
 }
 
 /**
- * Atomic fetch -> merge -> optimistic CAS update (with up to 2 conflict retries
+ * Atomic fetch -> merge -> optimistic CAS update (with up to 2 jittered conflict retries
  * and safe first-write upsert fallback) into `public.class_state` (`id = 'class10t4'`),
  * followed by an immediate cross-device Realtime Broadcast.
  */
@@ -1359,8 +1483,14 @@ export async function pushClassStateMerged(
   return enqueueClassStateWrite(async () => {
     for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt += 1) {
       // Do NOT swallow read errors: aborting prevents wiping cloud state on transient network failure.
-      const remote = await fetchClassStateRaw();
+      const remote = await fetchClassStateRaw({ bypassCache: true });
       const merged = mergeClassStates(remote?.state ?? null, localState, { prefer: 'local' });
+
+      // Skip redundant DB write & broadcast when merged state is already identical to cloud row.
+      if (remote && sharedSyncSignature(merged) === sharedSyncSignature(remote.state)) {
+        return { state: merged, updatedAt: remote.updatedAt };
+      }
+
       const now = nextMonotonicIso(remote?.rawUpdatedAt);
       const payload = stripForSharedSync(merged);
 
@@ -1378,11 +1508,16 @@ export async function pushClassStateMerged(
 
         if (error) throw error;
         if (!data) {
-          // Concurrent writer updated `updated_at` during RTT -> re-fetch, re-merge & retry.
+          // Concurrent writer updated `updated_at` during RTT -> jittered backoff, re-fetch & retry.
+          await sleepWithJitter(attempt);
           continue;
         }
 
         const updatedAt = data.updated_at || now;
+        lastClassStateCache = {
+          value: { state: merged, updatedAt, rawUpdatedAt: data.updated_at ?? now },
+          fetchedAt: Date.now(),
+        };
         emitLiveBroadcast({
           type: 'state-updated',
           updatedAt,
@@ -1404,6 +1539,10 @@ export async function pushClassStateMerged(
         if (casErr) throw casErr;
         if (casData) {
           const updatedAt = casData.updated_at || now;
+          lastClassStateCache = {
+            value: { state: merged, updatedAt, rawUpdatedAt: casData.updated_at ?? now },
+            fetchedAt: Date.now(),
+          };
           emitLiveBroadcast({
             type: 'state-updated',
             updatedAt,
@@ -1431,6 +1570,10 @@ export async function pushClassStateMerged(
       if (error) throw error;
 
       const updatedAt = data?.updated_at || now;
+      lastClassStateCache = {
+        value: { state: merged, updatedAt, rawUpdatedAt: data?.updated_at ?? now },
+        fetchedAt: Date.now(),
+      };
       emitLiveBroadcast({
         type: 'state-updated',
         updatedAt,
@@ -1812,73 +1955,113 @@ export async function findAuthRegistryAccountRemote(query: {
   return null;
 }
 
-/** Read cross-device account registry from `public.class_state` (`id = 'class10t4_accounts_v1'`). */
-export async function fetchAuthRegistryRemote(): Promise<{
+type AuthRegistrySnapshot = {
   students: Record<string, unknown>[];
   teachers: Record<string, unknown>[];
   deletedStudentIds: Record<string, string>;
   deletedTeacherIds: Record<string, string>;
   accountsResetAt: string | null;
   updatedAt: string;
-} | null> {
+};
+
+const AUTH_REGISTRY_CACHE_TTL_MS = 10_000;
+let cachedAuthRegistry: { value: AuthRegistrySnapshot; fetchedAt: number } | null = null;
+let inFlightAuthRegistry: Promise<AuthRegistrySnapshot | null> | null = null;
+
+function invalidateAuthRegistryCache(): void {
+  cachedAuthRegistry = null;
+}
+
+/** Read cross-device account registry from `public.class_state` (`id = 'class10t4_accounts_v1'`).
+ *  Deduplicates concurrent in-flight requests, caches for 10s, and respects the circuit breaker. */
+export async function fetchAuthRegistryRemote(options?: {
+  force?: boolean;
+}): Promise<AuthRegistrySnapshot | null> {
   if (!isSupabaseConfigured) return null;
 
+  const force = Boolean(options?.force);
+  const now = Date.now();
+  if (!force && cachedAuthRegistry && now - cachedAuthRegistry.fetchedAt < AUTH_REGISTRY_CACHE_TTL_MS) {
+    return cachedAuthRegistry.value;
+  }
+
+  if (inFlightAuthRegistry) {
+    return inFlightAuthRegistry;
+  }
+
+  if (!supabaseCircuitBreaker.beginAttempt(now)) {
+    return cachedAuthRegistry?.value ?? null;
+  }
+
+  const task = (async (): Promise<AuthRegistrySnapshot | null> => {
+    try {
+      const { data, error } = await supabase
+        .from('class_state')
+        .select('data, updated_at')
+        .eq('id', AUTH_REGISTRY_ROW_ID)
+        .maybeSingle<{ data: AuthRegistryDoc | null; updated_at?: string | null }>();
+
+      if (error || !data?.data) return cachedAuthRegistry?.value ?? null;
+
+      const doc = data.data;
+      const delStudents = mergeTombstones(doc.deletedStudentIds, undefined);
+      const delTeachers = mergeTombstones(doc.deletedTeacherIds, undefined);
+      const accountsResetAt = nonEmptyStr(doc.accountsResetAt);
+      const effectiveResetMs = Math.max(ts(ACCOUNTS_RESET_EPOCH), ts(accountsResetAt));
+
+      const students = Array.isArray(doc.students)
+        ? doc.students.filter((item): item is Record<string, unknown> => {
+            if (!item || typeof item !== 'object') return false;
+            const id = recordIdOf(item, 'studentId');
+            if (!id) return false;
+            if (effectiveResetMs > 0 && recordUpdatedAtOf(item) < effectiveResetMs) return false;
+            return !isTombstoned(
+              delStudents,
+              id,
+              item.updatedAt as string | undefined,
+              item.createdAt as string | undefined,
+            );
+          })
+        : [];
+
+      const teachers = Array.isArray(doc.teachers)
+        ? doc.teachers.filter((item): item is Record<string, unknown> => {
+            if (!item || typeof item !== 'object') return false;
+            const id = recordIdOf(item, 'teacherId');
+            if (!id) return false;
+            if (effectiveResetMs > 0 && recordUpdatedAtOf(item) < effectiveResetMs) return false;
+            return !isTombstoned(
+              delTeachers,
+              id,
+              item.updatedAt as string | undefined,
+              item.createdAt as string | undefined,
+            );
+          })
+        : [];
+
+      const snapshot: AuthRegistrySnapshot = {
+        students,
+        teachers,
+        deletedStudentIds: delStudents,
+        deletedTeacherIds: delTeachers,
+        accountsResetAt,
+        updatedAt: data.updated_at || new Date().toISOString(),
+      };
+      cachedAuthRegistry = { value: snapshot, fetchedAt: Date.now() };
+      return snapshot;
+    } catch (err) {
+      reportNonFatal('remote', err, 'fetchAuthRegistryRemote');
+      return cachedAuthRegistry?.value ?? null;
+    }
+  })();
+
+  inFlightAuthRegistry = task;
   try {
-    const { data, error } = await supabase
-      .from('class_state')
-      .select('data, updated_at')
-      .eq('id', AUTH_REGISTRY_ROW_ID)
-      .maybeSingle<{ data: AuthRegistryDoc | null; updated_at?: string | null }>();
-
-    if (error || !data?.data) return null;
-
-    const doc = data.data;
-    const delStudents = mergeTombstones(doc.deletedStudentIds, undefined);
-    const delTeachers = mergeTombstones(doc.deletedTeacherIds, undefined);
-    const accountsResetAt = nonEmptyStr(doc.accountsResetAt);
-    const effectiveResetMs = Math.max(ts(ACCOUNTS_RESET_EPOCH), ts(accountsResetAt));
-
-    const students = Array.isArray(doc.students)
-      ? doc.students.filter((item): item is Record<string, unknown> => {
-          if (!item || typeof item !== 'object') return false;
-          const id = recordIdOf(item, 'studentId');
-          if (!id) return false;
-          if (effectiveResetMs > 0 && recordUpdatedAtOf(item) < effectiveResetMs) return false;
-          return !isTombstoned(
-            delStudents,
-            id,
-            item.updatedAt as string | undefined,
-            item.createdAt as string | undefined,
-          );
-        })
-      : [];
-
-    const teachers = Array.isArray(doc.teachers)
-      ? doc.teachers.filter((item): item is Record<string, unknown> => {
-          if (!item || typeof item !== 'object') return false;
-          const id = recordIdOf(item, 'teacherId');
-          if (!id) return false;
-          if (effectiveResetMs > 0 && recordUpdatedAtOf(item) < effectiveResetMs) return false;
-          return !isTombstoned(
-            delTeachers,
-            id,
-            item.updatedAt as string | undefined,
-            item.createdAt as string | undefined,
-          );
-        })
-      : [];
-
-    return {
-      students,
-      teachers,
-      deletedStudentIds: delStudents,
-      deletedTeacherIds: delTeachers,
-      accountsResetAt,
-      updatedAt: data.updated_at || new Date().toISOString(),
-    };
-  } catch (err) {
-    reportNonFatal('remote', err, 'fetchAuthRegistryRemote');
-    return null;
+    return await task;
+  } finally {
+    if (inFlightAuthRegistry === task) {
+      inFlightAuthRegistry = null;
+    }
   }
 }
 
@@ -2032,9 +2215,13 @@ export async function upsertAuthRegistryRemote(patch: {
             reportNonFatal('remote', casErr, 'upsertAuthRegistryRemote:cas-update');
             return false;
           }
-          if (casRow) return true;
+          if (casRow) {
+            invalidateAuthRegistryCache();
+            return true;
+          }
           if (!isFinalAttempt) {
-            // Concurrent writer won -> re-read latest registry, re-merge, and retry.
+            // Concurrent writer won -> jittered backoff, re-read latest registry, re-merge, and retry.
+            await sleepWithJitter(attempt);
             continue;
           }
           reportNonFatal(
@@ -2055,6 +2242,7 @@ export async function upsertAuthRegistryRemote(patch: {
           reportNonFatal('remote', writeErr, 'upsertAuthRegistryRemote:upsert');
           return false;
         }
+        invalidateAuthRegistryCache();
         return true;
       }
 
@@ -2233,6 +2421,12 @@ export async function resetAllAccountsRemote(customResetAt?: string): Promise<{
             error: stateWriteErr.message,
           };
         }
+
+        invalidateAuthRegistryCache();
+        lastClassStateCache = {
+          value: { state: nextClassState, updatedAt: resetAt, rawUpdatedAt: resetAt },
+          fetchedAt: Date.now(),
+        };
 
         emitLiveBroadcast({
           type: 'accounts-reset',

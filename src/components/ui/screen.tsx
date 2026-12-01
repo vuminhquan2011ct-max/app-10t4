@@ -10,12 +10,12 @@ import {
   type RefreshControlProps,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import Svg, { Circle, G, Line, Path } from 'react-native-svg';
+import Svg, { G, Path } from 'react-native-svg';
 
 import { WallpaperLayer } from '@/components/decor/wallpaper-layer';
 import { MaxContentWidth, Spacing, TabBarSpace } from '@/constants/theme';
 import { useIsDark, useTheme } from '@/hooks/use-theme';
-import { useDecor } from '@/store/decor-store';
+import { useDecorAppearance } from '@/store/decor-store';
 
 type ScreenProps = {
   children: ReactNode;
@@ -38,6 +38,12 @@ function polar(cx: number, cy: number, r: number, angleDeg: number): [number, nu
     Math.round((cx + r * Math.cos(rad)) * 100) / 100,
     Math.round((cy + r * Math.sin(rad)) * 100) / 100,
   ];
+}
+
+function circlePathSegment(cx: number, cy: number, r: number): string {
+  const x0 = Math.round((cx - r) * 100) / 100;
+  const d = Math.round(r * 2 * 100) / 100;
+  return `M${x0},${cy}a${r},${r} 0 1,0 ${d},0a${r},${r} 0 1,0 -${d},0`;
 }
 
 function buildCrownSunStar(cx: number, cy: number, outerR: number, innerR: number, points = 14): string {
@@ -77,43 +83,68 @@ function buildArchSawtoothPath(
   return cmds.join(' ');
 }
 
-function buildArchTangentialCircles(
-  cx: number,
-  cy: number,
-  r: number,
-  startDeg: number,
-  endDeg: number,
-  count: number,
-): [number, number][] {
-  const step = (endDeg - startDeg) / (count - 1);
-  const pts: [number, number][] = [];
-  for (let i = 0; i < count; i += 1) {
-    pts.push(polar(cx, cy, r, startDeg + i * step));
-  }
-  return pts;
-}
-
 const CROWN_SUN_STAR = buildCrownSunStar(200, -4, 34, 13, 14);
 const CROWN_SAWTOOTH_ARCH = buildArchSawtoothPath(200, -4, 96, 108, 12, 168, 28);
 const CROWN_OUTER_SAWTOOTH_ARCH = buildArchSawtoothPath(200, -4, 142, 152, 8, 172, 36);
-const CROWN_TANGENTIAL_CIRCLES = buildArchTangentialCircles(200, -4, 125, 14, 166, 17);
+
+// Precomputed batched SVG paths for crown arch rings, sunbeams, and tangential circles
+const CROWN_BATCH = (() => {
+  const ringsPrimaryThin: string[] = [];
+  const ringsPrimaryThick: string[] = [];
+  const ringsSecondaryThin: string[] = [];
+  const ringsSecondaryThick: string[] = [];
+  const rings = [42, 68, 96, 108, 142, 152, 166];
+  rings.forEach((r, idx) => {
+    const seg = circlePathSegment(200, -4, r);
+    const isPrimary = idx % 2 === 0;
+    const isThick = idx === 2 || idx === 5;
+    if (isPrimary && isThick) ringsPrimaryThick.push(seg);
+    else if (isPrimary) ringsPrimaryThin.push(seg);
+    else if (isThick) ringsSecondaryThick.push(seg);
+    else ringsSecondaryThin.push(seg);
+  });
+
+  const beamsPrimary: string[] = [];
+  const beamsSecondary: string[] = [];
+  for (let idx = 0; idx < 19; idx += 1) {
+    const angleDeg = 9 + idx * 9;
+    const [x1, y1] = polar(200, -4, 44, angleDeg);
+    const [x2, y2] = polar(200, -4, 94, angleDeg);
+    (idx % 2 === 0 ? beamsPrimary : beamsSecondary).push(`M${x1},${y1} L${x2},${y2}`);
+  }
+
+  const tcRings: string[] = [];
+  const tcDotsEven: string[] = [];
+  const tcDotsOdd: string[] = [];
+  const step = (166 - 14) / 16;
+  for (let i = 0; i < 17; i += 1) {
+    const [cx, cy] = polar(200, -4, 125, 14 + i * step);
+    tcRings.push(circlePathSegment(cx, cy, 3.8));
+    (i % 2 === 0 ? tcDotsEven : tcDotsOdd).push(circlePathSegment(cx, cy, 1.2));
+  }
+
+  return {
+    ringsPrimaryThin: ringsPrimaryThin.join(' '),
+    ringsPrimaryThick: ringsPrimaryThick.join(' '),
+    ringsSecondaryThin: ringsSecondaryThin.join(' '),
+    ringsSecondaryThick: ringsSecondaryThick.join(' '),
+    beamsPrimary: beamsPrimary.join(' '),
+    beamsSecondary: beamsSecondary.join(' '),
+    tcRings: tcRings.join(' '),
+    tcDotsEven: tcDotsEven.join(' '),
+    tcDotsOdd: tcDotsOdd.join(' '),
+  };
+})();
 
 const CROWN_CHIM_LAC_BODY =
   'M 22,-1 L 11,-2 C 6,-2.5 2,-4.5 -2,-3.6 C -8,-2.5 -14,-1.2 -24,-3 L -19,-0.4 L -26,1.4 L -18,2 L -23,4.5 C -13,3.2 -6,2.5 -1,2.2 C 4,2 9,1 12,0.3 Z';
-const CROWN_CHIM_LAC_WING_UP =
-  'M 3,-3 C 1,-10 -5,-17 -15,-22 C -10,-15 -6,-9 -4.5,-3 Z';
-const CROWN_CHIM_LAC_WING_DOWN =
-  'M 1,2 C -1,9 -6,15 -16,20 C -11,13 -7,8 -5.5,2 Z';
+const CROWN_CHIM_LAC_WINGS =
+  'M 3,-3 C 1,-10 -5,-17 -15,-22 C -10,-15 -6,-9 -4.5,-3 Z M 1,2 C -1,9 -6,15 -16,20 C -11,13 -7,8 -5.5,2 Z';
 const CROWN_CHIM_LAC_CREST =
   'M 10,-2 C 5,-6 -1,-9.5 -9,-11.5 M 8,-1.5 C 2,-4.5 -4,-6.8 -11,-7.8';
 
-const CROWN_ARCH_RINGS = [42, 68, 96, 108, 142, 152, 166] as const;
-const CROWN_SUNBEAMS = Array.from({ length: 19 }, (_, idx) => {
-  const angleDeg = 9 + idx * 9;
-  const [x1, y1] = polar(200, -4, 44, angleDeg);
-  const [x2, y2] = polar(200, -4, 94, angleDeg);
-  return { idx, x1, y1, x2, y2 };
-});
+const WEB_CONTAIN_STYLE =
+  Platform.OS === 'web' ? ({ contain: 'strict' } as object) : undefined;
 
 function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace('#', '').trim();
@@ -174,8 +205,7 @@ const DongSonBackdrop = memo(function DongSonBackdrop({
         ];
 
   return (
-    <View pointerEvents="none" style={styles.backdrop}>
-      {/* Dynamic Accent / Đông Sơn Heritage Linear Glow */}
+    <View pointerEvents="none" style={[styles.backdrop, WEB_CONTAIN_STYLE]}>
       <LinearGradient
         pointerEvents="none"
         colors={glowColors}
@@ -185,7 +215,6 @@ const DongSonBackdrop = memo(function DongSonBackdrop({
         style={styles.glow}
       />
 
-      {/* Ambient Theme-Tinted Orbs */}
       <View
         pointerEvents="none"
         style={[
@@ -217,7 +246,6 @@ const DongSonBackdrop = memo(function DongSonBackdrop({
         ]}
       />
 
-      {/* Ornate SVG Chim Lạc & Trống Đồng Crown Arch at Top of Screen Backdrop */}
       <View pointerEvents="none" style={styles.crownArchWrap}>
         <Svg
           width="100%"
@@ -225,42 +253,43 @@ const DongSonBackdrop = memo(function DongSonBackdrop({
           viewBox="0 0 400 210"
           preserveAspectRatio="xMidYMin slice">
           <G opacity={crownOpacity}>
-            {/* Concentric Crown Arch Drum Rings centered at (200, -4) */}
-            {CROWN_ARCH_RINGS.map((r, idx) => (
-              <Circle
-                key={`crown-arc-${r}`}
-                cx={200}
-                cy={-4}
-                r={r}
-                fill="none"
-                stroke={idx % 2 === 0 ? primaryRing : secondaryRing}
-                strokeWidth={idx === 2 || idx === 5 ? 1.4 : 0.95}
-              />
-            ))}
-
-            {/* Radial Sunbeams from Top Crown Medallion */}
-            {CROWN_SUNBEAMS.map(({ idx, x1, y1, x2, y2 }) => (
-              <Line
-                key={`crown-ray-${idx}`}
-                x1={x1}
-                y1={y1}
-                x2={x2}
-                y2={y2}
-                stroke={idx % 2 === 0 ? primaryRing : secondaryRing}
-                strokeWidth={0.85}
-                strokeDasharray={idx % 2 === 0 ? undefined : '3 3'}
-              />
-            ))}
-
-            {/* 14-Pointed Trống Đồng Sun Star at Top Crown Center */}
+            <Path
+              d={CROWN_BATCH.ringsPrimaryThin}
+              fill="none"
+              stroke={primaryRing}
+              strokeWidth={0.95}
+            />
+            <Path
+              d={CROWN_BATCH.ringsPrimaryThick}
+              fill="none"
+              stroke={primaryRing}
+              strokeWidth={1.4}
+            />
+            <Path
+              d={CROWN_BATCH.ringsSecondaryThin}
+              fill="none"
+              stroke={secondaryRing}
+              strokeWidth={0.95}
+            />
+            <Path
+              d={CROWN_BATCH.ringsSecondaryThick}
+              fill="none"
+              stroke={secondaryRing}
+              strokeWidth={1.4}
+            />
+            <Path d={CROWN_BATCH.beamsPrimary} stroke={primaryRing} strokeWidth={0.85} />
+            <Path
+              d={CROWN_BATCH.beamsSecondary}
+              stroke={secondaryRing}
+              strokeWidth={0.85}
+              strokeDasharray="3 3"
+            />
             <Path
               d={CROWN_SUN_STAR}
               fill={starFill}
               stroke={secondaryRing}
               strokeWidth={1.1}
             />
-
-            {/* Inner & Outer Sawtooth Crown Arches (`Hoa văn răng cưa vòm`) */}
             <Path
               d={CROWN_SAWTOOTH_ARCH}
               fill="none"
@@ -273,32 +302,12 @@ const DongSonBackdrop = memo(function DongSonBackdrop({
               stroke={secondaryRing}
               strokeWidth={0.95}
             />
+            <Path d={CROWN_BATCH.tcRings} fill="none" stroke={primaryRing} strokeWidth={0.9} />
+            <Path d={CROWN_BATCH.tcDotsEven} fill={starFill} />
+            <Path d={CROWN_BATCH.tcDotsOdd} fill={secondaryRing} />
 
-            {/* Tangential Circle Chain along the Crown Arch */}
-            {CROWN_TANGENTIAL_CIRCLES.map(([cx, cy], idx) => (
-              <G key={`crown-tc-${idx}`}>
-                <Circle
-                  cx={cx}
-                  cy={cy}
-                  r={3.8}
-                  fill="none"
-                  stroke={primaryRing}
-                  strokeWidth={0.9}
-                />
-                <Circle
-                  cx={cx}
-                  cy={cy}
-                  r={1.2}
-                  fill={idx % 2 === 0 ? starFill : secondaryRing}
-                />
-              </G>
-            ))}
-
-            {/* Pair of Royal Heralding Chim Lạc Birds Flanking the Crown Arch */}
-            {/* Left Chim Lạc flying toward the central Trống Đồng Sun */}
             <G transform="translate(52, 54) rotate(-14) scale(1.15)">
-              <Path d={CROWN_CHIM_LAC_WING_UP} fill={primaryRing} />
-              <Path d={CROWN_CHIM_LAC_WING_DOWN} fill={primaryRing} />
+              <Path d={CROWN_CHIM_LAC_WINGS} fill={primaryRing} />
               <Path
                 d={CROWN_CHIM_LAC_BODY}
                 fill={starFill}
@@ -314,10 +323,8 @@ const DongSonBackdrop = memo(function DongSonBackdrop({
               />
             </G>
 
-            {/* Right Chim Lạc flying symmetrically toward the central Trống Đồng Sun */}
             <G transform="translate(348, 54) scale(-1.15, 1.15) rotate(-14)">
-              <Path d={CROWN_CHIM_LAC_WING_UP} fill={primaryRing} />
-              <Path d={CROWN_CHIM_LAC_WING_DOWN} fill={primaryRing} />
+              <Path d={CROWN_CHIM_LAC_WINGS} fill={primaryRing} />
               <Path
                 d={CROWN_CHIM_LAC_BODY}
                 fill={starFill}
@@ -341,8 +348,6 @@ const DongSonBackdrop = memo(function DongSonBackdrop({
 
 /**
  * Scrollable page with safe-area padding, keyboard avoidance, and a centered, width-limited column.
- * A theme-adaptive Đông Sơn glow, SVG Chim Lạc & Trống Đồng Crown Arch, and
- * museum-grade Đông Sơn wallpaper tapestry sit behind every page.
  */
 export function Screen({
   children,
@@ -354,7 +359,7 @@ export function Screen({
 }: ScreenProps) {
   const theme = useTheme();
   const isDark = useIsDark();
-  const { wallpaper } = useDecor();
+  const { wallpaper } = useDecorAppearance();
   const insets = useSafeAreaInsets();
   const [refreshing, setRefreshing] = useState(false);
 

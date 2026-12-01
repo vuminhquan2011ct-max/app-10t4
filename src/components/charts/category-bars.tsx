@@ -4,6 +4,7 @@
  */
 
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { memo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
 import { Card } from '@/components/ui/card';
@@ -23,7 +24,7 @@ const CAT_TONE: Record<EntryCategory, { color: ThemeColor; soft: ThemeColor }> =
   other: { color: 'textSecondary', soft: 'backgroundElement' },
 };
 
-export function CategoryBars({
+export const CategoryBars = memo(function CategoryBars({
   stats,
   title = 'Phân bố lĩnh vực',
 }: {
@@ -74,7 +75,7 @@ export function CategoryBars({
       </View>
     </Card>
   );
-}
+});
 
 const styles = StyleSheet.create({
   card: { gap: Spacing.three },

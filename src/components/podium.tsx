@@ -1,5 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { LinearGradient } from 'expo-linear-gradient';
+import { memo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Avatar } from '@/components/ui/avatar';
@@ -32,7 +33,7 @@ const SLOTS: Record<
 };
 
 /** Interactive Top-3 3D gradient podium: 1st place in the middle, adapts for 1–3 students. */
-export function Podium({ entries, onPressEntry }: PodiumProps) {
+export const Podium = memo(function Podium({ entries, onPressEntry }: PodiumProps) {
   const theme = useTheme();
   const isDark = useIsDark();
 
@@ -112,7 +113,7 @@ export function Podium({ entries, onPressEntry }: PodiumProps) {
       })}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   row: {

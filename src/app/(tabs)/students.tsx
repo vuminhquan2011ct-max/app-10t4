@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
-import { useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useMemo, useState } from 'react';
 import {
   FlatList,
   Platform,
@@ -45,7 +45,8 @@ import {
 } from '@/lib/officer-roles';
 import { useAuth } from '@/store/auth-store';
 import { useClassStore } from '@/store/class-store';
-import { useDecor } from '@/store/decor-store';
+import { useDecorAppearance } from '@/store/decor-store';
+import type { RankingRow } from '@/types/models';
 
 function softToneOf(color: 'accent' | 'success' | 'warning' | 'danger' | 'purple'): ThemeColor {
   return `${color}Soft` as ThemeColor;
@@ -89,13 +90,15 @@ function isRecentlyJoined(iso: string | null | undefined): boolean {
   return Date.now() - ts <= RECENT_JOIN_WINDOW_MS;
 }
 
-function ListItemGap() {
+const keyByStudentId = (row: RankingRow) => row.student.id;
+
+const ListItemGap = memo(function ListItemGap() {
   return <View style={styles.itemGap} />;
-}
+});
 
 export default function StudentsScreen() {
   const auth = useAuth();
-  const decor = useDecor();
+  const decor = useDecorAppearance();
   const {
     classInfo,
     ranking,
@@ -127,6 +130,7 @@ export default function StudentsScreen() {
   const { showToast } = useToast();
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [groupFilter, setGroupFilter] = useState<string>('all');
   const [smartFilter, setSmartFilter] = useState<SmartFilter>('all');
   const [sortBy, setSortBy] = useState<SortKey>('points');
@@ -142,22 +146,28 @@ export default function StudentsScreen() {
     }
   }, [pullNow]);
 
-  const refreshControl = (
-    <RefreshControl
-      refreshing={refreshing}
-      onRefresh={handleRefresh}
-      tintColor={theme.accent}
-      colors={[theme.accent]}
-    />
+  const refreshControl = useMemo(
+    () => (
+      <RefreshControl
+        refreshing={refreshing}
+        onRefresh={handleRefresh}
+        tintColor={theme.accent}
+        colors={[theme.accent]}
+      />
+    ),
+    [refreshing, handleRefresh, theme.accent],
   );
 
-  const listContentStyle = [
-    styles.listContent,
-    {
-      paddingTop: insets.top + Spacing.three,
-      paddingBottom: TabBarSpace + insets.bottom,
-    },
-  ];
+  const listContentStyle = useMemo(
+    () => [
+      styles.listContent,
+      {
+        paddingTop: insets.top + Spacing.three,
+        paddingBottom: TabBarSpace + insets.bottom,
+      },
+    ],
+    [insets.top, insets.bottom],
+  );
 
   const handleAssignPositions = async (
     studentId: string,
@@ -184,7 +194,7 @@ export default function StudentsScreen() {
   };
 
   const publicStudentRoster = useMemo(() => {
-    const q = stripVietnamese(query);
+    const q = stripVietnamese(deferredQuery);
     return registeredMembers.filter((m) => {
       if (m.role !== 'student') return false;
       const matchGroup = groupFilter === 'all' || (m.group?.trim() ?? '') === groupFilter;
@@ -192,17 +202,17 @@ export default function StudentsScreen() {
       if (!q) return true;
       return stripVietnamese(`${m.name} ${m.loginId} ${m.group ?? ''} ${m.position ?? ''}`).includes(q);
     });
-  }, [registeredMembers, query, groupFilter]);
+  }, [registeredMembers, deferredQuery, groupFilter]);
 
   const publicDirectoryMembers = useMemo(() => {
-    const q = stripVietnamese(query);
+    const q = stripVietnamese(deferredQuery);
     return registeredMembers.filter((m) => {
       if (!q) return true;
       return stripVietnamese(
         `${m.name} ${m.loginId} ${m.group ?? ''} ${m.subject ?? ''} ${m.position ?? ''}`,
       ).includes(q);
     });
-  }, [registeredMembers, query]);
+  }, [registeredMembers, deferredQuery]);
 
   const groups = useMemo(() => {
     const set = new Set<string>(GROUP_PRESETS);
@@ -222,7 +232,7 @@ export default function StudentsScreen() {
   const topPoints = ranking[0]?.points ?? 0;
 
   const rows = useMemo(() => {
-    const q = stripVietnamese(query);
+    const q = stripVietnamese(deferredQuery);
     const filtered = ranking.filter((row) => {
       const hay = stripVietnamese(
         `${row.student.name} ${row.student.code} ${row.student.position ?? ''} ${row.student.group ?? ''}`,
@@ -252,7 +262,7 @@ export default function StudentsScreen() {
       );
     }
     return filtered;
-  }, [ranking, query, groupFilter, smartFilter, sortBy, statsOfStudent, fundPaid]);
+  }, [ranking, deferredQuery, groupFilter, smartFilter, sortBy, statsOfStudent, fundPaid]);
 
   /* ==================== SUBJECT TEACHER READ-ONLY ROSTER VIEW ==================== */
   if (!canViewAll && isSubjectTeacher) {
@@ -1008,7 +1018,7 @@ export default function StudentsScreen() {
     <Screen scrollable={false}>
       <FlatList
         data={rows}
-        keyExtractor={(row) => row.student.id}
+        keyExtractor={keyByStudentId}
         ListHeaderComponent={teacherHeader}
         ListEmptyComponent={teacherEmpty}
         ItemSeparatorComponent={ListItemGap}

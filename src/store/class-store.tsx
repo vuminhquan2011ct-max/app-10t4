@@ -49,16 +49,16 @@ import {
 } from '@/lib/officer-roles';
 import { getRealtimeClientId, subscribeLiveBroadcast } from '@/lib/realtime-bus';
 import {
-  attendanceStatsFor,
+  EMPTY_ATTENDANCE_STATS,
+  buildAttendanceStatsMap,
   buildCategoryStats,
   buildGroupStats,
   buildRanking,
+  buildStudentStatsMap,
   buildStudyParticipationStats,
   buildUpcomingBirthdays,
   buildWeeklyActivity,
   computeStreak,
-  groupEntriesByStudent,
-  statsFor,
   type CategoryStat,
   type DailyBar,
   type GroupStat,
@@ -85,44 +85,54 @@ import {
 } from '@/lib/teacher-accounts';
 import { normalizeName } from '@/lib/utils';
 import type { MemberRole, StudentPrivateData } from '@/types/auth';
-import type {
-  ActivityLogItem,
-  Announcement,
-  AnnouncementReply,
-  AnnouncementVisibility,
-  AttendanceDay,
-  AttendanceStats,
-  AttendanceStatus,
-  ClassInfo,
-  ClassResource,
-  ClassTask,
-  DutyCompletionStatus,
-  DutyDayLog,
-  DutyRoster,
-  Entry,
-  EntryCategory,
-  EntryKind,
-  EntryLevel,
-  FeedbackCategory,
-  FeedbackItem,
-  FundTransaction,
-  KudosItem,
-  Poll,
-  PublicStudentRosterItem,
-  RankingRow,
-  RegisteredTeacherPublic,
-  Role,
-  ScheduleSlot,
-  SeatingArrangeMode,
-  SeatingPlan,
-  Student,
-  StudentStats,
-  Weekday,
+import {
+  EMPTY_STATS,
+  type ActivityLogItem,
+  type Announcement,
+  type AnnouncementReply,
+  type AnnouncementVisibility,
+  type AttendanceDay,
+  type AttendanceStats,
+  type AttendanceStatus,
+  type ClassInfo,
+  type ClassResource,
+  type ClassTask,
+  type DutyCompletionStatus,
+  type DutyDayLog,
+  type DutyRoster,
+  type Entry,
+  type EntryCategory,
+  type EntryKind,
+  type EntryLevel,
+  type FeedbackCategory,
+  type FeedbackItem,
+  type FundTransaction,
+  type KudosItem,
+  type Poll,
+  type PublicStudentRosterItem,
+  type RankingRow,
+  type RegisteredTeacherPublic,
+  type Role,
+  type ScheduleSlot,
+  type SeatingArrangeMode,
+  type SeatingPlan,
+  type Student,
+  type StudentStats,
+  type Weekday,
 } from '@/types/models';
 
 import { createActions } from './actions';
 import { useAuth } from './auth-store';
-import { CLEAR_STUDENTS_MIGRATION_KEY, STORAGE_KEY, freshState, parseState } from './persist';
+import {
+  CLEAR_STUDENTS_MIGRATION_KEY,
+  STORAGE_KEY,
+  cancelScheduledPersist,
+  flushPersistState,
+  freshState,
+  markStatePersisted,
+  parseState,
+  schedulePersistState,
+} from './persist';
 import {
   buildStudent,
   mergeStudent,
@@ -344,6 +354,8 @@ export type ClassStore = BaseActions & {
   subjectName: string | null;
   /** True when user can post & manage announcements (GVCN, GV Bộ môn, Ban cán sự). */
   canPostAnnouncements: boolean;
+  /** True when user can upload or replace the class Timetable photo (Ban cán sự & GVCN). */
+  canManageTimetablePhoto: boolean;
   /** Full role-based officer permissions derived from GVCN-assigned `currentStudent.position`. */
   officerPermissions: OfficerPermissions;
   officerRoles: OfficerRoleKey[];
@@ -567,6 +579,10 @@ export type ClassStore = BaseActions & {
   seatOfStudent: (studentId: string) => { row: number; col: number; label: string } | null;
 };
 
+const EMPTY_ENTRIES: Entry[] = [];
+const EMPTY_KUDOS: KudosItem[] = [];
+const studyReportCache = new WeakMap<object, Map<string, StudyParticipationReport>>();
+
 const ClassStoreContext = createContext<ClassStore | null>(null);
 const ClassSyncContext = createContext<ClassSyncState | null>(null);
 
@@ -576,12 +592,10 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
   const [ready, setReady] = useState(false);
   const [doneTaskIds, setDoneTaskIds] = useState<Record<string, boolean>>({});
   const [savedResourceIds, setSavedResourceIds] = useState<Record<string, boolean>>({});
-  const [flushSignal, setFlushSignal] = useState<{ seq: number; reason: string } | null>(null);
   const stateRef = useRef(state);
   const hydratedOkRef = useRef(false);
-  const lastFlushedSeqRef = useRef(0);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const dirtyPersistRef = useRef(false);
+  const pendingFlushReasonRef = useRef<string | null>(null);
+  const pendingFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const commit = useCallback((next: PersistedState) => {
     setState(next);
@@ -635,6 +649,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     [isTeacher, isSubjectTeacher, memberRole, currentStudent],
   );
   const canPostAnnouncements = officerPermissions.canPostAnnouncements;
+  const canManageTimetablePhoto = officerPermissions.canManageTimetablePhoto;
   const inferredOfficerGrants = useMemo(
     () => inferGrantsFromPositions(officerPermissions.positionsList),
     [officerPermissions.positionsList],
@@ -674,6 +689,8 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     [isCloudOAuth, isTeacher, auth.profile?.canViewPrivate, effectiveStudentId],
   );
 
+  const currentStudentName = currentStudent?.name ?? null;
+
   const actorLabel = useMemo(() => {
     if (isCloudOAuth) {
       return auth.profile?.displayName?.trim() || auth.email || 'Thành viên';
@@ -685,11 +702,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     if (memberRole === 'teacher') {
       return auth.profile?.displayName?.trim() || state.classInfo.teacherName;
     }
-    return (
-      state.students.find((s) => s.id === effectiveStudentId)?.name ||
-      auth.profile?.displayName?.trim() ||
-      'Học sinh'
-    );
+    return currentStudentName || auth.profile?.displayName?.trim() || 'Học sinh';
   }, [
     isCloudOAuth,
     auth.profile?.displayName,
@@ -697,8 +710,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     memberRole,
     subjectName,
     state.classInfo.teacherName,
-    state.students,
-    effectiveStudentId,
+    currentStudentName,
   ]);
 
   const actions = useMemo(
@@ -829,6 +841,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         };
 
         hydratedOkRef.current = true;
+        markStatePersisted(hydrated, rawState ?? undefined);
         commit(hydrated);
       })
       .catch((err) => {
@@ -840,42 +853,16 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
       });
     return () => {
       cancelled = true;
+      cancelScheduledPersist();
     };
   }, [commit]);
 
-  const flushLocalPersist = useCallback(() => {
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    if (!hydratedOkRef.current || !dirtyPersistRef.current) return;
-    dirtyPersistRef.current = false;
-    const snapshot = stateRef.current;
-    AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot)).catch((err) => {
-      dirtyPersistRef.current = true;
-      reportNonFatal('class-store', err, 'persist-state');
-    });
-  }, []);
-
-  // Debounced local persistence (250ms) so rapid taps never thrash JSON.stringify / AsyncStorage.
+  // Idle-coalesced debounced local persistence via shared persist writer (skips identical snapshots & handles QuotaExceededError).
   useEffect(() => {
     stateRef.current = state;
     if (!ready || !hydratedOkRef.current) return;
-    dirtyPersistRef.current = true;
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-    }
-    saveTimerRef.current = setTimeout(() => {
-      saveTimerRef.current = null;
-      flushLocalPersist();
-    }, 250);
-    return () => {
-      if (saveTimerRef.current) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-    };
-  }, [state, ready, flushLocalPersist]);
+    schedulePersistState(state);
+  }, [state, ready]);
 
   // Immediately flush any pending debounced save on tab unload (Web) or backgrounding (Native).
   useEffect(() => {
@@ -884,23 +871,25 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
       typeof window !== 'undefined' &&
       typeof window.addEventListener === 'function'
     ) {
-      const onPageHide = () => flushLocalPersist();
+      const onPageHide = () => {
+        void flushPersistState();
+      };
       window.addEventListener('pagehide', onPageHide);
       return () => {
         window.removeEventListener('pagehide', onPageHide);
-        flushLocalPersist();
+        void flushPersistState();
       };
     }
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'background' || nextState === 'inactive') {
-        flushLocalPersist();
+        void flushPersistState();
       }
     });
     return () => {
       sub.remove();
-      flushLocalPersist();
+      void flushPersistState();
     };
-  }, [flushLocalPersist]);
+  }, []);
 
   // Self-heal live student record if currently signed-in student is missing or renamed in auth session.
   useEffect(() => {
@@ -1216,19 +1205,46 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
   const flushCloud = useCallback(
     (reason: string) => {
       if (!isCloudSync) return;
-      setFlushSignal((prev) => ({ seq: (prev?.seq ?? 0) + 1, reason }));
+      pendingFlushReasonRef.current = reason;
+      if (pendingFlushTimerRef.current) {
+        clearTimeout(pendingFlushTimerRef.current);
+      }
+      // Fallback drain when `flushCloud` runs after an `await` whose `setState` already committed.
+      // For synchronous `setState` + `flushCloud`, the `[state]` effect below consumes the ref first and cancels this timer.
+      pendingFlushTimerRef.current = setTimeout(() => {
+        pendingFlushTimerRef.current = null;
+        if (!ready || !isCloudSync) return;
+        const pendingReason = pendingFlushReasonRef.current;
+        if (!pendingReason) return;
+        pendingFlushReasonRef.current = null;
+        void flushNow(pendingReason, stateRef.current);
+      }, 0);
     },
-    [isCloudSync],
+    [isCloudSync, ready, flushNow],
   );
 
-  // Keep stateRef current and flush immediately after committed critical mutations.
+  useEffect(() => {
+    return () => {
+      if (pendingFlushTimerRef.current) {
+        clearTimeout(pendingFlushTimerRef.current);
+        pendingFlushTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Flush immediately after committed critical mutations WITHOUT an extra setState render pass.
   useEffect(() => {
     stateRef.current = state;
-    if (!flushSignal || !ready || !isCloudSync) return;
-    if (flushSignal.seq <= lastFlushedSeqRef.current) return;
-    lastFlushedSeqRef.current = flushSignal.seq;
-    void flushNow(flushSignal.reason, state);
-  }, [state, flushSignal, ready, isCloudSync, flushNow]);
+    if (!ready || !isCloudSync) return;
+    const reason = pendingFlushReasonRef.current;
+    if (!reason) return;
+    pendingFlushReasonRef.current = null;
+    if (pendingFlushTimerRef.current) {
+      clearTimeout(pendingFlushTimerRef.current);
+      pendingFlushTimerRef.current = null;
+    }
+    void flushNow(reason, state);
+  }, [state, ready, isCloudSync, flushNow]);
 
   /* ---------- Privacy-safe Login ID helpers ---------- */
 
@@ -2382,13 +2398,16 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     async (target: DeleteDriveMediaTarget): Promise<DeleteDriveMediaResult> => {
       const driveFileId =
         target.driveFileId?.trim() || extractDriveFileIdFromUrl(target.fileUrl) || null;
+      const actorRole =
+        target.actorRole ??
+        (isTeacher ? 'teacher' : canManageTimetablePhoto ? 'editor' : memberRole);
       if (driveFileId) {
         actions.purgeDriveFileReferences(driveFileId);
         flushCloud('delete-drive-file');
       }
-      return deleteDriveFileEverywhere({ ...target, driveFileId });
+      return deleteDriveFileEverywhere({ ...target, driveFileId, actorRole });
     },
-    [actions, flushCloud],
+    [actions, canManageTimetablePhoto, flushCloud, isTeacher, memberRole],
   );
 
   const removeStudent = useCallback(
@@ -2943,51 +2962,76 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     effectiveStudentId,
   ]);
 
+  const studyReportContext = useMemo(() => {
+    let reportStudents: { id: string; name: string; code: string; group: string | null }[];
+    let reportEntries: Entry[];
+
+    if (canViewAll || officerPermissions.canRecordStudyClassWide || officerPermissions.isClassMonitor) {
+      reportStudents = classRosterPublic;
+      reportEntries = state.entries;
+    } else if (officerPermissions.isOfficer && studyTargetStudents.length > 0) {
+      reportStudents = studyTargetStudents;
+      const allowedIds = new Set(studyTargetStudents.map((s) => s.id));
+      reportEntries = state.entries.filter((e) => allowedIds.has(e.studentId));
+    } else if (currentStudent) {
+      reportStudents = [
+        {
+          id: currentStudent.id,
+          name: currentStudent.name,
+          code: currentStudent.code,
+          group: currentStudent.group ?? null,
+        },
+      ];
+      reportEntries = state.entries.filter((e) => e.studentId === currentStudent.id);
+    } else {
+      reportStudents = [];
+      reportEntries = [];
+    }
+
+    return {
+      entries: reportEntries,
+      students: reportStudents,
+      classYear: classInfo.year,
+      semester1Start: classInfo.semester1Start,
+      semester1End: classInfo.semester1End,
+    };
+  }, [
+    canViewAll,
+    officerPermissions.canRecordStudyClassWide,
+    officerPermissions.isClassMonitor,
+    officerPermissions.isOfficer,
+    classRosterPublic,
+    studyTargetStudents,
+    currentStudent,
+    state.entries,
+    classInfo.year,
+    classInfo.semester1Start,
+    classInfo.semester1End,
+  ]);
+
   const getStudyParticipationReport = useCallback(
     (selectedWeekStart?: string | null): StudyParticipationReport => {
-      let reportStudents: { id: string; name: string; code: string; group: string | null }[];
-      let reportEntries: Entry[];
-
-      if (canViewAll || officerPermissions.canRecordStudyClassWide || officerPermissions.isClassMonitor) {
-        reportStudents = classRosterPublic;
-        reportEntries = state.entries;
-      } else if (officerPermissions.isOfficer && studyTargetStudents.length > 0) {
-        reportStudents = studyTargetStudents;
-        const allowedIds = new Set(studyTargetStudents.map((s) => s.id));
-        reportEntries = state.entries.filter((e) => allowedIds.has(e.studentId));
-      } else if (currentStudent) {
-        reportStudents = [
-          {
-            id: currentStudent.id,
-            name: currentStudent.name,
-            code: currentStudent.code,
-            group: currentStudent.group ?? null,
-          },
-        ];
-        reportEntries = state.entries.filter((e) => e.studentId === currentStudent.id);
-      } else {
-        reportStudents = [];
-        reportEntries = [];
+      const cacheKey = selectedWeekStart?.trim() || '__default__';
+      let weekCache = studyReportCache.get(studyReportContext);
+      if (!weekCache) {
+        weekCache = new Map<string, StudyParticipationReport>();
+        studyReportCache.set(studyReportContext, weekCache);
       }
+      const hit = weekCache.get(cacheKey);
+      if (hit) return hit;
 
-      return buildStudyParticipationStats({
-        entries: reportEntries,
-        students: reportStudents,
+      const computed = buildStudyParticipationStats({
+        entries: studyReportContext.entries,
+        students: studyReportContext.students,
         selectedWeekStart,
-        classYear: classInfo.year,
-        semester1Start: classInfo.semester1Start,
-        semester1End: classInfo.semester1End,
+        classYear: studyReportContext.classYear,
+        semester1Start: studyReportContext.semester1Start,
+        semester1End: studyReportContext.semester1End,
       });
+      weekCache.set(cacheKey, computed);
+      return computed;
     },
-    [
-      canViewAll,
-      officerPermissions,
-      classRosterPublic,
-      studyTargetStudents,
-      currentStudent,
-      state.entries,
-      classInfo,
-    ],
+    [studyReportContext],
   );
 
   const canReadClassDiligence =
@@ -3055,17 +3099,73 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     return { ...state.seating, seats: ownSeats };
   }, [canViewAll, state.seating, effectiveStudentId]);
 
-  /* ---------- Derived Metrics (always computed from scoped views) ---------- */
+  /* ---------- Derived Metrics & O(1) Lookup Indexes (always computed from scoped views) ---------- */
 
-  const entriesByStudent = useMemo(() => groupEntriesByStudent(visibleEntries), [visibleEntries]);
+  const visibleStudentsById = useMemo(() => {
+    const map = new Map<string, Student>();
+    for (const student of visibleStudents) map.set(student.id, student);
+    return map;
+  }, [visibleStudents]);
+
+  const visibleEntriesById = useMemo(() => {
+    const map = new Map<string, Entry>();
+    for (const entry of visibleEntries) map.set(entry.id, entry);
+    return map;
+  }, [visibleEntries]);
+
+  const sortedEntriesByStudent = useMemo(() => {
+    const map = new Map<string, Entry[]>();
+    for (const entry of visibleEntries) {
+      const list = map.get(entry.studentId);
+      if (list) list.push(entry);
+      else map.set(entry.studentId, [entry]);
+    }
+    for (const list of map.values()) {
+      if (list.length > 1) {
+        list.sort((a, b) => b.date.localeCompare(a.date));
+      }
+    }
+    return map;
+  }, [visibleEntries]);
+
+  const statsByStudentId = useMemo(
+    () => buildStudentStatsMap(visibleEntries),
+    [visibleEntries],
+  );
+
+  const attendanceStatsByStudentId = useMemo(
+    () => buildAttendanceStatsMap(visibleAttendance, dutyLogs),
+    [visibleAttendance, dutyLogs],
+  );
+
+  const kudosByStudentId = useMemo(() => {
+    const map = new Map<string, KudosItem[]>();
+    for (const k of visibleKudos) {
+      const list = map.get(k.toStudentId);
+      if (list) list.push(k);
+      else map.set(k.toStudentId, [k]);
+    }
+    return map;
+  }, [visibleKudos]);
+
+  const seatByStudentId = useMemo(() => {
+    const map = new Map<string, { row: number; col: number; label: string }>();
+    for (const [key, sid] of Object.entries(visibleSeating.seats)) {
+      if (!sid) continue;
+      const [r, c] = key.split('-').map(Number);
+      map.set(sid, { row: r + 1, col: c + 1, label: `Hàng ${r + 1} · Ghế ${c + 1}` });
+    }
+    return map;
+  }, [visibleSeating.seats]);
+
   const ranking = useMemo(
-    () => buildRanking(visibleStudents, visibleEntries),
-    [visibleStudents, visibleEntries],
+    () => buildRanking(visibleStudents, visibleEntries, statsByStudentId),
+    [visibleStudents, visibleEntries, statsByStudentId],
   );
   const classStreak = useMemo(() => computeStreak(visibleEntries), [visibleEntries]);
   const groupStats = useMemo(
-    () => buildGroupStats(visibleStudents, visibleEntries),
-    [visibleStudents, visibleEntries],
+    () => buildGroupStats(visibleStudents, visibleEntries, statsByStudentId),
+    [visibleStudents, visibleEntries, statsByStudentId],
   );
   const categoryStats = useMemo(() => buildCategoryStats(visibleEntries), [visibleEntries]);
   const weeklyActivity = useMemo(() => buildWeeklyActivity(visibleEntries), [visibleEntries]);
@@ -3152,28 +3252,27 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
   const todayDutyGroup = dutyRoster[String(currentSchoolWeekday()) as keyof DutyRoster] ?? 'Tổ 1';
 
   const getStudent = useCallback(
-    (id: string) => visibleStudents.find((s) => s.id === id),
-    [visibleStudents],
+    (id: string) => visibleStudentsById.get(id),
+    [visibleStudentsById],
   );
   const getEntry = useCallback(
-    (id: string) => visibleEntries.find((e) => e.id === id),
-    [visibleEntries],
+    (id: string) => visibleEntriesById.get(id),
+    [visibleEntriesById],
   );
 
   const entriesOfStudent = useCallback(
-    (studentId: string) =>
-      [...(entriesByStudent.get(studentId) ?? [])].sort((a, b) => b.date.localeCompare(a.date)),
-    [entriesByStudent],
+    (studentId: string) => sortedEntriesByStudent.get(studentId) ?? EMPTY_ENTRIES,
+    [sortedEntriesByStudent],
   );
 
   const statsOfStudent = useCallback(
-    (studentId: string) => statsFor(entriesByStudent.get(studentId) ?? []),
-    [entriesByStudent],
+    (studentId: string) => statsByStudentId.get(studentId) ?? EMPTY_STATS,
+    [statsByStudentId],
   );
 
   const attendanceStatsOfStudent = useCallback(
-    (studentId: string) => attendanceStatsFor(visibleAttendance, studentId, dutyLogs),
-    [visibleAttendance, dutyLogs],
+    (studentId: string) => attendanceStatsByStudentId.get(studentId) ?? EMPTY_ATTENDANCE_STATS,
+    [attendanceStatsByStudentId],
   );
 
   const attendanceOfDate = useCallback(
@@ -3190,26 +3289,18 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
   );
 
   const kudosOfStudent = useCallback(
-    (studentId: string) => visibleKudos.filter((k) => k.toStudentId === studentId),
-    [visibleKudos],
+    (studentId: string) => kudosByStudentId.get(studentId) ?? EMPTY_KUDOS,
+    [kudosByStudentId],
   );
 
   const seatOfStudent = useCallback(
-    (studentId: string) => {
-      for (const [key, sid] of Object.entries(visibleSeating.seats)) {
-        if (sid === studentId) {
-          const [r, c] = key.split('-').map(Number);
-          return { row: r + 1, col: c + 1, label: `Hàng ${r + 1} · Ghế ${c + 1}` };
-        }
-      }
-      return null;
-    },
-    [visibleSeating.seats],
+    (studentId: string) => seatByStudentId.get(studentId) ?? null,
+    [seatByStudentId],
   );
 
   const exportStateJson = useCallback(
-    () => (canViewAll ? JSON.stringify(state, null, 2) : '{}'),
-    [canViewAll, state],
+    () => (canViewAll ? JSON.stringify(stateRef.current, null, 2) : '{}'),
+    [canViewAll],
   );
 
   const effectiveLegacyRole: Role = canEditClass ? 'teacher' : 'student';
@@ -3315,6 +3406,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
       isSubjectTeacher,
       subjectName,
       canPostAnnouncements,
+      canManageTimetablePhoto,
       officerPermissions,
       officerRoles: officerPermissions.officerRoles,
       isOfficer: officerPermissions.isOfficer,
@@ -3482,6 +3574,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
       isSubjectTeacher,
       subjectName,
       canPostAnnouncements,
+      canManageTimetablePhoto,
       officerPermissions,
       customPositionPresets,
       classRosterPublic,

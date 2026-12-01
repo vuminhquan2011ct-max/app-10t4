@@ -10,7 +10,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { usePathname } from 'expo-router';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, { FadeInDown, FadeOutDown } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -28,9 +28,9 @@ import { useAuth } from '@/store/auth-store';
 import { useClassStore } from '@/store/class-store';
 import { useDecor } from '@/store/decor-store';
 
-const TAB_ROUTES = new Set(['/', '/students', '/feed', '/tools', '/settings']);
+const TAB_ROUTES = new Set(['/', '/bulletin', '/students', '/feed', '/tools', '/settings', '/pro']);
 
-export function AssistantOverlay() {
+export const AssistantOverlay = memo(function AssistantOverlay() {
   const pathname = usePathname() || '/';
   const insets = useSafeAreaInsets();
   const theme = useTheme();
@@ -97,19 +97,21 @@ export function AssistantOverlay() {
   const activeStep =
     decor.activeTourStep !== null ? APP_TOUR_STEPS[decor.activeTourStep] ?? null : null;
 
-  const handleOpenAssistant = () => {
+  const { openAssistant, endTour } = decor;
+
+  const handleOpenAssistant = useCallback(() => {
     if (Platform.OS !== 'web') Haptics.selectionAsync().catch(() => {});
     setBubblePath(null);
-    decor.openAssistant('chat');
-  };
+    openAssistant('chat');
+  }, [openAssistant]);
 
-  const handleFinishTour = () => {
+  const handleFinishTour = useCallback(() => {
     if (Platform.OS !== 'web') {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     }
-    decor.endTour(true);
+    endTour(true);
     showToast('Chúc mừng! Đã mở khóa Sticker "Nhà Thám Hiểm 10T4" 🧭🎉');
-  };
+  }, [endTour, showToast]);
 
   return (
     <>
@@ -313,18 +315,20 @@ export function AssistantOverlay() {
         </View>
       ) : null}
 
-      {/* Daily Login Coin & Sticker Reward Modal */}
-      <LoginRewardModal />
+      {/* Daily Login Coin & Sticker Reward Modal (mounted only while open) */}
+      {decor.loginRewardModalOpen ? <LoginRewardModal /> : null}
 
-      {/* 3-in-1 Assistant & Tour Guide Sheet */}
-      <AssistantSheet
-        visible={decor.assistantOpen}
-        pathname={pathname}
-        onClose={decor.closeAssistant}
-      />
+      {/* 3-in-1 Assistant & Tour Guide Sheet (mounted only while open) */}
+      {decor.assistantOpen ? (
+        <AssistantSheet
+          visible={decor.assistantOpen}
+          pathname={pathname}
+          onClose={decor.closeAssistant}
+        />
+      ) : null}
     </>
   );
-}
+});
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },

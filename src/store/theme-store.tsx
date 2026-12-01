@@ -5,7 +5,16 @@
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 
 import {
   ACCENT_PRESETS,
@@ -35,6 +44,23 @@ export type ThemePreference = {
   setAccentKey: (key: AccentKey) => void;
 };
 
+const NOOP = () => {};
+
+const FALLBACK_THEME_PREFERENCE: ThemePreference = (() => {
+  const preset = ACCENT_PRESETS.amber.light;
+  return {
+    mode: 'system',
+    accentKey: 'amber',
+    scheme: 'light',
+    isDark: false,
+    theme: { ...Colors.light, ...preset },
+    gradient: [preset.gradientStart, preset.gradientEnd],
+    setMode: NOOP,
+    toggleDark: NOOP,
+    setAccentKey: NOOP,
+  };
+})();
+
 const ThemePreferenceContext = createContext<ThemePreference | null>(null);
 
 function isMode(v: unknown): v is ThemeMode {
@@ -50,6 +76,13 @@ export function ThemePreferenceProvider({ children }: { children: ReactNode }) {
   const [mode, setModeState] = useState<ThemeMode>('system');
   const [accentKey, setAccentState] = useState<AccentKey>('amber');
   const [loaded, setLoaded] = useState(false);
+
+  const systemSchemeRef = useRef(systemScheme);
+  const dirtyRef = useRef(false);
+
+  useEffect(() => {
+    systemSchemeRef.current = systemScheme;
+  }, [systemScheme]);
 
   useEffect(() => {
     let active = true;
@@ -70,7 +103,8 @@ export function ThemePreferenceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || !dirtyRef.current) return;
+    dirtyRef.current = false;
     AsyncStorage.setItem(
       THEME_STORAGE_KEY,
       JSON.stringify({ mode, accent: accentKey } satisfies StoredPrefs),
@@ -81,14 +115,24 @@ export function ThemePreferenceProvider({ children }: { children: ReactNode }) {
     mode === 'system' ? (systemScheme === 'dark' ? 'dark' : 'light') : mode;
   const isDark = scheme === 'dark';
 
-  const setMode = useCallback((next: ThemeMode) => setModeState(next), []);
-  const setAccentKey = useCallback((next: AccentKey) => setAccentState(next), []);
+  const setMode = useCallback((next: ThemeMode) => {
+    dirtyRef.current = true;
+    setModeState(next);
+  }, []);
+
+  const setAccentKey = useCallback((next: AccentKey) => {
+    dirtyRef.current = true;
+    setAccentState(next);
+  }, []);
+
   const toggleDark = useCallback(() => {
+    dirtyRef.current = true;
     setModeState((prev) => {
-      const currentlyDark = prev === 'dark' || (prev === 'system' && systemScheme === 'dark');
+      const currentlyDark =
+        prev === 'dark' || (prev === 'system' && systemSchemeRef.current === 'dark');
       return currentlyDark ? 'light' : 'dark';
     });
-  }, [systemScheme]);
+  }, []);
 
   const value = useMemo<ThemePreference>(() => {
     const preset = ACCENT_PRESETS[accentKey] ?? ACCENT_PRESETS.amber;
@@ -116,19 +160,5 @@ export function ThemePreferenceProvider({ children }: { children: ReactNode }) {
 }
 
 export function useThemePreference(): ThemePreference {
-  const ctx = useContext(ThemePreferenceContext);
-  if (ctx) return ctx;
-  const fallbackScheme = 'light';
-  const preset = ACCENT_PRESETS.amber.light;
-  return {
-    mode: 'system',
-    accentKey: 'amber',
-    scheme: fallbackScheme,
-    isDark: false,
-    theme: { ...Colors.light, ...preset },
-    gradient: [preset.gradientStart, preset.gradientEnd],
-    setMode: () => {},
-    toggleDark: () => {},
-    setAccentKey: () => {},
-  };
+  return useContext(ThemePreferenceContext) ?? FALLBACK_THEME_PREFERENCE;
 }

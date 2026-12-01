@@ -12,7 +12,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Platform,
   Pressable,
@@ -22,6 +22,7 @@ import {
   View,
 } from 'react-native';
 import Animated, {
+  cancelAnimation,
   Easing,
   interpolate,
   useAnimatedProps,
@@ -43,6 +44,7 @@ import Svg, {
   Stop,
 } from 'react-native-svg';
 
+import { useAnimationActive } from '@/components/decor/use-animation-active';
 import { useAuth } from '@/store/auth-store';
 
 const AnimatedPath = Animated.createAnimatedComponent(Path);
@@ -239,22 +241,28 @@ const FLOATING_MINI_HEARTS: FloatingMiniHeartConfig[] = [
 /* Subcomponents: Expanding Full-Screen Heart Ring & Floating Mini Hearts     */
 /* -------------------------------------------------------------------------- */
 
-function ExpandingFullScreenHeartWave({
+const ExpandingFullScreenHeartWave = memo(function ExpandingFullScreenHeartWave({
   index,
   totalWaves,
   maxScale,
   color,
   secondaryColor,
+  active,
 }: {
   index: number;
   totalWaves: number;
   maxScale: number;
   color: string;
   secondaryColor: string;
+  active: boolean;
 }) {
   const progress = useSharedValue(0);
 
   useEffect(() => {
+    if (!active) {
+      cancelAnimation(progress);
+      return;
+    }
     const initialDelay = 900 + index * 620;
     progress.value = withDelay(
       initialDelay,
@@ -267,7 +275,10 @@ function ExpandingFullScreenHeartWave({
         false,
       ),
     );
-  }, [index, progress]);
+    return () => {
+      cancelAnimation(progress);
+    };
+  }, [active, index, progress]);
 
   const waveStyle = useAnimatedStyle(() => {
     const scale = interpolate(
@@ -308,18 +319,24 @@ function ExpandingFullScreenHeartWave({
       </Svg>
     </Animated.View>
   );
-}
+});
 
-function FloatingMiniHeart({
+const FloatingMiniHeart = memo(function FloatingMiniHeart({
   config,
   heartDisplaySize,
+  active,
 }: {
   config: FloatingMiniHeartConfig;
   heartDisplaySize: number;
+  active: boolean;
 }) {
   const floatVal = useSharedValue(0);
 
   useEffect(() => {
+    if (!active) {
+      cancelAnimation(floatVal);
+      return;
+    }
     floatVal.value = withDelay(
       config.delayMs,
       withRepeat(
@@ -337,7 +354,10 @@ function FloatingMiniHeart({
         true,
       ),
     );
-  }, [config.delayMs, config.durationMs, floatVal]);
+    return () => {
+      cancelAnimation(floatVal);
+    };
+  }, [active, config.delayMs, config.durationMs, floatVal]);
 
   const rad = (config.angleDeg * Math.PI) / 180;
   const radiusPx = heartDisplaySize * config.radiusRatio;
@@ -369,7 +389,7 @@ function FloatingMiniHeart({
       </Svg>
     </Animated.View>
   );
-}
+});
 
 /* -------------------------------------------------------------------------- */
 /* Main Component: NewAccountHologramWelcome                                  */
@@ -395,8 +415,9 @@ function NewAccountHologramWelcomeActive() {
 
   const insets = useSafeAreaInsets();
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
+  const isActive = useAnimationActive();
 
-  // Frame-accurate progressive heart drawing & triple orbiting comet state (works identically on Web + iOS + Android)
+  // Frame-accurate progressive heart drawing & triple orbiting comet state (throttled ~30fps, pauses when hidden)
   const [drawStepIndex, setDrawStepIndex] = useState(1);
   const [orbitHeadIndex, setOrbitHeadIndex] = useState(1);
   const [isHeartFullyDrawn, setIsHeartFullyDrawn] = useState(false);
@@ -447,12 +468,27 @@ function NewAccountHologramWelcomeActive() {
     }
   }, []);
 
-  // Start full animation choreography when overlay mounts
+  // Start full animation choreography when overlay mounts; pauses & cleans up on hidden/reduced-motion/unmount
   useEffect(() => {
     fireHaptic('start');
 
     overlayOpacity.value = withTiming(1, { duration: 420, easing: Easing.out(Easing.cubic) });
     greetingAnim.value = withTiming(1, { duration: 750, easing: Easing.out(Easing.cubic) });
+    ctaReveal.value = withDelay(
+      isActive ? 900 : 120,
+      withTiming(1, { duration: 500, easing: Easing.out(Easing.cubic) }),
+    );
+
+    if (!isActive) {
+      heartDrawProgress.value = 1;
+      heartGrowScale.value = 1;
+      fullScreenBloom.value = 1;
+      cancelAnimation(heartPulse);
+      cancelAnimation(holoPhase);
+      cancelAnimation(holoShimmer);
+      cancelAnimation(holoScanline);
+      return;
+    }
 
     // Phase 1 (0s -> 2.3s): Progressive heart contour stroke drawing
     heartDrawProgress.value = withTiming(1, {
@@ -512,45 +548,57 @@ function NewAccountHologramWelcomeActive() {
       true,
     );
 
-    // CTA button entrance
-    ctaReveal.value = withDelay(
-      900,
-      withTiming(1, { duration: 700, easing: Easing.out(Easing.back(1.1)) }),
-    );
-
-    // 60fps requestAnimationFrame loop driving the progressive heart path & triple moving spark comets
+    // Throttled ~30fps requestAnimationFrame loop driving the progressive heart path & orbiting spark comets
     let rafId: number | null = null;
     const startTime = Date.now();
     const DRAW_DURATION_MS = 2300;
     const ORBIT_PERIOD_MS = 3200;
+    const MIN_COMMIT_MS = 33;
+    let lastCommitTime = 0;
+    let lastDrawIdx = -1;
+    let lastOrbitIdx = -1;
     let markedComplete = false;
 
     const tick = () => {
-      const elapsed = Date.now() - startTime;
-      if (elapsed <= DRAW_DURATION_MS) {
-        const rawT = Math.min(1, elapsed / DRAW_DURATION_MS);
-        const eased =
-          rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
-        const idx = Math.max(
-          1,
-          Math.min(HEART_SAMPLE_COUNT, Math.round(eased * HEART_SAMPLE_COUNT)),
-        );
-        setDrawStepIndex(idx);
-        setOrbitHeadIndex(idx);
-      } else {
-        if (!markedComplete) {
-          markedComplete = true;
-          setDrawStepIndex(HEART_SAMPLE_COUNT);
-          setIsHeartFullyDrawn(true);
-          fireHaptic('complete');
+      const now = Date.now();
+      if (now - lastCommitTime >= MIN_COMMIT_MS) {
+        lastCommitTime = now;
+        const elapsed = now - startTime;
+        if (elapsed <= DRAW_DURATION_MS) {
+          const rawT = Math.min(1, elapsed / DRAW_DURATION_MS);
+          const eased =
+            rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+          const idx = Math.max(
+            1,
+            Math.min(HEART_SAMPLE_COUNT, Math.round(eased * HEART_SAMPLE_COUNT)),
+          );
+          if (idx !== lastDrawIdx) {
+            lastDrawIdx = idx;
+            setDrawStepIndex(idx);
+          }
+          if (idx !== lastOrbitIdx) {
+            lastOrbitIdx = idx;
+            setOrbitHeadIndex(idx);
+          }
+        } else {
+          if (!markedComplete) {
+            markedComplete = true;
+            lastDrawIdx = HEART_SAMPLE_COUNT;
+            setDrawStepIndex(HEART_SAMPLE_COUNT);
+            setIsHeartFullyDrawn(true);
+            fireHaptic('complete');
+          }
+          const orbitElapsed = elapsed - DRAW_DURATION_MS;
+          const orbitT = (orbitElapsed % ORBIT_PERIOD_MS) / ORBIT_PERIOD_MS;
+          const idx = Math.max(
+            0,
+            Math.min(HEART_SAMPLE_COUNT - 1, Math.floor(orbitT * HEART_SAMPLE_COUNT)),
+          );
+          if (idx !== lastOrbitIdx) {
+            lastOrbitIdx = idx;
+            setOrbitHeadIndex(idx);
+          }
         }
-        const orbitElapsed = elapsed - DRAW_DURATION_MS;
-        const orbitT = (orbitElapsed % ORBIT_PERIOD_MS) / ORBIT_PERIOD_MS;
-        const idx = Math.max(
-          0,
-          Math.min(HEART_SAMPLE_COUNT - 1, Math.floor(orbitT * HEART_SAMPLE_COUNT)),
-        );
-        setOrbitHeadIndex(idx);
       }
       rafId = requestAnimationFrame(tick);
     };
@@ -565,8 +613,19 @@ function NewAccountHologramWelcomeActive() {
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
       clearInterval(greetingInterval);
+      cancelAnimation(overlayOpacity);
+      cancelAnimation(greetingAnim);
+      cancelAnimation(heartDrawProgress);
+      cancelAnimation(heartGrowScale);
+      cancelAnimation(heartPulse);
+      cancelAnimation(fullScreenBloom);
+      cancelAnimation(holoPhase);
+      cancelAnimation(holoShimmer);
+      cancelAnimation(holoScanline);
+      cancelAnimation(ctaReveal);
     };
   }, [
+    isActive,
     ctaReveal,
     fireHaptic,
     fullScreenBloom,
@@ -744,23 +803,26 @@ function NewAccountHologramWelcomeActive() {
 
   /* ---------------- Progressive Heart Path & Triple Spark Computations ---------------- */
 
+  const effectiveDrawStepIndex = isActive ? drawStepIndex : HEART_SAMPLE_COUNT;
+  const effectiveHeartFullyDrawn = isHeartFullyDrawn || !isActive;
+
   const partialHeartPath = useMemo(
     () =>
-      isHeartFullyDrawn
+      effectiveHeartFullyDrawn
         ? MAIN_HEART.fullPath
-        : buildPartialHeartPath(MAIN_HEART.points, drawStepIndex),
-    [drawStepIndex, isHeartFullyDrawn],
+        : buildPartialHeartPath(MAIN_HEART.points, effectiveDrawStepIndex),
+    [effectiveDrawStepIndex, effectiveHeartFullyDrawn],
   );
 
   const partialRibbonPath = useMemo(
     () =>
-      isHeartFullyDrawn
+      effectiveHeartFullyDrawn
         ? RIBBON_HEART.fullPath
         : buildPartialHeartPath(
             RIBBON_HEART.points,
-            Math.max(1, Math.floor(drawStepIndex * 0.92)),
+            Math.max(1, Math.floor(effectiveDrawStepIndex * 0.92)),
           ),
-    [drawStepIndex, isHeartFullyDrawn],
+    [effectiveDrawStepIndex, effectiveHeartFullyDrawn],
   );
 
   const primarySparkPoint =
@@ -896,6 +958,7 @@ function NewAccountHologramWelcomeActive() {
           maxScale={fullScreenMaxScale}
           color="#00F5FF"
           secondaryColor="#FF2A85"
+          active={isActive}
         />
         <ExpandingFullScreenHeartWave
           index={1}
@@ -903,6 +966,7 @@ function NewAccountHologramWelcomeActive() {
           maxScale={fullScreenMaxScale}
           color="#FF2A85"
           secondaryColor="#FDE047"
+          active={isActive}
         />
         <ExpandingFullScreenHeartWave
           index={2}
@@ -910,6 +974,7 @@ function NewAccountHologramWelcomeActive() {
           maxScale={fullScreenMaxScale}
           color="#A855F7"
           secondaryColor="#00F5FF"
+          active={isActive}
         />
         <ExpandingFullScreenHeartWave
           index={3}
@@ -917,6 +982,7 @@ function NewAccountHologramWelcomeActive() {
           maxScale={fullScreenMaxScale}
           color="#FDE047"
           secondaryColor="#FF2A85"
+          active={isActive}
         />
         <ExpandingFullScreenHeartWave
           index={4}
@@ -924,6 +990,7 @@ function NewAccountHologramWelcomeActive() {
           maxScale={fullScreenMaxScale}
           color="#38BDF8"
           secondaryColor="#A855F7"
+          active={isActive}
         />
       </View>
 
@@ -1002,6 +1069,7 @@ function NewAccountHologramWelcomeActive() {
               key={item.id}
               config={item}
               heartDisplaySize={heartDisplaySize}
+              active={isActive}
             />
           ))}
 

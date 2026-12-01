@@ -2,7 +2,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -50,7 +50,7 @@ import { stripVietnamese } from '@/lib/intelligence';
 import { useClassStore } from '@/store/class-store';
 import type { Entry, EntryCategory, EntryStatus } from '@/types/models';
 
-function FeedProofPreview({
+const FeedProofPreview = memo(function FeedProofPreview({
   proofUrl,
   onPress,
 }: {
@@ -107,7 +107,7 @@ function FeedProofPreview({
       </View>
     </Pressable>
   );
-}
+});
 
 type Filter = 'all' | EntryStatus;
 type CatFilter = 'all' | EntryCategory;
@@ -130,10 +130,11 @@ const KIND_FILTERS: { value: KindFilter; label: string; icon: keyof typeof Ionic
 ];
 
 const FEED_PAGE_SIZE = 30;
+const keyByEntryId = (item: Entry) => item.id;
 
-function ListItemGap() {
+const ListItemGap = memo(function ListItemGap() {
   return <View style={styles.itemGap} />;
-}
+});
 
 export default function FeedScreen() {
   const {
@@ -163,6 +164,7 @@ export default function FeedScreen() {
   const { showToast } = useToast();
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [filter, setFilter] = useState<Filter>('all');
   const [kindFilter, setKindFilter] = useState<KindFilter>('all');
   const [catFilter, setCatFilter] = useState<CatFilter>('all');
@@ -235,7 +237,7 @@ export default function FeedScreen() {
   }, [entries]);
 
   const sorted = useMemo(() => {
-    const q = stripVietnamese(query);
+    const q = stripVietnamese(deferredQuery);
     return entries
       .filter((entry) => {
         const matchStatus = filter === 'all' || entry.status === filter;
@@ -265,17 +267,20 @@ export default function FeedScreen() {
         return matchStatus && matchCat && matchKind && matchQuery;
       })
       .sort((a, b) => b.date.localeCompare(a.date));
-  }, [entries, filter, kindFilter, catFilter, query, getStudent, rosterById]);
+  }, [entries, filter, kindFilter, catFilter, deferredQuery, getStudent, rosterById]);
 
   const handleApproveAll = () => {
     approveAllPending();
     showToast(`Đã duyệt tất cả ${counts.pending} mục chờ duyệt!`);
   };
 
-  const openProof = (url: string) => {
-    const target = /^https?:\/\//i.test(url) ? url : `https://${url}`;
-    Linking.openURL(target).catch(() => showToast('Không thể mở liên kết minh chứng', 'warning'));
-  };
+  const openProof = useCallback(
+    (url: string) => {
+      const target = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+      Linking.openURL(target).catch(() => showToast('Không thể mở liên kết minh chứng', 'warning'));
+    },
+    [showToast],
+  );
 
   const handleRemoveEntryProof = async (entryId: string) => {
     if (deletingProofEntryId) return;
@@ -1002,25 +1007,41 @@ export default function FeedScreen() {
     );
   };
 
+  const refreshControl = useMemo(
+    () => (
+      <RefreshControl
+        refreshing={refreshing}
+        onRefresh={handleRefresh}
+        tintColor={theme.accent}
+        colors={[theme.accent]}
+      />
+    ),
+    [refreshing, handleRefresh, theme.accent],
+  );
+
+  const listContentStyle = useMemo(
+    () => [
+      styles.listContent,
+      {
+        paddingTop: insets.top + Spacing.three,
+        paddingBottom: TabBarSpace,
+      },
+    ],
+    [insets.top],
+  );
+
   return (
     <Screen scrollable={false}>
       <FlatList
         data={pagedEntries}
-        keyExtractor={(item) => item.id}
+        keyExtractor={keyByEntryId}
         renderItem={renderEntryItem}
         ListHeaderComponent={listHeader}
         ListEmptyComponent={listEmpty}
         ListFooterComponent={listFooter}
         ItemSeparatorComponent={ListItemGap}
         extraData={`${confirmProofEntryId ?? ''}|${deletingProofEntryId ?? ''}|${confirmStampEntryId ?? ''}|${deletingStampEntryId ?? ''}`}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={handleRefresh}
-            tintColor={theme.accent}
-            colors={[theme.accent]}
-          />
-        }
+        refreshControl={refreshControl}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         windowSize={5}
@@ -1028,13 +1049,7 @@ export default function FeedScreen() {
         maxToRenderPerBatch={10}
         removeClippedSubviews={Platform.OS !== 'web'}
         style={styles.list}
-        contentContainerStyle={[
-          styles.listContent,
-          {
-            paddingTop: insets.top + Spacing.three,
-            paddingBottom: TabBarSpace,
-          },
-        ]}
+        contentContainerStyle={listContentStyle}
       />
     </Screen>
   );

@@ -64,8 +64,10 @@ import {
   buildOptimisticDriveMediaItem,
   computeDriveStorageStats,
   isSessionUploadedDriveFile,
+  isTimetablePhotoItem,
   saveExternalDriveLinkToGallery,
   saveUploadedFilesToGallery,
+  stripTimetableTag,
   useDriveGallery,
   type DriveMediaCategory,
   type DriveMediaItem,
@@ -114,6 +116,7 @@ export default function GalleryScreen() {
     isTeacher,
     isSubjectTeacher,
     canEditClass,
+    canManageTimetablePhoto,
     subjectName,
     currentStudent,
     deleteUploadedFileEverywhere,
@@ -239,11 +242,12 @@ export default function GalleryScreen() {
   const handleSelectionStart = useCallback(
     (pending: PendingUploadPreview[]) => {
       setActionError('');
+      const safeCaption = canManageTimetablePhoto ? caption : stripTimetableTag(caption);
       const meta: SaveDriveMediaMeta = {
         uploaderName: uploaderName.trim() || defaultUploaderName,
         uploaderRole: memberRole,
         uploaderSubject: isSubjectTeacher ? subjectName : null,
-        caption,
+        caption: safeCaption,
         category,
       };
       const optItems = pending.map((p) => {
@@ -265,6 +269,7 @@ export default function GalleryScreen() {
       prependOptimistic(optItems);
     },
     [
+      canManageTimetablePhoto,
       uploaderName,
       defaultUploaderName,
       memberRole,
@@ -279,11 +284,12 @@ export default function GalleryScreen() {
   const handleItemUploaded = useCallback(
     async (file: UploadedDriveFile, tempId: string) => {
       linkOptimisticDriveId(tempId, file.id);
+      const safeCaption = canManageTimetablePhoto ? caption : stripTimetableTag(caption);
       const meta = pendingMetaRef.current.get(tempId) ?? {
         uploaderName: uploaderName.trim() || defaultUploaderName,
         uploaderRole: memberRole,
         uploaderSubject: isSubjectTeacher ? subjectName : null,
-        caption,
+        caption: safeCaption,
         category,
       };
       pendingMetaRef.current.delete(tempId);
@@ -306,6 +312,7 @@ export default function GalleryScreen() {
       }
     },
     [
+      canManageTimetablePhoto,
       linkOptimisticDriveId,
       uploaderName,
       defaultUploaderName,
@@ -358,7 +365,7 @@ export default function GalleryScreen() {
           uploaderName: uploaderName.trim() || defaultUploaderName,
           uploaderRole: memberRole,
           uploaderSubject: isSubjectTeacher ? subjectName : null,
-          caption,
+          caption: canManageTimetablePhoto ? caption : stripTimetableTag(caption),
           category: largeKind === 'video' ? 'media' : category,
         },
       });
@@ -379,6 +386,7 @@ export default function GalleryScreen() {
 
   const canDeleteItem = (item: DriveMediaItem): boolean => {
     if (item.pending) return false;
+    if (isTimetablePhotoItem(item)) return canManageTimetablePhoto;
     if (canEditClass) return true;
     if (isSessionUploadedDriveFile(item.driveFileId)) return true;
     return (

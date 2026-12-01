@@ -1,8 +1,9 @@
 /**
  * Cross-platform Supabase Authentication bridge (Google & GitHub OAuth,
- * Email + Password, Password Recovery, Identity Linking & live provider discovery).
+ * Email + Password, Password Recovery, Identity Linking & cached provider discovery).
  */
 
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { User } from '@supabase/supabase-js';
 import * as WebBrowser from 'expo-web-browser';
 import { Platform } from 'react-native';
@@ -10,9 +11,13 @@ import { Platform } from 'react-native';
 import {
   authRedirectUrl,
   authResetPasswordRedirectUrl,
+  createCircuitBreaker,
   isSupabaseConfigured,
+  isTransientHttpStatus,
+  parseRetryAfterMs,
   supabase,
   supabaseAnonKey,
+  supabaseCircuitBreaker,
   supabaseUrl,
 } from '@/lib/supabase';
 import type {
@@ -22,7 +27,9 @@ import type {
   SupabaseAuthSettings,
 } from '@/types/auth';
 
-const SETTINGS_CACHE_TTL_MS = 60_000;
+const SETTINGS_STORAGE_KEY = 'class10t4:supa-auth-settings:v1';
+const SETTINGS_CACHE_TTL_MS = 15 * 60 * 1000;
+const SETTINGS_FORCE_COOLDOWN_MS = 30_000;
 const SETTINGS_TIMEOUT_MS = 8_000;
 
 const DEFAULT_AUTH_SETTINGS: SupabaseAuthSettings = {
@@ -34,6 +41,14 @@ const DEFAULT_AUTH_SETTINGS: SupabaseAuthSettings = {
 };
 
 let cachedSettings: { value: SupabaseAuthSettings; fetchedAt: number } | null = null;
+let inFlightSettingsPromise: Promise<SupabaseAuthSettings> | null = null;
+let lastForcedFetchAt = 0;
+
+const settingsCircuitBreaker = createCircuitBreaker({
+  failureThreshold: 2,
+  baseCooldownMs: 5_000,
+  maxCooldownMs: 120_000,
+});
 
 type CompleteAuthResult = {
   ok: boolean;
@@ -179,46 +194,153 @@ type RawSupabaseSettings = {
   disable_signup?: unknown;
 };
 
+type StoredAuthSettingsCache = {
+  url: string;
+  value: SupabaseAuthSettings;
+  fetchedAt: number;
+};
+
+async function readPersistedAuthSettings(): Promise<{
+  value: SupabaseAuthSettings;
+  fetchedAt: number;
+} | null> {
+  try {
+    let raw: string | null = null;
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    } else {
+      raw = await AsyncStorage.getItem(SETTINGS_STORAGE_KEY);
+    }
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredAuthSettingsCache> | null;
+    if (
+      !parsed ||
+      parsed.url !== supabaseUrl ||
+      !parsed.value ||
+      typeof parsed.fetchedAt !== 'number'
+    ) {
+      return null;
+    }
+    return { value: parsed.value, fetchedAt: parsed.fetchedAt };
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedAuthSettings(value: SupabaseAuthSettings, fetchedAt: number): void {
+  const payload: StoredAuthSettingsCache = { url: supabaseUrl, value, fetchedAt };
+  try {
+    const raw = JSON.stringify(payload);
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      window.localStorage.setItem(SETTINGS_STORAGE_KEY, raw);
+    } else {
+      void AsyncStorage.setItem(SETTINGS_STORAGE_KEY, raw).catch(() => {});
+    }
+  } catch {
+    // Ignore storage quota/privacy restrictions.
+  }
+}
+
 export async function fetchSupabaseAuthSettings(force = false): Promise<SupabaseAuthSettings> {
   if (!isSupabaseConfigured) {
     return DEFAULT_AUTH_SETTINGS;
   }
 
   const now = Date.now();
+  if (!cachedSettings) {
+    const persisted = await readPersistedAuthSettings();
+    if (persisted) {
+      cachedSettings = persisted;
+    }
+  }
+
   if (!force && cachedSettings && now - cachedSettings.fetchedAt < SETTINGS_CACHE_TTL_MS) {
     return cachedSettings.value;
   }
 
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timeout = controller
-    ? setTimeout(() => controller.abort(), SETTINGS_TIMEOUT_MS)
-    : null;
-
-  try {
-    const res = await fetch(`${supabaseUrl}/auth/v1/settings`, {
-      method: 'GET',
-      headers: { apikey: supabaseAnonKey },
-      signal: controller?.signal,
-    });
-    if (!res.ok) {
-      return cachedSettings?.value ?? DEFAULT_AUTH_SETTINGS;
-    }
-    const json = (await res.json()) as RawSupabaseSettings | null;
-    const ext = json?.external ?? {};
-    const parsed: SupabaseAuthSettings = {
-      email: ext.email !== false,
-      google: Boolean(ext.google),
-      github: Boolean(ext.github),
-      mailerAutoconfirm: Boolean(json?.mailer_autoconfirm),
-      disableSignup: Boolean(json?.disable_signup),
-    };
-    cachedSettings = { value: parsed, fetchedAt: Date.now() };
-    return parsed;
-  } catch {
-    return cachedSettings?.value ?? DEFAULT_AUTH_SETTINGS;
-  } finally {
-    if (timeout) clearTimeout(timeout);
+  if (force && cachedSettings && now - lastForcedFetchAt < SETTINGS_FORCE_COOLDOWN_MS) {
+    return cachedSettings.value;
   }
+
+  // Respect circuit breakers on 429/5xx storms: return cached/default cleanly instead of hammering GoTrue.
+  if (!settingsCircuitBreaker.canRequest(now) || !supabaseCircuitBreaker.canRequest(now)) {
+    return cachedSettings?.value ?? DEFAULT_AUTH_SETTINGS;
+  }
+
+  if (inFlightSettingsPromise) {
+    return inFlightSettingsPromise;
+  }
+
+  if (force) {
+    lastForcedFetchAt = now;
+  }
+
+  const task = (async (): Promise<SupabaseAuthSettings> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeout = controller
+      ? setTimeout(() => controller.abort(), SETTINGS_TIMEOUT_MS)
+      : null;
+
+    try {
+      const res = await fetch(`${supabaseUrl}/auth/v1/settings`, {
+        method: 'GET',
+        headers: { apikey: supabaseAnonKey },
+        signal: controller?.signal,
+      });
+      if (!res.ok) {
+        if (isTransientHttpStatus(res.status)) {
+          const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'));
+          settingsCircuitBreaker.recordFailure({ status: res.status, retryAfterMs });
+          supabaseCircuitBreaker.recordFailure({ status: res.status, retryAfterMs });
+        } else {
+          settingsCircuitBreaker.recordSuccess();
+          supabaseCircuitBreaker.recordSuccess();
+        }
+        return cachedSettings?.value ?? DEFAULT_AUTH_SETTINGS;
+      }
+      const json = (await res.json()) as RawSupabaseSettings | null;
+      const ext = json?.external ?? {};
+      const parsed: SupabaseAuthSettings = {
+        email: ext.email !== false,
+        google: Boolean(ext.google),
+        github: Boolean(ext.github),
+        mailerAutoconfirm: Boolean(json?.mailer_autoconfirm),
+        disableSignup: Boolean(json?.disable_signup),
+      };
+      const fetchedAt = Date.now();
+      cachedSettings = { value: parsed, fetchedAt };
+      writePersistedAuthSettings(parsed, fetchedAt);
+      settingsCircuitBreaker.recordSuccess();
+      supabaseCircuitBreaker.recordSuccess();
+      return parsed;
+    } catch {
+      settingsCircuitBreaker.recordFailure({ status: 0 });
+      return cachedSettings?.value ?? DEFAULT_AUTH_SETTINGS;
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+  })();
+
+  inFlightSettingsPromise = task;
+  try {
+    return await task;
+  } finally {
+    if (inFlightSettingsPromise === task) {
+      inFlightSettingsPromise = null;
+    }
+  }
+}
+
+/**
+ * Cache-first provider availability check used on explicit user OAuth click.
+ * Avoids forced GoTrue preflight hits when cached settings already confirm enabled,
+ * and re-verifies once (with 30s cooldown) if cached settings showed disabled.
+ */
+async function ensureOAuthProviderEnabled(provider: OAuthProviderName): Promise<boolean> {
+  const cached = await fetchSupabaseAuthSettings(false);
+  if (cached[provider]) return true;
+  const fresh = await fetchSupabaseAuthSettings(true);
+  return Boolean(fresh[provider]);
 }
 
 /* ---------- OAuth User Metadata Extraction ---------- */
@@ -437,9 +559,6 @@ export async function completeSupabaseAuthFromUrl(url: string): Promise<Complete
 
     const promise = (async (): Promise<CompleteAuthResult> => {
       try {
-        // On Web (`detectSessionInUrl: true`), `getSession()` awaits Supabase's
-        // internal URL PKCE exchange, which strips `code` from `window.location.href`
-        // ONLY on success. If `code` is still in the URL, do NOT return a stale session.
         if (Platform.OS === 'web') {
           const { data: existingSession } = await supabase.auth.getSession();
           if (existingSession.session?.user && !webLocationStillContainsCode(code)) {
@@ -457,7 +576,6 @@ export async function completeSupabaseAuthFromUrl(url: string): Promise<Complete
           flowId ? { flowId } : undefined,
         );
         if (error) {
-          // Only treat as concurrent success on Web when `code` was actually stripped by GoTrueClient.
           if (Platform.OS === 'web' && !webLocationStillContainsCode(code)) {
             const { data: fallbackSession } = await supabase.auth.getSession();
             if (fallbackSession.session?.user) {
@@ -586,9 +704,8 @@ export async function startSupabaseOAuth(provider: OAuthProviderName): Promise<{
     };
   }
 
-  // Freshly verify provider toggle so we never navigate Web users to a raw 400 JSON page.
-  const settings = await fetchSupabaseAuthSettings(true);
-  if (!settings[provider]) {
+  const enabled = await ensureOAuthProviderEnabled(provider);
+  if (!enabled) {
     return {
       ok: false,
       providerNotEnabled: true,
@@ -680,8 +797,8 @@ export async function linkSupabaseOAuthIdentity(provider: OAuthProviderName): Pr
     };
   }
 
-  const settings = await fetchSupabaseAuthSettings(true);
-  if (!settings[provider]) {
+  const enabled = await ensureOAuthProviderEnabled(provider);
+  if (!enabled) {
     return {
       ok: false,
       providerNotEnabled: true,
@@ -802,7 +919,6 @@ export async function signUpSupabaseEmail(params: {
       };
     }
 
-    // Supabase returns an obfuscated user with empty `identities` when the email already exists.
     if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
       return {
         ok: false,

@@ -1,4 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { memo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
 import { Radius, Spacing, type ThemeColor } from '@/constants/theme';
@@ -14,7 +15,7 @@ type BadgeProps = {
 };
 
 /** Small colored pill with a delicate 1px tinted border used for entry status, level and category. */
-export function Badge({ label, color, soft, icon }: BadgeProps) {
+export const Badge = memo(function Badge({ label, color, soft, icon }: BadgeProps) {
   const theme = useTheme();
   const fg = theme[color];
 
@@ -31,7 +32,7 @@ export function Badge({ label, color, soft, icon }: BadgeProps) {
       <Text style={[styles.label, { color: fg }]}>{label}</Text>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   badge: {

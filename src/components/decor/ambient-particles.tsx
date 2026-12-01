@@ -2,13 +2,15 @@
  * Global ambient particle effects (sakura petals, snow, sparkles, fireflies,
  * confetti) plus one-shot celebration confetti burst overlay.
  *
- * Pure Reanimated, 100% pointerEvents="none", lightweight (~12 particles) for
- * smooth 60fps across iOS, Android, and Web.
+ * Pure GPU-composited transforms (translate/rotate/scale/opacity), pauses cleanly
+ * when the page is hidden or prefers-reduced-motion is enabled, and cancels
+ * Reanimated worklets on unmount.
  */
 
 import { memo, useEffect, useState } from 'react';
 import { StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import Animated, {
+  cancelAnimation,
   Easing,
   useAnimatedStyle,
   useSharedValue,
@@ -18,6 +20,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
+import { useAnimationActive } from '@/components/decor/use-animation-active';
 import type { AmbientEffect } from '@/constants/decor-meta';
 
 type ParticleSpec = {
@@ -72,16 +75,16 @@ const AMBIENT_GLYPHS: Record<
 
 function buildParticles(effect: Exclude<AmbientEffect, 'none'>): ParticleSpec[] {
   const palette = AMBIENT_GLYPHS[effect];
-  const count = 12;
+  const count = 8;
   const hasHalo =
     effect === 'fireflies' || effect === 'sparkles' || effect === 'sakura' || effect === 'snow';
   return Array.from({ length: count }).map((_, i) => ({
     id: i,
-    xPct: ((i * 19 + 7) % 92) + 4,
+    xPct: ((i * 23 + 7) % 90) + 5,
     size: effect === 'fireflies' ? 10 + (i % 3) * 3 : 13 + (i % 4) * 3,
-    delay: (i * 540) % 4200,
-    duration: effect === 'fireflies' ? 4000 + (i % 4) * 700 : 6000 + (i % 5) * 1050,
-    drift: (i % 2 === 0 ? 1 : -1) * (20 + (i % 3) * 12),
+    delay: (i * 680) % 4200,
+    duration: effect === 'fireflies' ? 4200 + (i % 4) * 700 : 6400 + (i % 4) * 1100,
+    drift: (i % 2 === 0 ? 1 : -1) * (18 + (i % 3) * 11),
     glyph: palette.glyphs[i % palette.glyphs.length],
     color: palette.colors[i % palette.colors.length],
     haloBg: palette.halos[i % palette.halos.length],
@@ -89,21 +92,39 @@ function buildParticles(effect: Exclude<AmbientEffect, 'none'>): ParticleSpec[] 
   }));
 }
 
-function FallingParticle({
+const PARTICLE_SPECS_BY_EFFECT: Record<Exclude<AmbientEffect, 'none'>, ParticleSpec[]> = {
+  sakura: buildParticles('sakura'),
+  snow: buildParticles('snow'),
+  sparkles: buildParticles('sparkles'),
+  fireflies: buildParticles('fireflies'),
+  confetti: buildParticles('confetti'),
+};
+
+const EMPTY_SPECS: ParticleSpec[] = [];
+const BURST_INDICES = Array.from({ length: 16 }, (_, i) => i);
+
+const FallingParticle = memo(function FallingParticle({
   spec,
   screenHeight,
   screenWidth,
   floating,
+  active,
 }: {
   spec: ParticleSpec;
   screenHeight: number;
   screenWidth: number;
   floating: boolean;
+  active: boolean;
 }) {
   const progress = useSharedValue(0);
   const pulse = useSharedValue(0.32);
 
   useEffect(() => {
+    if (!active) {
+      cancelAnimation(progress);
+      cancelAnimation(pulse);
+      return;
+    }
     progress.value = 0;
     progress.value = withDelay(
       spec.delay,
@@ -113,18 +134,24 @@ function FallingParticle({
         floating,
       ),
     );
-    pulse.value = withDelay(
-      spec.delay,
-      withRepeat(
-        withSequence(
-          withTiming(0.92, { duration: 1350, easing: Easing.inOut(Easing.quad) }),
-          withTiming(0.26, { duration: 1350, easing: Easing.inOut(Easing.quad) }),
+    if (floating) {
+      pulse.value = withDelay(
+        spec.delay,
+        withRepeat(
+          withSequence(
+            withTiming(0.92, { duration: 1400, easing: Easing.inOut(Easing.quad) }),
+            withTiming(0.26, { duration: 1400, easing: Easing.inOut(Easing.quad) }),
+          ),
+          -1,
+          true,
         ),
-        -1,
-        true,
-      ),
-    );
-  }, [spec.delay, spec.duration, floating, progress, pulse]);
+      );
+    }
+    return () => {
+      cancelAnimation(progress);
+      cancelAnimation(pulse);
+    };
+  }, [active, spec.delay, spec.duration, floating, progress, pulse]);
 
   const animStyle = useAnimatedStyle(() => {
     if (floating) {
@@ -135,7 +162,7 @@ function FallingParticle({
         Math.cos(progress.value * Math.PI * 4) * 6;
       return {
         opacity: pulse.value,
-        transform: [{ translateX }, { translateY }, { scale: 0.78 + pulse.value * 0.46 }],
+        transform: [{ translateX }, { translateY }, { scale: 0.78 + pulse.value * 0.44 }],
       };
     }
 
@@ -173,10 +200,6 @@ function FallingParticle({
                 height: haloSize,
                 borderRadius: haloSize / 2,
                 backgroundColor: spec.haloBg,
-                shadowColor: spec.color,
-                shadowOpacity: floating ? 0.55 : 0.3,
-                shadowRadius: floating ? 9 : 5,
-                shadowOffset: { width: 0, height: 0 },
               }
             : null,
         ]}>
@@ -184,23 +207,20 @@ function FallingParticle({
           style={{
             fontSize: spec.size,
             color: spec.color,
-            textShadowColor: spec.color,
-            textShadowRadius: floating ? 10 : 5,
-            textShadowOffset: { width: 0, height: 0 },
           }}>
           {spec.glyph}
         </Text>
       </View>
     </Animated.View>
   );
-}
+});
 
 /* ---------- Celebration One-Shot Confetti Burst ---------- */
 
 const BURST_COLORS = ['#F97316', '#EC4899', '#3B82F6', '#10B981', '#F59E0B', '#8B5CF6', '#06B6D4'];
 const BURST_GLYPHS = ['🎉', '✨', '★', '●', '▲', '💖', '✦'];
 
-function BurstPiece({
+const BurstPiece = memo(function BurstPiece({
   idx,
   width,
   height,
@@ -224,13 +244,15 @@ function BurstPiece({
       (idx % 7) * 28,
       withTiming(1, { duration: 1650, easing: Easing.out(Easing.cubic) }),
     );
+    return () => {
+      cancelAnimation(prog);
+    };
   }, [idx, prog]);
 
   const anim = useAnimatedStyle(() => {
     const t = prog.value;
     const flutter = Math.sin(t * Math.PI * 3.5) * flutterAmp * (1 - t * 0.4);
     const x = startX + (endX - startX) * t + flutter;
-    // Smooth parabolic launch & gravity fall arc
     const apexT = 0.3;
     const y =
       t < apexT
@@ -257,15 +279,12 @@ function BurstPiece({
         style={{
           fontSize: idx % 3 === 0 ? 19 : idx % 2 === 0 ? 15 : 13,
           color,
-          textShadowColor: color,
-          textShadowRadius: 6,
-          textShadowOffset: { width: 0, height: 1 },
         }}>
         {BURST_GLYPHS[idx % BURST_GLYPHS.length]}
       </Text>
     </Animated.View>
   );
-}
+});
 
 export const AmbientParticles = memo(function AmbientParticles({
   effect,
@@ -275,6 +294,7 @@ export const AmbientParticles = memo(function AmbientParticles({
   celebrationTrigger: number;
 }) {
   const { width, height } = useWindowDimensions();
+  const isActive = useAnimationActive();
   const [dismissedTrigger, setDismissedTrigger] = useState(0);
 
   useEffect(() => {
@@ -283,9 +303,17 @@ export const AmbientParticles = memo(function AmbientParticles({
     return () => clearTimeout(timer);
   }, [celebrationTrigger]);
 
-  const burstKey = celebrationTrigger > 0 && celebrationTrigger !== dismissedTrigger ? celebrationTrigger : 0;
-  const specs = effect === 'none' ? [] : buildParticles(effect);
+  const burstKey =
+    isActive && celebrationTrigger > 0 && celebrationTrigger !== dismissedTrigger
+      ? celebrationTrigger
+      : 0;
+  const specs =
+    effect === 'none' || !isActive ? EMPTY_SPECS : PARTICLE_SPECS_BY_EFFECT[effect];
   const isFloating = effect === 'fireflies' || effect === 'sparkles';
+
+  if (specs.length === 0 && burstKey === 0) {
+    return null;
+  }
 
   return (
     <View pointerEvents="none" style={styles.overlay}>
@@ -296,11 +324,12 @@ export const AmbientParticles = memo(function AmbientParticles({
           screenWidth={width}
           screenHeight={height}
           floating={isFloating}
+          active={isActive}
         />
       ))}
 
       {burstKey > 0
-        ? Array.from({ length: 22 }).map((_, idx) => (
+        ? BURST_INDICES.map((idx) => (
             <BurstPiece key={`${burstKey}-${idx}`} idx={idx} width={width} height={height} />
           ))
         : null}

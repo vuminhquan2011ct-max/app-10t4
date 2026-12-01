@@ -19,18 +19,46 @@ const CONFIG = {
   // ID thư mục K8T4_app trên Google Drive (khoá cứng phía server — bỏ qua mọi folderId từ client)
   FOLDER_ID: '1mjTLnW1ztWKD2PvKJ0aW8uowiLD5eR_D',
   FOLDER_NAME: 'K8T4_app',
+  // Thư mục con riêng cho ảnh Thời khóa biểu chính thức (chỉ Ban cán sự / GVCN được ghi & xoá; cả lớp chỉ xem)
+  TIMETABLE_SUBFOLDER_NAME: 'ThoiKhoaBieu_Lop',
   // Tuỳ chọn: ID Google Sheet ("Excel online"). Để trống '' nếu Apps Script đã gắn trực tiếp trong Google Sheet.
   SPREADSHEET_ID: '',
   // Tên trang tính mặc định để ghi log upload (nếu chưa có sẽ tự dùng trang đầu tiên)
   LOG_SHEET_NAME: 'DanhSach_Anh_File',
-  // Khóa bảo mật khớp với EXPO_PUBLIC_DRIVE_API_KEY trong .env.local / Vercel / Netlify
+  // Khóa bảo mật khớp với EXPO_PUBLIC_DRIVE_API_KEY trong .env.local / Vercel / Netlify / Supabase Secrets
   API_SECRET_KEY: 'THAY_BANG_EXPO_PUBLIC_DRIVE_API_KEY_CUA_BAN',
-  // Bật chia sẻ "Bất kỳ ai có liên kết đều xem được" để học sinh & thầy cô xem ảnh/tải file trong App
+  // Bật chia sẻ "Bất kỳ ai có liên kết đều XEM được" (tuyệt đối KHÔNG cấp quyền chỉnh sửa)
   SHARE_ANYONE_VIEW: true,
   // Giới hạn dung lượng tối đa cho mỗi tệp tải lên trực tiếp (25 MB)
   MAX_UPLOAD_BYTES: 25 * 1024 * 1024,
   // Độ sâu tối đa khi kiểm tra thư mục cha trên Google Drive (chống xoá tệp ngoài K8T4_app)
   MAX_PARENT_WALK_DEPTH: 6,
+};
+
+const API_SECRET_PLACEHOLDER = 'THAY_BANG_EXPO_PUBLIC_DRIVE_API_KEY_CUA_BAN';
+
+const ALLOWED_TIMETABLE_IMAGE_EXTENSIONS = {
+  jpg: true,
+  jpeg: true,
+  png: true,
+  webp: true,
+  gif: true,
+  bmp: true,
+  heic: true,
+  heif: true,
+  avif: true,
+};
+
+const ALLOWED_TIMETABLE_IMAGE_MIMES = {
+  'image/jpeg': true,
+  'image/jpg': true,
+  'image/png': true,
+  'image/webp': true,
+  'image/gif': true,
+  'image/bmp': true,
+  'image/heic': true,
+  'image/heif': true,
+  'image/avif': true,
 };
 
 const VALID_DRIVE_FILE_ID_REGEX = /^[A-Za-z0-9_-]{15,120}$/;
@@ -106,6 +134,39 @@ function isBlockedUploadType(fileName, mimeType) {
   return false;
 }
 
+function isAllowedTimetableImage(fileName, mimeType) {
+  const ext = extractFileExtension(fileName);
+  const normalizedMime = String(mimeType || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (ext && !ALLOWED_TIMETABLE_IMAGE_EXTENSIONS[ext]) {
+    return false;
+  }
+  if (normalizedMime && ALLOWED_TIMETABLE_IMAGE_MIMES[normalizedMime]) {
+    return true;
+  }
+  return Boolean(ext && ALLOWED_TIMETABLE_IMAGE_EXTENSIONS[ext]);
+}
+
+function isAuthorizedTimetableRole(rawRole) {
+  const normalized = String(rawRole || '').trim().toLowerCase();
+  return normalized === 'teacher' || normalized === 'editor';
+}
+
+function timingSafeEqualStrings(a, b) {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  const maxLen = Math.max(sa.length, sb.length);
+  let diff = sa.length ^ sb.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    const ca = i < sa.length ? sa.charCodeAt(i) : 0;
+    const cb = i < sb.length ? sb.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0;
+}
+
 function normalizeValidDriveFileId(rawFileId, rawFileUrl) {
   const direct = rawFileId ? String(rawFileId).trim() : '';
   const candidate = direct || extractDriveFileIdFromUrl(rawFileUrl);
@@ -151,6 +212,85 @@ function isFileInsideRootFolder(file, rootFolderId, maxDepth) {
   return false;
 }
 
+function isFileInsideTimetableSubfolder(file, rootFolderId, timetableSubName) {
+  if (!file || !rootFolderId || !timetableSubName) return false;
+  const targetName = String(timetableSubName).trim();
+  const directParents = file.getParents();
+  while (directParents.hasNext()) {
+    const parent = directParents.next();
+    if (parent.getName() === targetName) {
+      const grandParents = parent.getParents();
+      while (grandParents.hasNext()) {
+        if (grandParents.next().getId() === rootFolderId) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function lockItemViewOnly(item) {
+  if (!item) return;
+  try {
+    if (CONFIG.SHARE_ANYONE_VIEW) {
+      item.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    }
+  } catch (err) {
+    // Ignore if domain policy restricts link sharing
+  }
+  try {
+    item.setShareableByEditors(false);
+  } catch (err) {
+    // Ignore if unsupported
+  }
+}
+
+/**
+ * Chạy tay 1 lần trong Apps Script Editor để khoá chặt quyền chỉ-xem (VIEW-only)
+ * cho thư mục gốc `K8T4_app` và thư mục con `ThoiKhoaBieu_Lop` (chống chỉnh sửa/xoá trực tiếp trên Drive).
+ */
+function lockDriveFolderPermissions() {
+  const rootFolder = DriveApp.getFolderById(CONFIG.FOLDER_ID);
+  lockItemViewOnly(rootFolder);
+  const timetableFolder = getOrCreateSubfolder(rootFolder, CONFIG.TIMETABLE_SUBFOLDER_NAME);
+  lockItemViewOnly(timetableFolder);
+  const files = timetableFolder.getFiles();
+  while (files.hasNext()) {
+    lockItemViewOnly(files.next());
+  }
+  return {
+    ok: true,
+    rootFolder: rootFolder.getName(),
+    timetableFolder: timetableFolder.getName(),
+    sharing: 'ANYONE_WITH_LINK:VIEW (shareableByEditors=false)',
+  };
+}
+
+function trashOlderTimetableFiles(timetableFolder, keepFileId) {
+  let trashedCount = 0;
+  try {
+    const files = timetableFolder.getFiles();
+    while (files.hasNext()) {
+      const existing = files.next();
+      const existingId = existing.getId();
+      if (existingId === keepFileId) continue;
+      if (!existing.isTrashed()) {
+        existing.setTrashed(true);
+        trashedCount += 1;
+      }
+      try {
+        removeMatchingRowsFromSheets(existingId, existing.getUrl());
+      } catch (err) {
+        // Non-fatal
+      }
+    }
+  } catch (err) {
+    // Non-fatal
+  }
+  return trashedCount;
+}
+
 function jsonResponse(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(
     ContentService.MimeType.JSON,
@@ -163,8 +303,11 @@ function doGet() {
     code: 200,
     status: 'online',
     service: 'K8T4_app Drive & Excel Integration API',
+    version: '2026-12-01-timetable-lock',
     folderName: CONFIG.FOLDER_NAME,
     folderId: CONFIG.FOLDER_ID,
+    timetableFolder: CONFIG.TIMETABLE_SUBFOLDER_NAME,
+    timetableOfficerOnly: true,
     supportsDelete: true,
     timestamp: new Date().toISOString(),
   });
@@ -178,6 +321,7 @@ function getOrCreateSubfolder(parentFolder, subName) {
 
 function resolveSubfolderName(uploaderRole, category) {
   if (category === 'backup') return 'SaoLuu_DuLieu_Lop';
+  if (category === 'timetable') return CONFIG.TIMETABLE_SUBFOLDER_NAME;
   if (uploaderRole === 'teacher' || uploaderRole === 'subject_teacher') {
     return 'ThayCo_TaiLen';
   }
@@ -318,6 +462,18 @@ function handleDelete(data) {
     });
   }
 
+  const deleteCategory = data.category ? String(data.category).trim().toLowerCase() : '';
+  const deleteActorRole = data.actorRole || data.uploaderRole || '';
+
+  if (deleteCategory === 'timetable' && !isAuthorizedTimetableRole(deleteActorRole)) {
+    return jsonResponse({
+      ok: false,
+      status: 'error',
+      error: 'Forbidden: only Ban can su or GVCN can delete timetable photo',
+      message: 'Từ chối xoá: chỉ Ban cán sự lớp hoặc GVCN mới được xoá ảnh Thời khóa biểu.',
+    });
+  }
+
   let trashedDrive = false;
   let file = null;
   try {
@@ -334,6 +490,17 @@ function handleDelete(data) {
         status: 'error',
         error: 'Forbidden: file is outside K8T4_app folder',
         message: 'Từ chối xoá: tệp không nằm trong thư mục K8T4_app.',
+      });
+    }
+    if (
+      isFileInsideTimetableSubfolder(file, CONFIG.FOLDER_ID, CONFIG.TIMETABLE_SUBFOLDER_NAME) &&
+      !isAuthorizedTimetableRole(deleteActorRole)
+    ) {
+      return jsonResponse({
+        ok: false,
+        status: 'error',
+        error: 'Forbidden: timetable file is protected for Ban can su and GVCN only',
+        message: 'Từ chối xoá: chỉ Ban cán sự lớp hoặc GVCN mới được xoá ảnh Thời khóa biểu trên Drive.',
       });
     }
     try {
@@ -397,16 +564,46 @@ function handleUpload(data) {
     });
   }
 
+  const normalizedCategory = data.category ? String(data.category).trim().toLowerCase() : '';
+  const normalizedRole = data.uploaderRole ? String(data.uploaderRole).trim().toLowerCase() : '';
+  const isTimetableUpload =
+    normalizedCategory === 'timetable' || /\[tkb\]/i.test(safeFileName);
+
+  if (isTimetableUpload) {
+    if (!isAuthorizedTimetableRole(normalizedRole)) {
+      return jsonResponse({
+        status: 'error',
+        error: 'Forbidden timetable upload',
+        message: 'Chỉ Ban cán sự lớp hoặc GVCN mới được đăng ảnh Thời khóa biểu.',
+      });
+    }
+    if (!isAllowedTimetableImage(safeFileName, mimeType)) {
+      return jsonResponse({
+        status: 'error',
+        error: 'Invalid timetable file type',
+        message: 'Ảnh Thời khóa biểu chỉ chấp nhận định dạng hình ảnh (JPG, PNG, WEBP, HEIC...).',
+      });
+    }
+  }
+
   // Strictly lock uploads inside server-configured CONFIG.FOLDER_ID (ignore client data.folderId).
   const rootFolder = DriveApp.getFolderById(CONFIG.FOLDER_ID);
-  const subName = resolveSubfolderName(data.uploaderRole, data.category);
+  const effectiveCategory = isTimetableUpload ? 'timetable' : normalizedCategory;
+  const subName = resolveSubfolderName(normalizedRole, effectiveCategory);
   const destFolder = subName ? getOrCreateSubfolder(rootFolder, subName) : rootFolder;
+
+  if (isTimetableUpload) {
+    lockItemViewOnly(destFolder);
+  }
 
   const blob = Utilities.newBlob(bytes, mimeType, safeFileName);
   const file = destFolder.createFile(blob);
 
-  if (CONFIG.SHARE_ANYONE_VIEW) {
-    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  lockItemViewOnly(file);
+
+  if (isTimetableUpload) {
+    // Keep strictly 1 active Timetable image inside `ThoiKhoaBieu_Lop` on Drive & Sheets.
+    trashOlderTimetableFiles(destFolder, file.getId());
   }
 
   const fileInfo = {
@@ -435,7 +632,11 @@ function doPost(e) {
 
     const data = JSON.parse(e.postData.contents);
 
-    if (data.apiKey !== CONFIG.API_SECRET_KEY) {
+    if (
+      !CONFIG.API_SECRET_KEY ||
+      CONFIG.API_SECRET_KEY === API_SECRET_PLACEHOLDER ||
+      !timingSafeEqualStrings(data.apiKey, CONFIG.API_SECRET_KEY)
+    ) {
       return jsonResponse({ status: 'error', message: 'API Secret Key không hợp lệ.' });
     }
 

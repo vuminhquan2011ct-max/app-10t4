@@ -8,7 +8,7 @@
 
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { router } from 'expo-router';
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { Radius, Shadow, Spacing, type ThemeColor } from '@/constants/theme';
@@ -86,7 +86,7 @@ function softKeyOf(tone: 'danger' | 'warning' | 'accent'): ThemeColor {
   return 'accentSoft';
 }
 
-export function ExamCountdownStrip() {
+export const ExamCountdownStrip = memo(function ExamCountdownStrip() {
   const { announcements, tasks, doneTaskIds } = useClassStore();
   const theme = useTheme();
 
@@ -245,7 +245,7 @@ export function ExamCountdownStrip() {
       </ScrollView>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wrap: {

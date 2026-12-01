@@ -12,9 +12,11 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
+import { AppState, Platform } from 'react-native';
 
 import {
   MASCOTS,
@@ -273,7 +275,28 @@ export type DecorContextValue = StoredDecor & {
   resetDecor: () => void;
 };
 
+/**
+ * Narrow visual-appearance slice so high-frequency surfaces (`Card`, `Screen`)
+ * do NOT re-render whenever assistant drawers, coins, quests, tours, or stickers change.
+ */
+export type DecorAppearanceValue = {
+  wallpaper: WallpaperPattern;
+  ambientEffect: AmbientEffect;
+  cardStyle: CardVisualStyle;
+  avatarFrame: AvatarFrame;
+  loaded: boolean;
+};
+
+const DecorAppearanceContext = createContext<DecorAppearanceValue | null>(null);
 const DecorContext = createContext<DecorContextValue | null>(null);
+
+const FALLBACK_DECOR_APPEARANCE: DecorAppearanceValue = {
+  wallpaper: DEFAULT_DECOR.wallpaper,
+  ambientEffect: DEFAULT_DECOR.ambientEffect,
+  cardStyle: DEFAULT_DECOR.cardStyle,
+  avatarFrame: DEFAULT_DECOR.avatarFrame,
+  loaded: true,
+};
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -331,9 +354,47 @@ export function DecorProvider({ children }: { children: ReactNode }) {
   const [celebrationTrigger, setCelebrationTrigger] = useState(0);
   const [loginRewardModalOpen, setLoginRewardModalOpen] = useState(false);
 
+  const stateRef = useRef<StoredDecor>(state);
+  const hydratedScopeRef = useRef<string | null>(null);
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dirtyPersistRef = useRef(false);
+  const lastWrittenJsonRef = useRef<string | null>(null);
+  const accountScopeRef = useRef(accountScopeKey);
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  useEffect(() => {
+    accountScopeRef.current = accountScopeKey;
+  }, [accountScopeKey]);
+
+  const flushDecorPersist = useCallback(() => {
+    if (persistTimerRef.current) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    const scope = accountScopeRef.current;
+    if (!dirtyPersistRef.current || hydratedScopeRef.current !== scope || scope === 'guest') {
+      return;
+    }
+    dirtyPersistRef.current = false;
+    const serialized = JSON.stringify(stateRef.current);
+    if (serialized === lastWrittenJsonRef.current) return;
+    lastWrittenJsonRef.current = serialized;
+    AsyncStorage.setItem(`${DECOR_STORAGE_PREFIX}${scope}`, serialized).catch(() => {});
+  }, []);
+
   // Hydrate isolated per-account decor, coins, stickers & missions from AsyncStorage
   useEffect(() => {
     let active = true;
+    hydratedScopeRef.current = null;
+    dirtyPersistRef.current = false;
+    lastWrittenJsonRef.current = null;
+    if (persistTimerRef.current) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
 
     if (accountScopeKey === 'guest') {
       Promise.resolve().then(() => {
@@ -342,6 +403,7 @@ export function DecorProvider({ children }: { children: ReactNode }) {
         setAssistantOpen(false);
         setActiveTourStep(null);
         setLoginRewardModalOpen(false);
+        hydratedScopeRef.current = 'guest';
         setLoadedScope('guest');
       });
       return () => {
@@ -358,15 +420,17 @@ export function DecorProvider({ children }: { children: ReactNode }) {
         setLoginRewardModalOpen(false);
 
         if (!raw) {
+          lastWrittenJsonRef.current = JSON.stringify(DEFAULT_DECOR);
           setState(DEFAULT_DECOR);
           return;
         }
         const parsed = JSON.parse(raw) as Partial<StoredDecor> | null;
         if (!parsed || typeof parsed !== 'object') {
+          lastWrittenJsonRef.current = JSON.stringify(DEFAULT_DECOR);
           setState(DEFAULT_DECOR);
           return;
         }
-        setState({
+        const hydrated: StoredDecor = {
           ...DEFAULT_DECOR,
           ...parsed,
           mascotId:
@@ -402,26 +466,67 @@ export function DecorProvider({ children }: { children: ReactNode }) {
               ? parsed.missionProgress
               : {},
           claimedMissions: Array.isArray(parsed.claimedMissions) ? parsed.claimedMissions : [],
-        });
+        };
+        lastWrittenJsonRef.current = JSON.stringify(hydrated);
+        setState(hydrated);
       })
       .catch(() => {
         if (active) setState(DEFAULT_DECOR);
       })
       .finally(() => {
-        if (active) setLoadedScope(accountScopeKey);
+        if (active) {
+          hydratedScopeRef.current = accountScopeKey;
+          setLoadedScope(accountScopeKey);
+        }
       });
     return () => {
       active = false;
     };
   }, [accountScopeKey]);
 
-  // Persist changes ONLY to the currently hydrated account scope
+  // Debounced per-account persistence (300ms) so rapid canvas/sticker edits don't thrash AsyncStorage
   useEffect(() => {
     if (!loaded || accountScopeKey === 'guest') return;
-    AsyncStorage.setItem(`${DECOR_STORAGE_PREFIX}${accountScopeKey}`, JSON.stringify(state)).catch(
-      () => {},
-    );
-  }, [state, loaded, accountScopeKey]);
+    dirtyPersistRef.current = true;
+    if (persistTimerRef.current) {
+      clearTimeout(persistTimerRef.current);
+    }
+    persistTimerRef.current = setTimeout(() => {
+      persistTimerRef.current = null;
+      flushDecorPersist();
+    }, 300);
+    return () => {
+      if (persistTimerRef.current) {
+        clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+    };
+  }, [state, loaded, accountScopeKey, flushDecorPersist]);
+
+  // Flush pending decor write on pagehide (Web) or backgrounding (Native)
+  useEffect(() => {
+    if (
+      Platform.OS === 'web' &&
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function'
+    ) {
+      const onPageHide = () => flushDecorPersist();
+      window.addEventListener('pagehide', onPageHide);
+      return () => {
+        window.removeEventListener('pagehide', onPageHide);
+        flushDecorPersist();
+      };
+    }
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'background' || nextState === 'inactive') {
+        flushDecorPersist();
+      }
+    });
+    return () => {
+      sub.remove();
+      flushDecorPersist();
+    };
+  }, [flushDecorPersist]);
 
   const triggerCelebration = useCallback(() => {
     setCelebrationTrigger((n) => n + 1);
@@ -792,11 +897,11 @@ export function DecorProvider({ children }: { children: ReactNode }) {
   }, [canClaimLoginReward, state.lastLoginRewardDate, state.loginStreak, yesterday]);
 
   const claimLoginReward = useCallback((): LoginRewardClaimResult => {
+    const cur = stateRef.current;
     const nowDay = todayIso();
     const yest = shiftIsoDate(nowDay, -1);
-    const isWelcome = !state.welcomeRewardClaimed;
-    const nextStreakTotal =
-      state.lastLoginRewardDate === yest ? state.loginStreak + 1 : 1;
+    const isWelcome = !cur.welcomeRewardClaimed;
+    const nextStreakTotal = cur.lastLoginRewardDate === yest ? cur.loginStreak + 1 : 1;
     const cycleDay = ((nextStreakTotal - 1) % 7) + 1;
     const rewardDef = LOGIN_STREAK_REWARDS[cycleDay - 1] ?? LOGIN_STREAK_REWARDS[0];
 
@@ -808,12 +913,10 @@ export function DecorProvider({ children }: { children: ReactNode }) {
     let duplicateCoins = 0;
 
     // Grant a welcome Rare/Common sticker on first login, or the scheduled streak tier sticker.
-    const tierToAward: StickerRarity | null = isWelcome
-      ? 'rare'
-      : rewardDef.stickerTier;
+    const tierToAward: StickerRarity | null = isWelcome ? 'rare' : rewardDef.stickerTier;
 
     if (tierToAward) {
-      const picked = pickGachaSticker(state.unlockedStickers, tierToAward);
+      const picked = pickGachaSticker(cur.unlockedStickers, tierToAward);
       stickerId = picked.stickerId;
       isNewSticker = picked.isNew;
       if (!isNewSticker) {
@@ -847,21 +950,16 @@ export function DecorProvider({ children }: { children: ReactNode }) {
       streakDay: cycleDay,
       isWelcome,
     };
-  }, [
-    state.welcomeRewardClaimed,
-    state.lastLoginRewardDate,
-    state.loginStreak,
-    state.unlockedStickers,
-    triggerCelebration,
-  ]);
+  }, [triggerCelebration]);
 
   /* ---------- Daily Free Mystery Sticker Gacha ---------- */
 
   const canClaimDailySticker = state.lastGachaDate !== today;
 
   const claimDailySticker = useCallback(() => {
+    const cur = stateRef.current;
     const rolledRarity = rollWeightedRarity({ common: 55, rare: 33, epic: 10, legendary: 2 });
-    const { stickerId, isNew } = pickGachaSticker(state.unlockedStickers, rolledRarity);
+    const { stickerId, isNew } = pickGachaSticker(cur.unlockedStickers, rolledRarity);
     const meta = STICKER_MAP[stickerId];
     const bonusCoins = 25 + (isNew ? 0 : RARITY_META[meta?.rarity ?? 'common'].duplicateCoins);
 
@@ -877,23 +975,24 @@ export function DecorProvider({ children }: { children: ReactNode }) {
     }));
     triggerCelebration();
     return { stickerId, isNew, coins: bonusCoins };
-  }, [state.unlockedStickers, triggerCelebration]);
+  }, [triggerCelebration]);
 
   /* ---------- Coin Mystery Chests ---------- */
 
   const openStickerChest = useCallback(
     (chestId: ChestId): ChestOpenResult => {
+      const cur = stateRef.current;
       const chest = STICKER_CHESTS.find((c) => c.id === chestId);
       if (!chest) return { ok: false, error: 'Không tìm thấy rương quà.' };
-      if (state.coins < chest.cost) {
+      if (cur.coins < chest.cost) {
         return {
           ok: false,
-          error: `Cần ${chest.cost} Xu (bạn đang có ${state.coins} Xu). Hãy làm Nhiệm vụ hoặc điểm danh để nhận thêm Xu!`,
+          error: `Cần ${chest.cost} Xu (bạn đang có ${cur.coins} Xu). Hãy làm Nhiệm vụ hoặc điểm danh để nhận thêm Xu!`,
         };
       }
 
       const rolledRarity = rollWeightedRarity(chest.weights);
-      const { stickerId, isNew } = pickGachaSticker(state.unlockedStickers, rolledRarity);
+      const { stickerId, isNew } = pickGachaSticker(cur.unlockedStickers, rolledRarity);
       const meta = STICKER_MAP[stickerId];
       const duplicateCoins = isNew ? 0 : RARITY_META[meta?.rarity ?? 'common'].duplicateCoins;
 
@@ -907,7 +1006,7 @@ export function DecorProvider({ children }: { children: ReactNode }) {
 
       return { ok: true, stickerId, isNew, duplicateCoins };
     },
-    [state.coins, state.unlockedStickers, triggerCelebration],
+    [triggerCelebration],
   );
 
   /* ---------- Real Tracked Student Missions ---------- */
@@ -1176,78 +1275,99 @@ export function DecorProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-  return <DecorContext.Provider value={value}>{children}</DecorContext.Provider>;
+  const appearanceValue = useMemo<DecorAppearanceValue>(
+    () => ({
+      wallpaper: state.wallpaper,
+      ambientEffect: state.ambientEffect,
+      cardStyle: state.cardStyle,
+      avatarFrame: state.avatarFrame,
+      loaded,
+    }),
+    [state.wallpaper, state.ambientEffect, state.cardStyle, state.avatarFrame, loaded],
+  );
+
+  return (
+    <DecorAppearanceContext.Provider value={appearanceValue}>
+      <DecorContext.Provider value={value}>{children}</DecorContext.Provider>
+    </DecorAppearanceContext.Provider>
+  );
 }
 
+export function useDecorAppearance(): DecorAppearanceValue {
+  return useContext(DecorAppearanceContext) ?? FALLBACK_DECOR_APPEARANCE;
+}
+
+const NOOP = () => {};
+
+const FALLBACK_DECOR: DecorContextValue = {
+  ...DEFAULT_DECOR,
+  loaded: true,
+  assistantOpen: false,
+  assistantTab: 'chat',
+  activeTourStep: null,
+  celebrationTrigger: 0,
+  loginRewardModalOpen: false,
+  setWallpaper: NOOP,
+  setAmbientEffect: NOOP,
+  setCardStyle: NOOP,
+  setAvatarFrame: NOOP,
+  setMood: NOOP,
+  toggleHeroSticker: NOOP,
+  setMascotId: NOOP,
+  setAssistantVisible: NOOP,
+  setAssistantMinimized: NOOP,
+  applyCombo: NOOP,
+  setCanvasBackdrop: NOOP,
+  setPinBoardToHome: NOOP,
+  addStickerToCanvas: () => '',
+  addNoteToCanvas: () => '',
+  addRibbonToCanvas: () => '',
+  updateCanvasItem: NOOP,
+  removeCanvasItem: NOOP,
+  duplicateCanvasItem: () => null,
+  bringCanvasItemToFront: NOOP,
+  shuffleCanvasBoard: NOOP,
+  clearCanvasBoard: NOOP,
+  canClaimDailySticker: false,
+  claimDailySticker: () => ({ stickerId: 'fox_fpt', isNew: false, coins: 0 }),
+  unlockSticker: NOOP,
+  openStickerChest: () => ({ ok: false }),
+  canClaimLoginReward: false,
+  nextLoginStreakDay: 1,
+  claimLoginReward: () => ({
+    coins: 0,
+    bonusWelcomeCoins: 0,
+    stickerId: null,
+    isNewSticker: false,
+    duplicateCoins: 0,
+    streakDay: 1,
+    isWelcome: false,
+  }),
+  openLoginRewardModal: NOOP,
+  closeLoginRewardModal: NOOP,
+  recordMissionProgress: NOOP,
+  getMissionStatus: () => ({
+    current: 0,
+    target: 1,
+    completed: false,
+    claimed: false,
+    readyToClaim: false,
+  }),
+  claimableMissionCount: 0,
+  claimMissionReward: () => ({ ok: false, coins: 0, stickerId: null, isNewSticker: false }),
+  completeQuest: NOOP,
+  triggerCelebration: NOOP,
+  openAssistant: NOOP,
+  closeAssistant: NOOP,
+  setAssistantTab: NOOP,
+  startTour: NOOP,
+  nextTourStep: NOOP,
+  prevTourStep: NOOP,
+  endTour: NOOP,
+  dismissTourPrompt: NOOP,
+  resetDecor: NOOP,
+};
+
 export function useDecor(): DecorContextValue {
-  const ctx = useContext(DecorContext);
-  if (ctx) return ctx;
-  return {
-    ...DEFAULT_DECOR,
-    loaded: true,
-    assistantOpen: false,
-    assistantTab: 'chat',
-    activeTourStep: null,
-    celebrationTrigger: 0,
-    loginRewardModalOpen: false,
-    setWallpaper: () => {},
-    setAmbientEffect: () => {},
-    setCardStyle: () => {},
-    setAvatarFrame: () => {},
-    setMood: () => {},
-    toggleHeroSticker: () => {},
-    setMascotId: () => {},
-    setAssistantVisible: () => {},
-    setAssistantMinimized: () => {},
-    applyCombo: () => {},
-    setCanvasBackdrop: () => {},
-    setPinBoardToHome: () => {},
-    addStickerToCanvas: () => '',
-    addNoteToCanvas: () => '',
-    addRibbonToCanvas: () => '',
-    updateCanvasItem: () => {},
-    removeCanvasItem: () => {},
-    duplicateCanvasItem: () => null,
-    bringCanvasItemToFront: () => {},
-    shuffleCanvasBoard: () => {},
-    clearCanvasBoard: () => {},
-    canClaimDailySticker: false,
-    claimDailySticker: () => ({ stickerId: 'fox_fpt', isNew: false, coins: 0 }),
-    unlockSticker: () => {},
-    openStickerChest: () => ({ ok: false }),
-    canClaimLoginReward: false,
-    nextLoginStreakDay: 1,
-    claimLoginReward: () => ({
-      coins: 0,
-      bonusWelcomeCoins: 0,
-      stickerId: null,
-      isNewSticker: false,
-      duplicateCoins: 0,
-      streakDay: 1,
-      isWelcome: false,
-    }),
-    openLoginRewardModal: () => {},
-    closeLoginRewardModal: () => {},
-    recordMissionProgress: () => {},
-    getMissionStatus: () => ({
-      current: 0,
-      target: 1,
-      completed: false,
-      claimed: false,
-      readyToClaim: false,
-    }),
-    claimableMissionCount: 0,
-    claimMissionReward: () => ({ ok: false, coins: 0, stickerId: null, isNewSticker: false }),
-    completeQuest: () => {},
-    triggerCelebration: () => {},
-    openAssistant: () => {},
-    closeAssistant: () => {},
-    setAssistantTab: () => {},
-    startTour: () => {},
-    nextTourStep: () => {},
-    prevTourStep: () => {},
-    endTour: () => {},
-    dismissTourPrompt: () => {},
-    resetDecor: () => {},
-  };
+  return useContext(DecorContext) ?? FALLBACK_DECOR;
 }

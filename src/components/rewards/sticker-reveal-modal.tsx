@@ -7,9 +7,10 @@
 
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useEffect } from 'react';
-import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { memo, useEffect } from 'react';
+import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, {
+  cancelAnimation,
   Easing,
   FadeIn,
   ZoomIn,
@@ -20,6 +21,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
+import { useAnimationActive } from '@/components/decor/use-animation-active';
 import { StickerBadge } from '@/components/stickers/sticker-art';
 import { Button } from '@/components/ui/button';
 import { STICKER_MAP } from '@/constants/decor-meta';
@@ -44,7 +46,7 @@ type StickerRevealModalProps = {
   isPinnedToHome?: boolean;
 };
 
-export function StickerRevealModal({
+export const StickerRevealModal = memo(function StickerRevealModal({
   payload,
   onClose,
   onPlaceOnBoard,
@@ -52,10 +54,15 @@ export function StickerRevealModal({
   isPinnedToHome = false,
 }: StickerRevealModalProps) {
   const theme = useTheme();
+  const isActive = useAnimationActive();
   const pulse = useSharedValue(1);
 
   useEffect(() => {
-    if (!payload) return;
+    if (!payload || !isActive) {
+      cancelAnimation(pulse);
+      pulse.set(1);
+      return;
+    }
     pulse.set(
       withRepeat(
         withSequence(
@@ -66,7 +73,10 @@ export function StickerRevealModal({
         true,
       ),
     );
-  }, [payload, pulse]);
+    return () => {
+      cancelAnimation(pulse);
+    };
+  }, [payload, isActive, pulse]);
 
   const haloStyle = useAnimatedStyle(() => ({
     transform: [{ scale: pulse.get() }],
@@ -80,13 +90,7 @@ export function StickerRevealModal({
 
   return (
     <Modal visible transparent animationType="none" onRequestClose={onClose}>
-      <Animated.View
-        entering={FadeIn.duration(180)}
-        style={[
-          styles.backdrop,
-          Platform.OS === 'web' &&
-            ({ backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)' } as object),
-        ]}>
+      <Animated.View entering={FadeIn.duration(180)} style={styles.backdrop}>
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
 
         <Animated.View
@@ -211,7 +215,7 @@ export function StickerRevealModal({
       </Animated.View>
     </Modal>
   );
-}
+});
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },

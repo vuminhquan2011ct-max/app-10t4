@@ -23,11 +23,15 @@ import {
 } from '../_shared/cors.ts';
 import { hashPasswordV2, sha256Hex, verifyPasswordHash } from '../_shared/crypto.ts';
 import {
+  applyTarpitDelay,
   banEntity,
   checkActiveBan,
+  checkRateLimit,
   clearDbLockout,
   extractTrustedClientIp,
+  generateIncidentId,
   hashClientIp,
+  inspectRequestThreat,
   readDbLockout,
   recordSecurityEvent,
   writeDbLockout,
@@ -394,12 +398,51 @@ Deno.serve(async (req: Request) => {
       ipHash,
       detail: { reason: activeIpBan.reason, bannedUntilMs: activeIpBan.bannedUntilMs },
     });
+    await applyTarpitDelay(1_600);
     return jsonCorsResponse(req, 403, {
       ok: false,
       error: 'banned',
       bannedUntilMs: activeIpBan.bannedUntilMs,
       message: 'Địa chỉ truy cập đang tạm bị khóa do vi phạm bảo mật.',
     });
+  }
+
+  // 1b. Burst rate-limit guard against automated bots & credential stuffers (30 req / 60s per IP)
+  const rl = await checkRateLimit(privateClient, `rl:auth:${ipHash}`, 30, 60_000);
+  if (!rl.allowed) {
+    if (rl.count >= 60) {
+      const ban = await banEntity(privateClient, {
+        banKey: ipBanKey,
+        banType: 'ip',
+        reason: 'Automated burst flood on auth-gateway (>= 60 req/min)',
+      });
+      const incidentId = generateIncidentId();
+      await recordSecurityEvent(privateClient, {
+        severity: 'critical',
+        eventType: 'auth_burst_flood_autoban',
+        endpoint: 'auth-gateway',
+        ipHash,
+        detail: { incidentId, count: rl.count, bannedUntilMs: ban.bannedUntilMs },
+      });
+      await applyTarpitDelay(2_000);
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'banned',
+        incidentId,
+        bannedUntilMs: ban.bannedUntilMs,
+        message: 'Phát hiện gửi yêu cầu tự động quá nhanh. Địa chỉ đã bị khóa bảo vệ.',
+      });
+    }
+    return jsonCorsResponse(
+      req,
+      429,
+      {
+        ok: false,
+        error: 'rate_limited',
+        message: `Thao tác quá nhanh. Vui lòng thử lại sau ${rl.retryAfterSec} giây.`,
+      },
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
   }
 
   let body: Record<string, unknown>;
@@ -411,6 +454,39 @@ Deno.serve(async (req: Request) => {
     body = parsed as Record<string, unknown>;
   } catch {
     return jsonCorsResponse(req, 400, { ok: false, error: 'invalid_json' });
+  }
+
+  // 1c. Multi-signal AI Bot, Headless Automation, Exploit Scanner & Honeypot Detection
+  const threat = inspectRequestThreat(req, body);
+  if (threat.shouldBan) {
+    const incidentId = generateIncidentId();
+    const ban = await banEntity(privateClient, {
+      banKey: ipBanKey,
+      banType: 'ip',
+      reason: `Shield v2 (${threat.category}): ${threat.reasons.join(', ')}`,
+    });
+    await recordSecurityEvent(privateClient, {
+      severity: 'critical',
+      eventType: `blocked_${threat.category}`,
+      endpoint: 'auth-gateway',
+      ipHash,
+      detail: {
+        incidentId,
+        category: threat.category,
+        reasons: threat.reasons,
+        userAgent: threat.userAgent,
+        bannedUntilMs: ban.bannedUntilMs,
+      },
+    });
+    await applyTarpitDelay(2_200);
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'banned',
+      incidentId,
+      category: threat.category,
+      bannedUntilMs: ban.bannedUntilMs,
+      message: 'Phát hiện công cụ tự động / AI bot hoặc mã độc. Phiên truy cập đã bị khóa.',
+    });
   }
 
   const action = typeof body.action === 'string' ? body.action.trim() : '';

@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle } from 'react-native-svg';
 
@@ -19,7 +20,7 @@ type ProgressRingProps = {
 };
 
 /** Circular progress indicator drawn with SVG. */
-export function ProgressRing({
+export const ProgressRing = memo(function ProgressRing({
   progress,
   size = 96,
   strokeWidth = 9,
@@ -70,7 +71,7 @@ export function ProgressRing({
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   center: {

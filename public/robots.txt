@@ -1,0 +1,56 @@
+# Class 10T4 Private Educational Web App — AI Scraper & Automated Bot Shield
+# All automated crawlers, LLM training scrapers, and headless agents are disallowed.
+
+User-agent: GPTBot
+Disallow: /
+
+User-agent: ChatGPT-User
+Disallow: /
+
+User-agent: OAI-SearchBot
+Disallow: /
+
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: Claude-Web
+Disallow: /
+
+User-agent: anthropic-ai
+Disallow: /
+
+User-agent: Google-Extended
+Disallow: /
+
+User-agent: CCBot
+Disallow: /
+
+User-agent: Bytespider
+Disallow: /
+
+User-agent: PerplexityBot
+Disallow: /
+
+User-agent: Amazonbot
+Disallow: /
+
+User-agent: Meta-ExternalAgent
+Disallow: /
+
+User-agent: Applebot-Extended
+Disallow: /
+
+User-agent: Diffbot
+Disallow: /
+
+User-agent: Omgilibot
+Disallow: /
+
+User-agent: *
+Disallow: /
+# Canary Honeypot Decoys (probing these triggers active security lockdown)
+Disallow: /api/internal-admin-dump
+Disallow: /backup/class10t4-secrets.json
+Disallow: /.env.production
+Disallow: /wp-admin
+Disallow: /phpmyadmin

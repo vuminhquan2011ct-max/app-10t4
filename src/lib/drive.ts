@@ -7,7 +7,11 @@
  */
 
 import { callDriveProxyRemote, isServerSecurityEnabled } from '@/lib/server-security';
-import { isSupabaseConfigured } from '@/lib/supabase';
+import {
+  computeJitteredBackoffMs,
+  isSupabaseConfigured,
+  parseRetryAfterMs,
+} from '@/lib/supabase';
 import type { MemberRole } from '@/types/auth';
 
 export type DriveUploaderRole = MemberRole;
@@ -337,6 +341,15 @@ async function fetchWithTimeout(
   timeoutMs: number,
 ): Promise<Response> {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const callerSignal = init.signal;
+  const onCallerAbort = () => controller?.abort();
+  if (controller && callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     return await fetch(url, {
@@ -345,6 +358,7 @@ async function fetchWithTimeout(
     });
   } finally {
     if (timer) clearTimeout(timer);
+    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
   }
 }
 
@@ -402,7 +416,9 @@ export async function uploadFileToDrive(params: UploadToDriveParams): Promise<Up
         lastProxyError = new Error(
           proxyRes.error || `Không thể tải "${params.fileName}" lên Google Drive qua máy chủ bảo mật.`,
         );
-        await sleepMs(DRIVE_RETRY_BACKOFF_MS);
+        await sleepMs(
+          computeJitteredBackoffMs(attempt - 1, { baseMs: DRIVE_RETRY_BACKOFF_MS, maxMs: 8_000 }),
+        );
         continue;
       }
 
@@ -477,7 +493,14 @@ export async function uploadFileToDrive(params: UploadToDriveParams): Promise<Up
       );
 
       if (isTransientStatus(response.status) && attempt < DRIVE_UPLOAD_MAX_ATTEMPTS) {
-        await sleepMs(DRIVE_RETRY_BACKOFF_MS);
+        const retryAfter = parseRetryAfterMs(response.headers?.get?.('retry-after'), Date.now(), {
+          minMs: DRIVE_RETRY_BACKOFF_MS,
+          maxMs: 10_000,
+        });
+        await sleepMs(
+          retryAfter ??
+            computeJitteredBackoffMs(attempt - 1, { baseMs: DRIVE_RETRY_BACKOFF_MS, maxMs: 8_000 }),
+        );
         continue;
       }
 
@@ -571,6 +594,7 @@ export async function deleteFileFromDrive(params: {
   fileId?: string | null;
   fileUrl?: string | null;
   fileName?: string | null;
+  actorRole?: DriveUploaderRole | null;
 }): Promise<DeleteDriveFileResult> {
   const resolvedFileId = params.fileId?.trim() || extractDriveFileIdFromUrl(params.fileUrl);
 
@@ -651,6 +675,7 @@ export async function deleteFileFromDrive(params: {
           fileId: resolvedFileId,
           fileUrl: params.fileUrl?.trim() ?? '',
           fileName: params.fileName?.trim() ?? '',
+          actorRole: params.actorRole ?? '',
           folderId: DRIVE_CONFIG.folderId,
           folderName: DRIVE_CONFIG.folderName,
         }),
@@ -728,9 +753,10 @@ export function formatUploaderRoleLabel(
   role: DriveUploaderRole,
   subject?: string | null,
 ): string {
+  const detail = subject?.trim();
   if (role === 'teacher') return 'GV Chủ nhiệm';
-  if (role === 'subject_teacher') return subject ? `GV ${subject}` : 'GV Bộ môn';
-  if (role === 'editor') return 'Ban cán sự';
+  if (role === 'subject_teacher') return detail ? `GV ${detail}` : 'GV Bộ môn';
+  if (role === 'editor') return detail ? `Ban cán sự · ${detail}` : 'Ban cán sự';
   return 'Học sinh';
 }
 

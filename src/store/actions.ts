@@ -241,18 +241,27 @@ export function createActions(
       mutate((prev) => {
         const cleanNames = names.map(normalizeName).filter(Boolean);
         if (cleanNames.length === 0) return prev;
-        let working: Student[] = [...prev.students];
+        const working: Student[] = [...prev.students];
         const startIdx = working.length;
+        const prefix = `${prev.classInfo.name}-`;
+        let maxCode = 0;
+        for (const student of working) {
+          if (!student.code.startsWith(prefix)) continue;
+          const numeric = Number.parseInt(student.code.slice(prefix.length), 10);
+          if (Number.isFinite(numeric) && numeric > maxCode) maxCode = numeric;
+        }
         for (let i = 0; i < cleanNames.length; i += 1) {
           const group = options?.autoDistributeGroups
             ? GROUP_PRESETS[(startIdx + i) % GROUP_PRESETS.length]
             : (options?.group ?? null);
+          maxCode += 1;
           const created = buildStudent(working, prev.classInfo.name, {
             name: cleanNames[i],
+            code: `${prefix}${String(maxCode).padStart(2, '0')}`,
             gender: 'male',
             group,
           });
-          working = [...working, created];
+          working.push(created);
         }
         return {
           ...prev,
@@ -374,11 +383,26 @@ export function createActions(
       mutate((prev) => {
         const now = new Date().toISOString();
         const target = prev.students.find((s) => s.id === id);
-        const removedEntries = prev.entries.filter((e) => e.studentId === id);
-        const removedKudos = prev.kudos.filter((k) => k.toStudentId === id);
-        const removedDriveIds = removedEntries
-          .map((e) => extractDriveFileIdFromUrl(e.proofUrl))
-          .filter((fid): fid is string => Boolean(fid));
+        const keptEntries: Entry[] = [];
+        const removedIds: string[] = [];
+        const removedDriveIds: string[] = [];
+        for (const e of prev.entries) {
+          if (e.studentId === id) {
+            removedIds.push(e.id);
+            const fid = extractDriveFileIdFromUrl(e.proofUrl);
+            if (fid) removedDriveIds.push(fid);
+          } else {
+            keptEntries.push(e);
+          }
+        }
+        const keptKudos: KudosItem[] = [];
+        for (const k of prev.kudos) {
+          if (k.toStudentId === id) {
+            removedIds.push(k.id);
+          } else {
+            keptKudos.push(k);
+          }
+        }
         const nextPaid = { ...prev.fundPaid };
         delete nextPaid[id];
         const nextSeats: Record<string, string> = {};
@@ -407,14 +431,11 @@ export function createActions(
         return {
           ...prev,
           students: prev.students.filter((s) => s.id !== id),
-          entries: prev.entries.filter((e) => e.studentId !== id),
-          kudos: prev.kudos.filter((k) => k.toStudentId !== id),
+          entries: keptEntries,
+          kudos: keptKudos,
           dutyLogs: dutyLogsChanged ? nextDutyLogs : prev.dutyLogs,
-          deletedItemIds: stampDeletedItems(
-            prev,
-            [...removedEntries.map((e) => e.id), ...removedKudos.map((k) => k.id)],
-            now,
-          ),
+          deletedItemIds:
+            removedIds.length > 0 ? stampDeletedItems(prev, removedIds, now) : prev.deletedItemIds,
           deletedDriveFileIds:
             removedDriveIds.length > 0
               ? stampDeletedDriveFiles(prev, removedDriveIds, now)

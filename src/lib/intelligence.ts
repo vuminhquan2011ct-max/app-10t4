@@ -498,15 +498,27 @@ export type CopilotReply = {
   actionRoute?: string;
 };
 
-/** Remove Vietnamese diacritics & lowercase for tolerant intent matching. */
+const STRIP_VI_CACHE_MAX = 600;
+const stripViCache = new Map<string, string>();
+
+/** Remove Vietnamese diacritics & lowercase for tolerant intent matching (bounded cache). */
 export function stripVietnamese(input: string): string {
-  return input
+  if (!input) return '';
+  const cached = stripViCache.get(input);
+  if (cached !== undefined) return cached;
+  const normalized = input
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/đ/g, 'd')
     .replace(/Đ/g, 'D')
     .toLowerCase()
     .trim();
+  if (stripViCache.size >= STRIP_VI_CACHE_MAX) {
+    const oldestKey = stripViCache.keys().next().value;
+    if (oldestKey !== undefined) stripViCache.delete(oldestKey);
+  }
+  stripViCache.set(input, normalized);
+  return normalized;
 }
 
 export const COPILOT_QUICK_PROMPTS: string[] = [

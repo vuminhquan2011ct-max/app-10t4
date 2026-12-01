@@ -1,23 +1,34 @@
 import type { ReactNode } from 'react';
-import type { StyleProp, ViewStyle } from 'react-native';
-import Animated, { FadeInDown } from 'react-native-reanimated';
+import { View, type StyleProp, type ViewStyle } from 'react-native';
+import Animated, { Easing, FadeInDown } from 'react-native-reanimated';
+
+import { useReducedMotionPref } from '@/components/decor/use-animation-active';
 
 type FadeInProps = {
   children: ReactNode;
-  /** Position in a staggered list; each step delays the entrance by 60ms. */
+  /** Position in a staggered list; each step delays the entrance lightly (capped at 180ms). */
   index?: number;
   style?: StyleProp<ViewStyle>;
 };
 
-/** Wraps content in a soft fade + rise entrance so screens feel alive. */
+const MAX_STAGGER_SLOTS = 6;
+const ENTERING_PRESETS = Array.from({ length: MAX_STAGGER_SLOTS + 1 }, (_, idx) =>
+  FadeInDown.delay(idx * 30)
+    .duration(220)
+    .easing(Easing.out(Easing.cubic)),
+);
+
+/** Wraps content in a fast GPU-friendly fade + rise entrance, honoring reduced motion. */
 export function FadeIn({ children, index = 0, style }: FadeInProps) {
+  const reducedMotion = useReducedMotionPref();
+
+  if (reducedMotion) {
+    return <View style={style}>{children}</View>;
+  }
+
+  const slot = Math.max(0, Math.min(index, MAX_STAGGER_SLOTS));
   return (
-    <Animated.View
-      entering={FadeInDown.delay(Math.min(index, 12) * 60)
-        .duration(420)
-        .springify()
-        .damping(18)}
-      style={style}>
+    <Animated.View entering={ENTERING_PRESETS[slot]} style={style}>
       {children}
     </Animated.View>
   );

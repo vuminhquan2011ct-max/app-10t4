@@ -2,6 +2,7 @@
  * Crisp 7-day SVG activity bar chart with gradient fill and active today highlight.
  */
 
+import { memo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import Svg, { Defs, LinearGradient as SvgGradient, Rect, Stop } from 'react-native-svg';
 
@@ -17,7 +18,7 @@ type WeeklyChartProps = {
 
 const BAR_MAX_H = 74;
 
-export function WeeklyChart({ data }: WeeklyChartProps) {
+export const WeeklyChart = memo(function WeeklyChart({ data }: WeeklyChartProps) {
   const theme = useTheme();
   const gradient = useBrandGradient();
 
@@ -98,7 +99,7 @@ export function WeeklyChart({ data }: WeeklyChartProps) {
       </View>
     </Card>
   );
-}
+});
 
 const styles = StyleSheet.create({
   card: { gap: Spacing.three },

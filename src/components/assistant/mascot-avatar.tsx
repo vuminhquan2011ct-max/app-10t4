@@ -7,6 +7,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { memo, useEffect } from 'react';
 import { StyleSheet, View } from 'react-native';
 import Animated, {
+  cancelAnimation,
   Easing,
   useAnimatedStyle,
   useSharedValue,
@@ -16,6 +17,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import Svg, { Circle, Ellipse, Line, Path, Polygon, Rect } from 'react-native-svg';
 
+import { useAnimationActive } from '@/components/decor/use-animation-active';
 import { MASCOTS, type MascotId, type MascotMood } from '@/constants/decor-meta';
 
 type MascotAvatarProps = {
@@ -188,10 +190,13 @@ export const MascotAvatar = memo(function MascotAvatar({
   animate = true,
 }: MascotAvatarProps) {
   const meta = MASCOTS[mascotId] ?? MASCOTS.foxy;
+  const isActive = useAnimationActive();
+  const shouldAnimate = animate && isActive;
   const bob = useSharedValue(0);
 
   useEffect(() => {
-    if (!animate) {
+    if (!shouldAnimate) {
+      cancelAnimation(bob);
       bob.value = 0;
       return;
     }
@@ -203,7 +208,10 @@ export const MascotAvatar = memo(function MascotAvatar({
       -1,
       true,
     );
-  }, [animate, bob]);
+    return () => {
+      cancelAnimation(bob);
+    };
+  }, [shouldAnimate, bob]);
 
   const animStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: bob.value }],

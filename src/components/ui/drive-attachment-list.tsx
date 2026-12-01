@@ -1,6 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image, type ImageContentFit } from 'expo-image';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Linking,
@@ -46,7 +46,7 @@ type DriveImageProps = {
  * fast `lh3.googleusercontent.com` CDN primary URL, and automatic fallback to
  * `drive.google.com/thumbnail` on error.
  */
-export function DriveImage({
+export const DriveImage = memo(function DriveImage({
   driveFileId,
   primaryUri,
   localUri,
@@ -100,7 +100,7 @@ export function DriveImage({
       style={style}
     />
   );
-}
+});
 
 type DriveAttachmentListProps = {
   attachments: DriveAttachmentItem[];

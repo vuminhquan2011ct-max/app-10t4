@@ -34,12 +34,22 @@ import {
 } from '@/lib/drive';
 import { reportNonFatal } from '@/lib/logger';
 import {
+  broadcastLocalTabMessage,
   emitLiveBroadcast,
   getRealtimeClientId,
+  isRealtimeTabLeader,
   subscribeLiveBroadcast,
+  subscribeLocalTabMessage,
+  subscribeTabLeadership,
   type LiveBroadcastEvent,
 } from '@/lib/realtime-bus';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  computeJitteredBackoffMs,
+  isSupabaseConfigured,
+  supabase,
+  supabaseCircuitBreaker,
+} from '@/lib/supabase';
+import { createDebouncedStorageWriter } from '@/store/persist';
 
 const CACHE_KEY = 'class10t4:drive-gallery:v2';
 const META_MAP_KEY = 'class10t4:drive-file-meta:v1';
@@ -55,6 +65,23 @@ const EXTENDED_SELECT_COLUMNS =
 type ClassPhotosSchemaMode = 'extended' | 'legacy10';
 
 export type DriveMediaCategory = 'class_photo' | 'lecture' | 'homework' | 'media' | 'other';
+
+/** Canonical caption tag marking the class's single official Timetable photo. */
+export const TIMETABLE_PHOTO_TAG = '[TKB]';
+
+/** Returns `true` when a Drive gallery item represents the class Timetable image. */
+export function isTimetablePhotoItem(
+  item: Pick<DriveMediaItem, 'itemType' | 'caption' | 'category'>,
+): boolean {
+  if (item.itemType !== 'photo') return false;
+  const caption = item.caption?.trim() ?? '';
+  return /\[tkb\]/i.test(caption) || String(item.category).trim().toLowerCase() === 'timetable';
+}
+
+/** Strips reserved `[TKB]` timetable tags from non-officer gallery captions. */
+export function stripTimetableTag(caption: string): string {
+  return caption.replace(/\[tkb\]/gi, '').replace(/\s{2,}/g, ' ').trim();
+}
 
 export const DRIVE_MEDIA_CATEGORY_LIST: DriveMediaCategory[] = [
   'class_photo',
@@ -347,15 +374,26 @@ export async function getCachedDriveMediaItems(): Promise<DriveMediaItem[]> {
   }
 }
 
-async function saveCachedItems(items: DriveMediaItem[]): Promise<void> {
+const galleryCacheWriter = createDebouncedStorageWriter<DriveMediaItem[]>({
+  key: CACHE_KEY,
+  delayMs: 350,
+  maxWaitMs: 1_500,
+  serialize: (items) => {
+    const serializable = items.map(
+      ({ localPreviewUri: _lp, pending: _p, tempId: _t, ...rest }) => rest,
+    );
+    return JSON.stringify(serializable);
+  },
+  onQuotaExceeded: (items) => items.slice(0, 100),
+});
+
+async function saveCachedItems(items: DriveMediaItem[], immediate = false): Promise<void> {
   const clean = items.filter((item) => !item.pending).slice(0, 300);
   emitGalleryUpdate(clean);
-  try {
-    // Strip transient blob: localPreviewUri before serializing to AsyncStorage.
-    const serializable = clean.map(({ localPreviewUri: _lp, pending: _p, tempId: _t, ...rest }) => rest);
-    await AsyncStorage.setItem(CACHE_KEY, JSON.stringify(serializable));
-  } catch {
-    // Ignore storage quota errors
+  if (immediate) {
+    await galleryCacheWriter.writeNow(clean);
+  } else {
+    galleryCacheWriter.schedule(clean);
   }
 }
 
@@ -607,89 +645,151 @@ export function buildOptimisticDriveMediaItem(params: {
   };
 }
 
-export async function fetchDriveMediaItems(): Promise<{
+type FetchDriveMediaResult = {
   items: DriveMediaItem[];
   source: 'cloud' | 'cache';
   error?: string;
-}> {
-  const [cached, metaMap, schemaMode] = await Promise.all([
-    getCachedDriveMediaItems(),
-    loadLocalMetaMap(),
-    loadSchemaMode(),
-  ]);
+};
 
-  if (!isSupabaseConfigured) {
-    return { items: cached, source: 'cache' };
+let inFlightGalleryFetch: Promise<FetchDriveMediaResult> | null = null;
+let lastCloudGalleryMarker: string | null = null;
+
+function computeCloudItemsMarker(items: DriveMediaItem[]): string {
+  const cloudOnly = items.filter((i) => !i.localOnly && !i.pending);
+  const newest = cloudOnly[0];
+  return `${cloudOnly.length}:${newest?.id ?? ''}:${newest?.createdAt ?? ''}`;
+}
+
+/** Lightweight 1-row + exact count check (~80 bytes) to skip downloading 200 rows when unchanged. */
+async function fetchClassPhotosMarker(options?: { probeAcquired?: boolean }): Promise<string | null> {
+  if (!isSupabaseConfigured) return null;
+  if (!options?.probeAcquired && !supabaseCircuitBreaker.canRequest()) return null;
+  try {
+    const { data, count, error } = await supabase
+      .from('class_photos')
+      .select('id, created_at', { count: 'exact' })
+      .order('created_at', { ascending: false })
+      .limit(1);
+    if (error) return null;
+    const first = (data as { id?: string | number; created_at?: string | null }[] | null)?.[0];
+    const total = typeof count === 'number' ? count : 0;
+    return `${total}:${first?.id !== undefined ? String(first.id) : ''}:${first?.created_at ?? ''}`;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchDriveMediaItems(options?: {
+  conditional?: boolean;
+}): Promise<FetchDriveMediaResult> {
+  const conditional = Boolean(options?.conditional);
+
+  if (inFlightGalleryFetch) {
+    return inFlightGalleryFetch;
   }
 
-  try {
-    let data: unknown = null;
-    let error: { message: string; code?: string } | null = null;
+  const task = (async (): Promise<FetchDriveMediaResult> => {
+    const [cached, metaMap, schemaMode] = await Promise.all([
+      getCachedDriveMediaItems(),
+      loadLocalMetaMap(),
+      loadSchemaMode(),
+    ]);
 
-    if (schemaMode === 'legacy10') {
-      const res = await supabase
-        .from('class_photos')
-        .select(LEGACY10_SELECT_COLUMNS)
-        .order('created_at', { ascending: false })
-        .limit(200);
-      data = res.data;
-      error = res.error;
-    } else {
-      const res = await supabase
-        .from('class_photos')
-        .select(EXTENDED_SELECT_COLUMNS)
-        .order('created_at', { ascending: false })
-        .limit(200);
-      data = res.data;
-      error = res.error;
+    if (!isSupabaseConfigured) {
+      return { items: cached, source: 'cache' };
+    }
 
-      if (!error) {
-        void persistSchemaMode('extended');
-      } else if (isSchemaColumnMismatch(error.message, error.code)) {
-        void persistSchemaMode('legacy10');
-        const fallbackRes = await supabase
+    if (!supabaseCircuitBreaker.beginAttempt()) {
+      return { items: cached, source: 'cache' };
+    }
+
+    // Fast 1-row + count check on background polls / focus wakes to skip 200-row download when unchanged.
+    if (conditional && lastCloudGalleryMarker !== null && cached.length > 0) {
+      const remoteMarker = await fetchClassPhotosMarker({ probeAcquired: true });
+      if (remoteMarker !== null && remoteMarker === lastCloudGalleryMarker) {
+        return { items: cached, source: 'cloud' };
+      }
+    }
+
+    try {
+      let data: unknown = null;
+      let error: { message: string; code?: string } | null = null;
+
+      if (schemaMode === 'legacy10') {
+        const res = await supabase
           .from('class_photos')
           .select(LEGACY10_SELECT_COLUMNS)
           .order('created_at', { ascending: false })
           .limit(200);
-        data = fallbackRes.data;
-        error = fallbackRes.error;
-      }
-    }
+        data = res.data;
+        error = res.error;
+      } else {
+        const res = await supabase
+          .from('class_photos')
+          .select(EXTENDED_SELECT_COLUMNS)
+          .order('created_at', { ascending: false })
+          .limit(200);
+        data = res.data;
+        error = res.error;
 
-    if (error) {
-      reportNonFatal('drive-gallery', error, 'fetchDriveMediaItems');
+        if (!error) {
+          void persistSchemaMode('extended');
+        } else if (isSchemaColumnMismatch(error.message, error.code)) {
+          void persistSchemaMode('legacy10');
+          const fallbackRes = await supabase
+            .from('class_photos')
+            .select(LEGACY10_SELECT_COLUMNS)
+            .order('created_at', { ascending: false })
+            .limit(200);
+          data = fallbackRes.data;
+          error = fallbackRes.error;
+        }
+      }
+
+      if (error) {
+        reportNonFatal('drive-gallery', error, 'fetchDriveMediaItems');
+        return {
+          items: cached,
+          source: 'cache',
+          error: `Không đồng bộ được danh sách từ Supabase (${error.message}). Đang hiển thị bản lưu cục bộ.`,
+        };
+      }
+
+      const rows = (data as RawSupabaseRow[] | null) ?? [];
+
+      const remoteItems = rows
+        .map((r) => normalizeRow(r, metaMap))
+        .filter((item) => !isRecentlyDeletedItem(item));
+      const remoteFileIds = new Set(remoteItems.map((i) => i.driveFileId).filter(Boolean));
+      const localOnlyExtras = cached.filter(
+        (item) =>
+          !isRecentlyDeletedItem(item) &&
+          item.localOnly &&
+          (!item.driveFileId || !remoteFileIds.has(item.driveFileId)),
+      );
+      const merged = [...localOnlyExtras, ...remoteItems].sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt),
+      );
+      lastCloudGalleryMarker = computeCloudItemsMarker(merged);
+      await saveCachedItems(merged);
+      return { items: merged, source: 'cloud' };
+    } catch (err) {
+      reportNonFatal('drive-gallery', err, 'fetchDriveMediaItems');
       return {
         items: cached,
         source: 'cache',
-        error: `Không đồng bộ được danh sách từ Supabase (${error.message}). Đang hiển thị bản lưu cục bộ.`,
+        error: err instanceof Error ? err.message : 'Lỗi kết nối danh sách Drive',
       };
     }
+  })();
 
-    const rows = (data as RawSupabaseRow[] | null) ?? [];
-
-    const remoteItems = rows
-      .map((r) => normalizeRow(r, metaMap))
-      .filter((item) => !isRecentlyDeletedItem(item));
-    const remoteFileIds = new Set(remoteItems.map((i) => i.driveFileId).filter(Boolean));
-    const localOnlyExtras = cached.filter(
-      (item) =>
-        !isRecentlyDeletedItem(item) &&
-        item.localOnly &&
-        (!item.driveFileId || !remoteFileIds.has(item.driveFileId)),
-    );
-    const merged = [...localOnlyExtras, ...remoteItems].sort((a, b) =>
-      b.createdAt.localeCompare(a.createdAt),
-    );
-    await saveCachedItems(merged);
-    return { items: merged, source: 'cloud' };
-  } catch (err) {
-    reportNonFatal('drive-gallery', err, 'fetchDriveMediaItems');
-    return {
-      items: cached,
-      source: 'cache',
-      error: err instanceof Error ? err.message : 'Lỗi kết nối danh sách Drive',
-    };
+  inFlightGalleryFetch = task;
+  try {
+    return await task;
+  } finally {
+    if (inFlightGalleryFetch === task) {
+      inFlightGalleryFetch = null;
+    }
   }
 }
 
@@ -903,7 +1003,8 @@ export async function saveUploadedFilesToGallery(
   // Re-read the latest cache right after insert so parallel uploads never overwrite siblings.
   const latestExisting = await getCachedDriveMediaItems();
   const merged = mergeItemLists(canonicalItems, latestExisting);
-  await saveCachedItems(merged);
+  lastCloudGalleryMarker = computeCloudItemsMarker(merged);
+  await saveCachedItems(merged, true);
 
   // Instantly push every new item to all other devices & browser tabs (<300ms)!
   for (const item of canonicalItems) {
@@ -972,6 +1073,7 @@ export type DeleteDriveMediaTarget = {
   driveFileId?: string | null;
   fileUrl?: string | null;
   fileName?: string | null;
+  actorRole?: DriveUploaderRole | null;
 };
 
 export type DeleteDriveMediaResult = {
@@ -1019,7 +1121,8 @@ export async function deleteDriveFileEverywhere(
     if (driveFileId && (x.driveFileId === driveFileId || x.id === driveFileId)) return false;
     return true;
   });
-  await saveCachedItems(next);
+  lastCloudGalleryMarker = computeCloudItemsMarker(next);
+  await saveCachedItems(next, true);
 
   // 2. Broadcast cross-tab & cross-device immediately
   emitLiveBroadcast({
@@ -1047,6 +1150,7 @@ export async function deleteDriveFileEverywhere(
     fileId: driveFileId,
     fileUrl: target.fileUrl,
     fileName: target.fileName,
+    actorRole: target.actorRole,
   }).catch(() => ({
     ok: false,
     trashedDrive: false,
@@ -1151,13 +1255,26 @@ let gallerySnapshot: GalleryStoreSnapshot = {
 const storeListeners = new Set<() => void>();
 const consumerPollRequests = new Map<symbol, number>();
 
+const GALLERY_POLL_HEALTHY_MIN_MS = 60_000;
+const GALLERY_POLL_HEALTHY_JITTER_MS = 15_000;
+const GALLERY_POLL_DEGRADED_MIN_MS = 20_000;
+const GALLERY_POLL_DEGRADED_JITTER_MS = 6_000;
+const GALLERY_FOREGROUND_COOLDOWN_MS = 5_000;
+const GALLERY_HIDDEN_DORMANCY_MS = 30_000;
+const GALLERY_TAB_SYNC_TOPIC = 'drive-gallery-sync';
+
 let sharedInFlightRefresh = false;
 let sharedLastFetchAt = 0;
+let sharedRealtimeSubscribed = false;
+let sharedIsLeader = isRealtimeTabLeader();
+let sharedErrorAttempt = 0;
 let sharedUnsubLocal: (() => void) | null = null;
 let sharedUnsubBroadcast: (() => void) | null = null;
+let sharedUnsubLeader: (() => void) | null = null;
+let sharedUnsubTabSync: (() => void) | null = null;
 let sharedRealtimeChannel: ReturnType<typeof supabase.channel> | null = null;
-let sharedPollTimer: ReturnType<typeof setInterval> | null = null;
-let sharedActivePollMs = 0;
+let sharedPollTimer: ReturnType<typeof setTimeout> | null = null;
+let sharedHiddenDormancyTimer: ReturnType<typeof setTimeout> | null = null;
 let sharedCleanupForeground: (() => void) | null = null;
 let sharedBootGeneration = 0;
 
@@ -1197,7 +1314,35 @@ function isGalleryForeground(): boolean {
   return AppState.currentState === 'active';
 }
 
-async function refreshSharedGallery(opts?: { silent?: boolean }): Promise<void> {
+function clearSharedPollTimer(): void {
+  if (sharedPollTimer) {
+    clearTimeout(sharedPollTimer);
+    sharedPollTimer = null;
+  }
+}
+
+function clearSharedHiddenDormancy(): void {
+  if (sharedHiddenDormancyTimer) {
+    clearTimeout(sharedHiddenDormancyTimer);
+    sharedHiddenDormancyTimer = null;
+  }
+}
+
+function detachSharedGalleryRealtime(): void {
+  const ch = sharedRealtimeChannel;
+  sharedRealtimeChannel = null;
+  sharedRealtimeSubscribed = false;
+  if (ch) {
+    supabase.removeChannel(ch).catch((err) => {
+      reportNonFatal('drive-gallery', err, 'removeChannel');
+    });
+  }
+}
+
+async function refreshSharedGallery(opts?: {
+  silent?: boolean;
+  conditional?: boolean;
+}): Promise<void> {
   if (sharedInFlightRefresh) return;
   sharedInFlightRefresh = true;
   const silent = Boolean(opts?.silent);
@@ -1205,8 +1350,16 @@ async function refreshSharedGallery(opts?: { silent?: boolean }): Promise<void> 
     setGallerySnapshot((prev) => (prev.refreshing ? prev : { ...prev, refreshing: true }));
   }
   try {
-    const result = await fetchDriveMediaItems();
+    const result = await fetchDriveMediaItems({ conditional: Boolean(opts?.conditional) });
     sharedLastFetchAt = Date.now();
+    if (result.error) {
+      sharedErrorAttempt = Math.min(sharedErrorAttempt + 1, 8);
+    } else {
+      sharedErrorAttempt = 0;
+      if (sharedIsLeader) {
+        broadcastLocalTabMessage(GALLERY_TAB_SYNC_TOPIC, { items: result.items });
+      }
+    }
     setGallerySnapshot((prev) => ({
       ...prev,
       baseItems: result.items,
@@ -1223,36 +1376,145 @@ async function refreshSharedGallery(opts?: { silent?: boolean }): Promise<void> 
 }
 
 function syncSharedPollTimer(): void {
-  let targetMs = 0;
-  for (const ms of consumerPollRequests.values()) {
-    if (ms > 0 && (targetMs === 0 || ms < targetMs)) {
-      targetMs = ms;
-    }
-  }
-
-  if (targetMs === sharedActivePollMs && (targetMs === 0 ? !sharedPollTimer : Boolean(sharedPollTimer))) {
+  clearSharedPollTimer();
+  if (consumerPollRequests.size === 0 || !sharedIsLeader || !isGalleryForeground()) {
     return;
   }
 
-  if (sharedPollTimer) {
-    clearInterval(sharedPollTimer);
-    sharedPollTimer = null;
+  let requestedMs = 0;
+  for (const ms of consumerPollRequests.values()) {
+    if (ms > 0 && (requestedMs === 0 || ms < requestedMs)) {
+      requestedMs = ms;
+    }
   }
-  sharedActivePollMs = targetMs;
+  if (requestedMs <= 0) return;
 
-  if (targetMs > 0) {
-    sharedPollTimer = setInterval(() => {
-      if (isGalleryForeground()) {
-        void refreshSharedGallery({ silent: true });
-      }
-    }, targetMs);
+  const baseDelay = sharedRealtimeSubscribed
+    ? Math.max(requestedMs, GALLERY_POLL_HEALTHY_MIN_MS) +
+      Math.floor(Math.random() * GALLERY_POLL_HEALTHY_JITTER_MS)
+    : Math.max(requestedMs, GALLERY_POLL_DEGRADED_MIN_MS) +
+      Math.floor(Math.random() * GALLERY_POLL_DEGRADED_JITTER_MS);
+
+  const errBackoff =
+    sharedErrorAttempt > 0
+      ? computeJitteredBackoffMs(sharedErrorAttempt - 1, { baseMs: 5_000, maxMs: 60_000 })
+      : 0;
+  const circuitRemaining = supabaseCircuitBreaker.getSnapshot().remainingMs;
+  const delayMs = Math.max(baseDelay, errBackoff, circuitRemaining);
+
+  sharedPollTimer = setTimeout(() => {
+    sharedPollTimer = null;
+    if (consumerPollRequests.size === 0 || !sharedIsLeader || !isGalleryForeground()) return;
+    void refreshSharedGallery({ silent: true, conditional: true }).finally(() => {
+      syncSharedPollTimer();
+    });
+  }, delayMs);
+}
+
+function attachSharedGalleryRealtimeIfLeader(): void {
+  if (!isSupabaseConfigured || !sharedIsLeader || !isGalleryForeground() || sharedRealtimeChannel) {
+    return;
   }
+
+  const ch = supabase
+    .channel('class-photos-live-shared')
+    .on(
+      'postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'class_photos' },
+      (payload) => {
+        void (async () => {
+          const row = payload.new as RawSupabaseRow | null;
+          if (!row) return;
+          const metaMap = await loadLocalMetaMap();
+          const item = normalizeRow(row, metaMap);
+          if (isRecentlyDeletedItem(item)) return;
+          const existing = await getCachedDriveMediaItems();
+          const merged = mergeItemLists([item], existing);
+          lastCloudGalleryMarker = computeCloudItemsMarker(merged);
+          await saveCachedItems(merged);
+          broadcastLocalTabMessage(GALLERY_TAB_SYNC_TOPIC, { items: merged });
+        })();
+      },
+    )
+    .on(
+      'postgres_changes',
+      { event: 'DELETE', schema: 'public', table: 'class_photos' },
+      (payload) => {
+        void (async () => {
+          const oldRow = payload.old as RawSupabaseRow | null;
+          const deletedId = oldRow?.id ? String(oldRow.id) : '';
+          const deletedDriveId = oldRow?.drive_file_id?.trim() || '';
+          if (!deletedId && !deletedDriveId) return;
+          recordDeletedTargets(deletedId, deletedDriveId);
+          const existing = await getCachedDriveMediaItems();
+          const next = existing.filter((x) => {
+            if (deletedId && x.id === deletedId) return false;
+            if (deletedDriveId && x.driveFileId === deletedDriveId) return false;
+            return true;
+          });
+          if (next.length !== existing.length) {
+            lastCloudGalleryMarker = computeCloudItemsMarker(next);
+            await saveCachedItems(next);
+            broadcastLocalTabMessage(GALLERY_TAB_SYNC_TOPIC, { items: next });
+          }
+        })();
+      },
+    )
+    .on(
+      'postgres_changes',
+      { event: 'UPDATE', schema: 'public', table: 'class_photos' },
+      (payload) => {
+        // Apply incremental row update directly instead of refetching all 200 rows!
+        const row = payload.new as RawSupabaseRow | null;
+        if (row && (row.id !== undefined || row.drive_file_id)) {
+          void (async () => {
+            const metaMap = await loadLocalMetaMap();
+            const updatedItem = normalizeRow(row, metaMap);
+            if (isRecentlyDeletedItem(updatedItem)) return;
+            const existing = await getCachedDriveMediaItems();
+            const merged = mergeItemLists([updatedItem], existing);
+            lastCloudGalleryMarker = computeCloudItemsMarker(merged);
+            await saveCachedItems(merged);
+            broadcastLocalTabMessage(GALLERY_TAB_SYNC_TOPIC, { items: merged });
+          })();
+          return;
+        }
+        void refreshSharedGallery({ silent: true, conditional: true });
+      },
+    )
+    .subscribe((status) => {
+      if (sharedRealtimeChannel !== ch) return;
+      if (status === 'SUBSCRIBED') {
+        sharedRealtimeSubscribed = true;
+        syncSharedPollTimer();
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        sharedRealtimeSubscribed = false;
+        syncSharedPollTimer();
+      }
+    });
+
+  sharedRealtimeChannel = ch;
 }
 
 function startSharedGalleryRuntime(): void {
   const generation = ++sharedBootGeneration;
 
-  // Hydrate AsyncStorage cache immediately, then silently fetch latest from cloud.
+  // Subscribe to tab leadership FIRST so leader election settles synchronously before checking `sharedIsLeader`.
+  sharedUnsubLeader = subscribeTabLeadership((nextLeader) => {
+    sharedIsLeader = nextLeader;
+    if (nextLeader) {
+      if (isGalleryForeground()) {
+        attachSharedGalleryRealtimeIfLeader();
+        syncSharedPollTimer();
+      }
+    } else {
+      clearSharedPollTimer();
+      detachSharedGalleryRealtime();
+    }
+  });
+  sharedIsLeader = isRealtimeTabLeader();
+
+  // Hydrate AsyncStorage cache immediately, then silently fetch latest from cloud (leader-first).
   void (async () => {
     if (memoryItemsCache === null) {
       const cached = await getCachedDriveMediaItems();
@@ -1264,7 +1526,9 @@ function startSharedGalleryRuntime(): void {
       }));
     }
     if (sharedBootGeneration !== generation) return;
-    await refreshSharedGallery({ silent: true });
+    if (sharedIsLeader || (memoryItemsCache?.length ?? 0) === 0) {
+      await refreshSharedGallery({ silent: true, conditional: lastCloudGalleryMarker !== null });
+    }
   })();
 
   sharedUnsubLocal = subscribeDriveGallery((nextItems) => {
@@ -1275,110 +1539,106 @@ function startSharedGalleryRuntime(): void {
     }));
   });
 
-  sharedUnsubBroadcast = subscribeLiveBroadcast((event: LiveBroadcastEvent) => {
-    // Ignore self-emitted broadcasts: saveCachedItems already notified all in-process subscribers.
-    if (event.senderId === getRealtimeClientId()) return;
-    if (event.type === 'photo-added') {
-      void (async () => {
-        const metaMap = await loadLocalMetaMap();
-        const normalized = normalizeBroadcastItem(event.item, metaMap);
-        if (!normalized || isRecentlyDeletedItem(normalized)) return;
-        const existing = await getCachedDriveMediaItems();
-        const merged = mergeItemLists([normalized], existing);
-        await saveCachedItems(merged);
-      })();
-    } else if (event.type === 'photo-deleted') {
-      void (async () => {
-        const eventId = event.id?.trim() || '';
-        const eventDriveId = event.driveFileId?.trim() || '';
-        if (!eventId && !eventDriveId) return;
-        recordDeletedTargets(eventId, eventDriveId);
-        const existing = await getCachedDriveMediaItems();
-        const next = existing.filter((x) => {
-          if (eventId && (x.id === eventId || x.driveFileId === eventId)) return false;
-          if (eventDriveId && (x.driveFileId === eventDriveId || x.id === eventDriveId)) {
-            return false;
-          }
-          return true;
-        });
-        if (next.length !== existing.length) {
-          await saveCachedItems(next);
-        }
-      })();
-    }
+  // Cross-tab snapshot sharing so follower tabs stay fresh with 0 extra DB queries.
+  sharedUnsubTabSync = subscribeLocalTabMessage(GALLERY_TAB_SYNC_TOPIC, (raw) => {
+    if (!raw || typeof raw !== 'object') return;
+    const incoming = (raw as { items?: unknown }).items;
+    if (!Array.isArray(incoming)) return;
+    const hydrated = (incoming as DriveMediaItem[])
+      .map(hydrateItemUrls)
+      .filter((item) => !isRecentlyDeletedItem(item));
+    lastCloudGalleryMarker = computeCloudItemsMarker(hydrated);
+    emitGalleryUpdate(hydrated);
   });
 
-  if (isSupabaseConfigured && !sharedRealtimeChannel) {
-    sharedRealtimeChannel = supabase
-      .channel('class-photos-live-shared')
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'class_photos' },
-        (payload) => {
-          void (async () => {
-            const row = payload.new as RawSupabaseRow | null;
-            if (!row) return;
-            const metaMap = await loadLocalMetaMap();
-            const item = normalizeRow(row, metaMap);
-            if (isRecentlyDeletedItem(item)) return;
-            const existing = await getCachedDriveMediaItems();
-            const merged = mergeItemLists([item], existing);
-            await saveCachedItems(merged);
-          })();
-        },
-      )
-      .on(
-        'postgres_changes',
-        { event: 'DELETE', schema: 'public', table: 'class_photos' },
-        (payload) => {
-          void (async () => {
-            const oldRow = payload.old as RawSupabaseRow | null;
-            const deletedId = oldRow?.id ? String(oldRow.id) : '';
-            const deletedDriveId = oldRow?.drive_file_id?.trim() || '';
-            if (!deletedId && !deletedDriveId) return;
-            recordDeletedTargets(deletedId, deletedDriveId);
-            const existing = await getCachedDriveMediaItems();
-            const next = existing.filter((x) => {
-              if (deletedId && x.id === deletedId) return false;
-              if (deletedDriveId && x.driveFileId === deletedDriveId) return false;
-              return true;
-            });
-            if (next.length !== existing.length) {
-              await saveCachedItems(next);
+  sharedUnsubBroadcast = subscribeLiveBroadcast(
+    (event: LiveBroadcastEvent) => {
+      // Ignore self-emitted broadcasts: saveCachedItems already notified all in-process subscribers.
+      if (event.senderId === getRealtimeClientId()) return;
+      if (event.type === 'photo-added') {
+        void (async () => {
+          const metaMap = await loadLocalMetaMap();
+          const normalized = normalizeBroadcastItem(event.item, metaMap);
+          if (!normalized || isRecentlyDeletedItem(normalized)) return;
+          const existing = await getCachedDriveMediaItems();
+          const merged = mergeItemLists([normalized], existing);
+          lastCloudGalleryMarker = computeCloudItemsMarker(merged);
+          await saveCachedItems(merged);
+        })();
+      } else if (event.type === 'photo-deleted') {
+        void (async () => {
+          const eventId = event.id?.trim() || '';
+          const eventDriveId = event.driveFileId?.trim() || '';
+          if (!eventId && !eventDriveId) return;
+          recordDeletedTargets(eventId, eventDriveId);
+          const existing = await getCachedDriveMediaItems();
+          const next = existing.filter((x) => {
+            if (eventId && (x.id === eventId || x.driveFileId === eventId)) return false;
+            if (eventDriveId && (x.driveFileId === eventDriveId || x.id === eventDriveId)) {
+              return false;
             }
-          })();
-        },
-      )
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'class_photos' },
-        () => {
-          void refreshSharedGallery({ silent: true });
-        },
-      )
-      .subscribe();
-  }
+            return true;
+          });
+          if (next.length !== existing.length) {
+            lastCloudGalleryMarker = computeCloudItemsMarker(next);
+            await saveCachedItems(next);
+          }
+        })();
+      }
+    },
+    { requireCloud: true },
+  );
 
-  const maybeRefresh = () => {
-    if (Date.now() - sharedLastFetchAt < 1500) return;
-    void refreshSharedGallery({ silent: true });
+  attachSharedGalleryRealtimeIfLeader();
+
+  const handleVisible = () => {
+    clearSharedHiddenDormancy();
+    if (sharedIsLeader) {
+      attachSharedGalleryRealtimeIfLeader();
+      syncSharedPollTimer();
+    }
+    if (Date.now() - sharedLastFetchAt < GALLERY_FOREGROUND_COOLDOWN_MS) return;
+    if (sharedIsLeader) {
+      void refreshSharedGallery({ silent: true, conditional: true });
+    }
+  };
+
+  const handleHidden = () => {
+    clearSharedPollTimer();
+    clearSharedHiddenDormancy();
+    if (sharedRealtimeChannel) {
+      sharedHiddenDormancyTimer = setTimeout(() => {
+        sharedHiddenDormancyTimer = null;
+        if (!isGalleryForeground()) {
+          detachSharedGalleryRealtime();
+        }
+      }, GALLERY_HIDDEN_DORMANCY_MS);
+    }
   };
 
   if (Platform.OS === 'web' && typeof window !== 'undefined') {
     const onWebVisible = () => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        maybeRefresh();
+        handleVisible();
+      } else {
+        handleHidden();
       }
     };
     const onWebFocus = () => {
-      maybeRefresh();
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      handleVisible();
+    };
+    const onPageHide = () => {
+      void galleryCacheWriter.flush();
     };
     window.addEventListener('focus', onWebFocus);
+    window.addEventListener('pagehide', onPageHide);
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onWebVisible);
     }
     sharedCleanupForeground = () => {
       window.removeEventListener('focus', onWebFocus);
+      window.removeEventListener('pagehide', onPageHide);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onWebVisible);
       }
@@ -1386,7 +1646,10 @@ function startSharedGalleryRuntime(): void {
   } else {
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
-        maybeRefresh();
+        handleVisible();
+      } else {
+        void galleryCacheWriter.flush();
+        handleHidden();
       }
     });
     sharedCleanupForeground = () => appStateSub.remove();
@@ -1396,11 +1659,9 @@ function startSharedGalleryRuntime(): void {
 function stopSharedGalleryRuntime(): void {
   sharedBootGeneration += 1;
 
-  if (sharedPollTimer) {
-    clearInterval(sharedPollTimer);
-    sharedPollTimer = null;
-  }
-  sharedActivePollMs = 0;
+  clearSharedPollTimer();
+  clearSharedHiddenDormancy();
+  void galleryCacheWriter.flush();
 
   if (sharedUnsubLocal) {
     sharedUnsubLocal();
@@ -1410,17 +1671,19 @@ function stopSharedGalleryRuntime(): void {
     sharedUnsubBroadcast();
     sharedUnsubBroadcast = null;
   }
+  if (sharedUnsubLeader) {
+    sharedUnsubLeader();
+    sharedUnsubLeader = null;
+  }
+  if (sharedUnsubTabSync) {
+    sharedUnsubTabSync();
+    sharedUnsubTabSync = null;
+  }
   if (sharedCleanupForeground) {
     sharedCleanupForeground();
     sharedCleanupForeground = null;
   }
-  if (sharedRealtimeChannel) {
-    const ch = sharedRealtimeChannel;
-    sharedRealtimeChannel = null;
-    supabase.removeChannel(ch).catch((err) => {
-      reportNonFatal('drive-gallery', err, 'removeChannel');
-    });
-  }
+  detachSharedGalleryRealtime();
 }
 
 function acquireGalleryConsumer(pollMs: number): () => void {

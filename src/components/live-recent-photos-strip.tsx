@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   ActivityIndicator,
   Linking,
@@ -25,10 +25,11 @@ import {
 import { useToast } from '@/components/ui/toast';
 import { Radius, Shadow, Spacing } from '@/constants/theme';
 import { useBrandGradient, useIsDark, useTheme } from '@/hooks/use-theme';
-import { DRIVE_CONFIG, formatUploaderRoleLabel } from '@/lib/drive';
+import { DRIVE_CONFIG, formatUploaderRoleLabel, type DriveUploaderRole } from '@/lib/drive';
 import {
+  TIMETABLE_PHOTO_TAG,
   buildOptimisticDriveMediaItem,
-  isSessionUploadedDriveFile,
+  isTimetablePhotoItem,
   saveUploadedFilesToGallery,
   useDriveGallery,
   type DriveMediaItem,
@@ -38,8 +39,6 @@ import { useAuth } from '@/store/auth-store';
 import { useClassStore } from '@/store/class-store';
 
 const CONFIRM_RESET_MS = 3_500;
-const TIMETABLE_TAG = '[TKB]';
-const TIMETABLE_CAPTION = '[TKB] Thời khóa biểu lớp 10T4';
 
 function formatShortTime(iso: string): string {
   const ts = Date.parse(iso);
@@ -58,35 +57,29 @@ function isVeryRecent(iso: string): boolean {
   return Date.now() - ts < 15 * 60_000;
 }
 
-function normalizeOwnerName(name?: string | null): string {
-  return (name ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
-}
-
-function isTimetablePhoto(item: DriveMediaItem): boolean {
-  if (item.itemType !== 'photo') return false;
-  const caption = item.caption?.trim() ?? '';
-  return caption.includes(TIMETABLE_TAG) || String(item.category) === 'timetable';
-}
-
 /**
  * Single Large Timetable Photo Board ("Bảng Thời Khóa Biểu Lớp 10T4") mounted on
  * the Overview (Tổng quan) tab.
  *
  * - Strictly 1 timetable image allowed at a time (`multiple={false}`, `accept="image/*"`).
+ * - Only Ban cán sự (`isOfficer` / `editor`) and GVCN (`isTeacher`) may upload or delete
+ *   the timetable photo; all class members can view, zoom fullscreen, and open on Drive.
  * - Displays the active timetable photo in a large, uncropped (`contentFit="contain"`,
  *   `w1600`) framed board for effortless reading, plus fullscreen zoom, Drive link,
  *   and 2-tap universal cascade delete (App + Supabase + Drive Trash + Excel/Sheets).
  * - Automatically removes any duplicate older `[TKB]` timetable photos if concurrent
  *   uploads ever happen so only 1 timetable photo exists across devices & Excel.
  */
-export function LiveRecentPhotosStrip(): ReactElement | null {
+export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): ReactElement | null {
   const auth = useAuth();
   const {
     classInfo,
     memberRole,
     isTeacher,
     isSubjectTeacher,
-    canEditClass,
+    isOfficer,
+    officerPositionLabel,
+    canManageTimetablePhoto,
     subjectName,
     currentStudent,
     deleteUploadedFileEverywhere,
@@ -141,24 +134,41 @@ export function LiveRecentPhotosStrip(): ReactElement | null {
     currentStudent?.name,
   ]);
 
-  const timetableItems = useMemo(() => items.filter(isTimetablePhoto), [items]);
+  const timetableCaption = `${TIMETABLE_PHOTO_TAG} Thời khóa biểu lớp ${classInfo.name}`;
+  const effectiveUploaderRole: DriveUploaderRole = isTeacher
+    ? 'teacher'
+    : isOfficer || memberRole === 'editor'
+      ? 'editor'
+      : memberRole;
+  const effectiveUploaderSubject = isTeacher
+    ? null
+    : isOfficer
+      ? officerPositionLabel
+      : isSubjectTeacher
+        ? subjectName
+        : null;
+  const managerRoleBadgeLabel = isTeacher
+    ? 'GV Chủ nhiệm'
+    : officerPositionLabel
+      ? `Ban cán sự · ${officerPositionLabel}`
+      : 'Ban cán sự';
+
+  const timetableItems = useMemo(() => items.filter(isTimetablePhotoItem), [items]);
   const activeTimetablePhoto = timetableItems[0] ?? null;
 
   const canDeleteItem = useCallback(
     (item: DriveMediaItem): boolean => {
       if (item.pending) return false;
-      if (canEditClass) return true;
-      if (isSessionUploadedDriveFile(item.driveFileId)) return true;
-      const myNorm = normalizeOwnerName(uploaderName);
-      return Boolean(myNorm) && normalizeOwnerName(item.uploaderName) === myNorm;
+      return canManageTimetablePhoto;
     },
-    [canEditClass, uploaderName],
+    [canManageTimetablePhoto],
   );
 
   const cleanupDuplicateTimetablePhotos = useCallback(
     (keepDriveFileId: string, keepRowId?: string) => {
+      if (!canManageTimetablePhoto) return;
       const olderDuplicates = itemsRef.current.filter((it) => {
-        if (it.pending || !isTimetablePhoto(it)) return false;
+        if (it.pending || !isTimetablePhotoItem(it)) return false;
         if (keepDriveFileId && it.driveFileId === keepDriveFileId) return false;
         if (keepRowId && it.id === keepRowId) return false;
         return true;
@@ -172,12 +182,12 @@ export function LiveRecentPhotosStrip(): ReactElement | null {
         }).catch(() => {});
       }
     },
-    [deleteUploadedFileEverywhere],
+    [canManageTimetablePhoto, deleteUploadedFileEverywhere],
   );
 
   const handleDeleteTimetablePhoto = useCallback(
     async (item: DriveMediaItem) => {
-      if (deletingId) return;
+      if (!canManageTimetablePhoto || deletingId) return;
       if (confirmDeleteId !== item.id) {
         if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
         setConfirmDeleteId(item.id);
@@ -206,25 +216,26 @@ export function LiveRecentPhotosStrip(): ReactElement | null {
         showToast(
           res.trashedDrive || res.removedSheetRows > 0
             ? 'Đã xoá ảnh Thời khóa biểu khỏi App, Google Drive & Excel!'
-            : 'Đã xoá ảnh Thời khóa biểu — bạn có thể đăng ảnh mới!',
+            : 'Đã xoá ảnh Thời khóa biểu — Ban cán sự có thể đăng ảnh mới!',
           'info',
         );
       } finally {
         setDeletingId(null);
       }
     },
-    [confirmDeleteId, deletingId, deleteUploadedFileEverywhere, showToast],
+    [canManageTimetablePhoto, confirmDeleteId, deletingId, deleteUploadedFileEverywhere, showToast],
   );
 
   const handleSelectionStart = useCallback(
     (pending: PendingUploadPreview[]) => {
+      if (!canManageTimetablePhoto) return;
       const first = pending[0];
       if (!first) return;
       const meta: SaveDriveMediaMeta = {
         uploaderName,
-        uploaderRole: memberRole,
-        uploaderSubject: isSubjectTeacher ? subjectName : null,
-        caption: TIMETABLE_CAPTION,
+        uploaderRole: effectiveUploaderRole,
+        uploaderSubject: effectiveUploaderSubject,
+        caption: timetableCaption,
         category: 'class_photo',
       };
       metaSnapshotsRef.current.set(first.tempId, meta);
@@ -243,17 +254,28 @@ export function LiveRecentPhotosStrip(): ReactElement | null {
       });
       prependOptimistic([optItem]);
     },
-    [uploaderName, memberRole, isSubjectTeacher, subjectName, prependOptimistic],
+    [
+      canManageTimetablePhoto,
+      uploaderName,
+      effectiveUploaderRole,
+      effectiveUploaderSubject,
+      timetableCaption,
+      prependOptimistic,
+    ],
   );
 
   const handleItemUploaded = useCallback(
     async (file: UploadedDriveFile, tempId: string) => {
+      if (!canManageTimetablePhoto) {
+        failOptimistic(tempId);
+        return;
+      }
       linkOptimisticDriveId(tempId, file.id);
       const meta = metaSnapshotsRef.current.get(tempId) ?? {
         uploaderName,
-        uploaderRole: memberRole,
-        uploaderSubject: isSubjectTeacher ? subjectName : null,
-        caption: TIMETABLE_CAPTION,
+        uploaderRole: effectiveUploaderRole,
+        uploaderSubject: effectiveUploaderSubject,
+        caption: timetableCaption,
         category: 'class_photo' as const,
       };
       metaSnapshotsRef.current.delete(tempId);
@@ -272,11 +294,12 @@ export function LiveRecentPhotosStrip(): ReactElement | null {
       }
     },
     [
+      canManageTimetablePhoto,
       linkOptimisticDriveId,
       uploaderName,
-      memberRole,
-      isSubjectTeacher,
-      subjectName,
+      effectiveUploaderRole,
+      effectiveUploaderSubject,
+      timetableCaption,
       resolveOptimistic,
       failOptimistic,
       cleanupDuplicateTimetablePhotos,
@@ -302,10 +325,13 @@ export function LiveRecentPhotosStrip(): ReactElement | null {
     [cleanupDuplicateTimetablePhotos, showToast],
   );
 
-  const openLink = (url: string) => {
-    if (!url) return;
-    Linking.openURL(url).catch(() => showToast('Không thể mở liên kết ảnh trên Drive', 'warning'));
-  };
+  const openLink = useCallback(
+    (url: string) => {
+      if (!url) return;
+      Linking.openURL(url).catch(() => showToast('Không thể mở liên kết ảnh trên Drive', 'warning'));
+    },
+    [showToast],
+  );
 
   const canDeleteActive = activeTimetablePhoto ? canDeleteItem(activeTimetablePhoto) : false;
   const isDeletingActive = Boolean(
@@ -356,8 +382,10 @@ export function LiveRecentPhotosStrip(): ReactElement | null {
             </Text>
             <Text style={styles.bannerSub} numberOfLines={2}>
               {activeTimetablePhoto
-                ? 'Hiển thị trọn vẹn 1 ảnh TKB rõ nét — chạm vào bảng ảnh để phóng to xem chi tiết.'
-                : 'Chỉ đăng duy nhất 1 bức ảnh Thời khóa biểu để cả lớp xem nhanh ngay tại Tổng quan.'}
+                ? 'Hiển thị trọn vẹn 1 ảnh TKB rõ nét cho cả lớp — chạm vào bảng ảnh để phóng to xem chi tiết.'
+                : canManageTimetablePhoto
+                  ? 'Chỉ Ban cán sự lớp & GVCN được đăng 1 ảnh Thời khóa biểu rõ nét để cả lớp cùng xem ngay tại Tổng quan.'
+                  : 'Ảnh Thời khóa biểu chính thức do Ban cán sự lớp cập nhật sẽ hiển thị trọn vẹn tại đây để cả lớp cùng xem.'}
             </Text>
           </View>
         </View>
@@ -384,33 +412,68 @@ export function LiveRecentPhotosStrip(): ReactElement | null {
             styles.emptyBoard,
             {
               backgroundColor: isDark ? 'rgba(255,255,255,0.03)' : theme.backgroundElement,
-              borderColor: `${theme.accent}55`,
+              borderColor: canManageTimetablePhoto ? `${theme.accent}55` : theme.border,
             },
           ]}>
-          <View style={[styles.emptyIconCircle, { backgroundColor: theme.accentSoft }]}>
-            <Ionicons name="calendar-outline" size={34} color={theme.accent} />
+          <View
+            style={[
+              styles.emptyIconCircle,
+              {
+                backgroundColor: canManageTimetablePhoto ? theme.accentSoft : theme.warningSoft,
+              },
+            ]}>
+            <Ionicons
+              name={canManageTimetablePhoto ? 'calendar-outline' : 'shield-checkmark-outline'}
+              size={34}
+              color={canManageTimetablePhoto ? theme.accent : theme.warning}
+            />
           </View>
+          <Badge
+            label={
+              canManageTimetablePhoto
+                ? `Quyền đăng ảnh · ${managerRoleBadgeLabel}`
+                : 'Chỉ Ban cán sự & GVCN được đăng'
+            }
+            color={canManageTimetablePhoto ? 'success' : 'warning'}
+            soft={canManageTimetablePhoto ? 'successSoft' : 'warningSoft'}
+            icon={canManageTimetablePhoto ? 'shield-checkmark' : 'lock-closed-outline'}
+          />
           <Text style={[styles.emptyTitle, { color: theme.text }]}>
             Chưa có ảnh Thời khóa biểu (0/1)
           </Text>
           <Text style={[styles.emptySub, { color: theme.textSecondary }]}>
-            Chỉ đăng duy nhất 1 bức ảnh Thời khóa biểu để cả lớp xem nhanh, rõ nét ngay tại Tổng quan.
+            {canManageTimetablePhoto
+              ? 'Đăng duy nhất 1 bức ảnh Thời khóa biểu rõ nét để cả lớp cùng xem nhanh ngay tại Tổng quan.'
+              : 'Chỉ Ban cán sự lớp (hoặc GVCN) mới có quyền đăng ảnh Thời khóa biểu. Khi Ban cán sự cập nhật, cả lớp sẽ xem được ngay tại đây.'}
           </Text>
-          <View style={styles.uploadBtnWrap}>
-            <DriveUploadButton
-              mode="media"
-              multiple={false}
-              accept="image/*"
-              label="Đăng 1 ảnh Thời khóa biểu lên bảng"
-              uploaderName={uploaderName}
-              uploaderRole={memberRole}
-              category="timetable"
-              onSelectionStart={handleSelectionStart}
-              onItemUploaded={handleItemUploaded}
-              onItemFailed={handleItemFailed}
-              onUploaded={handleBatchDone}
-            />
-          </View>
+          {canManageTimetablePhoto ? (
+            <View style={styles.uploadBtnWrap}>
+              <DriveUploadButton
+                mode="media"
+                multiple={false}
+                accept="image/*"
+                label="Đăng 1 ảnh Thời khóa biểu cho cả lớp"
+                uploaderName={uploaderName}
+                uploaderRole={effectiveUploaderRole}
+                category="timetable"
+                onSelectionStart={handleSelectionStart}
+                onItemUploaded={handleItemUploaded}
+                onItemFailed={handleItemFailed}
+                onUploaded={handleBatchDone}
+              />
+            </View>
+          ) : (
+            <View
+              style={[
+                styles.readonlyNotice,
+                { backgroundColor: theme.card, borderColor: theme.border },
+              ]}>
+              <Ionicons name="eye-outline" size={15} color={theme.accentText} />
+              <Text style={[styles.readonlyNoticeText, { color: theme.textSecondary }]}>
+                Chế độ xem chung của lớp · Liên hệ Ban cán sự hoặc GVCN để đăng ảnh Thời khóa biểu mới nhất.
+              </Text>
+            </View>
+          )}
         </View>
       ) : (
         <View style={styles.activeBoardWrap}>
@@ -493,11 +556,15 @@ export function LiveRecentPhotosStrip(): ReactElement | null {
               styles.lockNotice,
               { backgroundColor: theme.backgroundElement, borderColor: theme.border },
             ]}>
-            <Ionicons name="lock-closed-outline" size={14} color={theme.accentText} />
+            <Ionicons
+              name={canDeleteActive ? 'shield-checkmark-outline' : 'lock-closed-outline'}
+              size={14}
+              color={theme.accentText}
+            />
             <Text style={[styles.lockNoticeText, { color: theme.textSecondary }]}>
               {canDeleteActive
-                ? 'Đang hiển thị 1/1 ảnh Thời khóa biểu — muốn đổi ảnh mới hãy bấm “Xoá ảnh TKB” bên dưới.'
-                : 'Đang hiển thị 1/1 ảnh Thời khóa biểu của lớp — liên hệ GVCN hoặc người đăng nếu cần thay ảnh mới.'}
+                ? 'Đang hiển thị 1/1 ảnh Thời khóa biểu cho cả lớp — muốn đổi ảnh mới hãy bấm “Xoá ảnh TKB” bên dưới rồi đăng ảnh khác.'
+                : 'Đang hiển thị 1/1 ảnh Thời khóa biểu chính thức để cả lớp cùng xem — chỉ Ban cán sự hoặc GVCN mới có quyền cập nhật ảnh mới.'}
             </Text>
           </View>
 
@@ -619,7 +686,7 @@ export function LiveRecentPhotosStrip(): ReactElement | null {
       </Modal>
     </Card>
   );
-}
+});
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
@@ -748,6 +815,23 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 340,
     marginTop: Spacing.two,
+  },
+  readonlyNotice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    borderRadius: Radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    maxWidth: 380,
+    marginTop: Spacing.one,
+  },
+  readonlyNoticeText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '600',
   },
   activeBoardWrap: {
     gap: Spacing.two + 2,

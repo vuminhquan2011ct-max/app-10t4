@@ -1,4 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { memo } from 'react';
 import { Pressable, StyleSheet, Text } from 'react-native';
 
 import { Radius, Spacing } from '@/constants/theme';
@@ -17,7 +18,7 @@ type ChipProps = {
 const CHIP_HIT_SLOP = { top: 6, bottom: 6, left: 4, right: 4 } as const;
 
 /** Filter / option pill. Highlighted with the accent color when selected. */
-export function Chip({
+export const Chip = memo(function Chip({
   label,
   selected = false,
   icon,
@@ -46,7 +47,7 @@ export function Chip({
       <Text style={[styles.label, { color }]}>{label}</Text>
     </Pressable>
   );
-}
+});
 
 const styles = StyleSheet.create({
   chip: {

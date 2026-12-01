@@ -9,7 +9,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown, ZoomIn } from 'react-native-reanimated';
 
@@ -26,7 +26,7 @@ import { Radius, Shadow, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { useDecor, type LoginRewardClaimResult } from '@/store/decor-store';
 
-export function LoginRewardModal() {
+export const LoginRewardModal = memo(function LoginRewardModal() {
   const decor = useDecor();
   const theme = useTheme();
   const { showToast } = useToast();
@@ -68,13 +68,7 @@ export function LoginRewardModal() {
 
   return (
     <Modal visible transparent animationType="none" onRequestClose={handleClose}>
-      <Animated.View
-        entering={FadeIn.duration(180)}
-        style={[
-          styles.backdrop,
-          Platform.OS === 'web' &&
-            ({ backdropFilter: 'blur(9px)', WebkitBackdropFilter: 'blur(9px)' } as object),
-        ]}>
+      <Animated.View entering={FadeIn.duration(180)} style={styles.backdrop}>
         <Pressable style={StyleSheet.absoluteFill} onPress={handleClose} />
 
         <Animated.View
@@ -320,7 +314,7 @@ export function LoginRewardModal() {
       </Animated.View>
     </Modal>
   );
-}
+});
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },

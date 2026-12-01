@@ -26,7 +26,16 @@ export function badgesForStudent(
   rank?: number,
 ): HonourBadge[] {
   const badges: HonourBadge[] = [];
-  const approved = entries.filter((e) => e.status === 'approved');
+  let studyCount = 0;
+  let sportArtCount = 0;
+  let volunteerCount = 0;
+
+  for (const e of entries) {
+    if (e.status !== 'approved') continue;
+    if (e.category === 'study') studyCount += 1;
+    else if (e.category === 'sport' || e.category === 'art') sportArtCount += 1;
+    else if (e.category === 'volunteer') volunteerCount += 1;
+  }
 
   if (rank && rank <= 3 && stats.points > 0) {
     badges.push({
@@ -48,7 +57,6 @@ export function badgesForStudent(
     });
   }
 
-  const studyCount = approved.filter((e) => e.category === 'study').length;
   if (studyCount >= 2) {
     badges.push({
       id: 'scholar',
@@ -60,7 +68,6 @@ export function badgesForStudent(
     });
   }
 
-  const sportArtCount = approved.filter((e) => e.category === 'sport' || e.category === 'art').length;
   if (sportArtCount >= 1) {
     badges.push({
       id: 'talent',
@@ -72,7 +79,6 @@ export function badgesForStudent(
     });
   }
 
-  const volunteerCount = approved.filter((e) => e.category === 'volunteer').length;
   if (volunteerCount >= 1) {
     badges.push({
       id: 'heart',

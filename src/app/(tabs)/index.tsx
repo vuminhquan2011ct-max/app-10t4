@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, G, Line, Path, Polygon } from 'react-native-svg';
 
@@ -38,6 +38,7 @@ import { getOfficerPositionMeta } from '@/lib/officer-roles';
 import { useAuth } from '@/store/auth-store';
 import { useClassStore, useClassSync } from '@/store/class-store';
 import { useDecor } from '@/store/decor-store';
+import type { MemberRole } from '@/types/auth';
 
 function softToneOf(color: 'accent' | 'success' | 'warning' | 'danger' | 'purple'): ThemeColor {
   return `${color}Soft` as ThemeColor;
@@ -119,11 +120,79 @@ const QUICK_DOCK: {
   { label: 'Quỹ lớp', icon: 'wallet', route: '/fund', color: 'warning', soft: 'warningSoft' },
 ];
 
+const AvatarSyncDot = memo(function AvatarSyncDot() {
+  const { syncStatus } = useClassSync();
+  const theme = useTheme();
+  const syncDotColor =
+    syncStatus === 'synced'
+      ? theme.success
+      : syncStatus === 'syncing'
+        ? theme.warning
+        : syncStatus === 'offline'
+          ? theme.danger
+          : theme.textMuted;
+  return (
+    <View
+      style={[
+        styles.onlineBadgeDot,
+        { backgroundColor: syncDotColor, borderColor: theme.card },
+      ]}
+    />
+  );
+});
+
+const RoleSyncChip = memo(function RoleSyncChip({ memberRole }: { memberRole: MemberRole }) {
+  const { syncStatus } = useClassSync();
+  const theme = useTheme();
+  const syncDotColor =
+    syncStatus === 'synced'
+      ? theme.success
+      : syncStatus === 'syncing'
+        ? theme.warning
+        : syncStatus === 'offline'
+          ? theme.danger
+          : theme.textMuted;
+  const syncStatusLabel =
+    syncStatus === 'synced'
+      ? 'Đồng bộ'
+      : syncStatus === 'syncing'
+        ? 'Đang tải'
+        : syncStatus === 'offline'
+          ? 'Offline'
+          : 'Local';
+  return (
+    <Pressable
+      onPress={() => router.push('/settings' as never)}
+      style={[
+        styles.roleChip,
+        { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+      ]}>
+      <View style={[styles.syncDot, { backgroundColor: syncDotColor }]} />
+      <Text style={[styles.roleChipText, { color: theme.textSecondary }]}>
+        {`${MEMBER_ROLES[memberRole].short} · ${syncStatusLabel}`}
+      </Text>
+    </Pressable>
+  );
+});
+
+const MembersSyncDot = memo(function MembersSyncDot() {
+  const { syncStatus } = useClassSync();
+  const theme = useTheme();
+  return (
+    <View
+      style={[
+        styles.liveMembersDot,
+        { backgroundColor: syncStatus === 'synced' ? theme.success : theme.accent },
+      ]}
+    />
+  );
+});
+
 export default function DashboardScreen() {
   const auth = useAuth();
   const store = useClassStore();
-  const { syncStatus, pullNow } = useClassSync();
   const {
+    pullNow,
     classInfo,
     students,
     totals,
@@ -205,36 +274,19 @@ export default function DashboardScreen() {
           ? currentStudent.name
           : 'Học sinh');
 
-  const syncDotColor =
-    syncStatus === 'synced'
-      ? theme.success
-      : syncStatus === 'syncing'
-        ? theme.warning
-        : syncStatus === 'offline'
-          ? theme.danger
-          : theme.textMuted;
-
-  const syncStatusLabel =
-    syncStatus === 'synced'
-      ? 'Đồng bộ'
-      : syncStatus === 'syncing'
-        ? 'Đang tải'
-        : syncStatus === 'offline'
-          ? 'Offline'
-          : 'Local';
-
   // Personalized metrics when viewing as an authenticated student
   const myStats = currentStudent ? statsOfStudent(currentStudent.id) : null;
   const myAtt = currentStudent ? attendanceStatsOfStudent(currentStudent.id) : null;
   const mySeat = currentStudent ? seatOfStudent(currentStudent.id) : null;
   const myKudosCount = currentStudent ? kudosOfStudent(currentStudent.id).length : 0;
 
-  const handleRefresh = async () => {
+  const isCloudNoticeActive = auth.isCloudSyncEnabled || auth.isCloudActive;
+  const handleRefresh = useCallback(async () => {
     await pullNow();
-    if (auth.isCloudSyncEnabled || auth.isCloudActive) {
+    if (isCloudNoticeActive) {
       showToast('Đã đồng bộ dữ liệu mới nhất! ⚡', 'info');
     }
-  };
+  }, [pullNow, isCloudNoticeActive, showToast]);
 
   const [mountTimeMs] = useState(() => Date.now());
   const isRecentlyJoined = (iso: string) => {
@@ -333,12 +385,7 @@ export default function DashboardScreen() {
                 ring
                 frame={decor.avatarFrame}
               />
-              <View
-                style={[
-                  styles.onlineBadgeDot,
-                  { backgroundColor: syncDotColor, borderColor: theme.card },
-                ]}
-              />
+              <AvatarSyncDot />
             </Pressable>
 
             <View style={styles.topTexts}>
@@ -346,17 +393,7 @@ export default function DashboardScreen() {
                 <Text style={[styles.topSmall, { color: theme.textSecondary }]}>
                   {greetingByHour() + ' 👋'}
                 </Text>
-                <Pressable
-                  onPress={() => router.push('/settings' as never)}
-                  style={[
-                    styles.roleChip,
-                    { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-                  ]}>
-                  <View style={[styles.syncDot, { backgroundColor: syncDotColor }]} />
-                  <Text style={[styles.roleChipText, { color: theme.textSecondary }]}>
-                    {`${MEMBER_ROLES[memberRole].short} · ${syncStatusLabel}`}
-                  </Text>
-                </Pressable>
+                <RoleSyncChip memberRole={memberRole} />
               </View>
 
               <Text style={[styles.topName, { color: theme.text }]} numberOfLines={1}>
@@ -424,12 +461,7 @@ export default function DashboardScreen() {
         <Card style={styles.liveMembersCard}>
           <View style={styles.liveMembersHead}>
             <View style={styles.liveMembersTitleRow}>
-              <View
-                style={[
-                  styles.liveMembersDot,
-                  { backgroundColor: syncStatus === 'synced' ? theme.success : theme.accent },
-                ]}
-              />
+              <MembersSyncDot />
               <Text style={[styles.liveMembersTitle, { color: theme.text }]}>
                 Thành viên lớp đã đăng ký
               </Text>
@@ -522,9 +554,9 @@ export default function DashboardScreen() {
         </Card>
       </FadeIn>
 
-      {/* Live Class Photo & File Upload Hub — replaces historical showcase, Overview tab only */}
+      {/* Single Large Timetable Photo Board — Overview tab */}
       <FadeIn index={1}>
-        <SectionErrorBoundary compact title={'Kho ảnh & Tệp gần đây'}>
+        <SectionErrorBoundary compact title={'Bảng Thời Khóa Biểu'}>
           <LiveRecentPhotosStrip />
         </SectionErrorBoundary>
       </FadeIn>

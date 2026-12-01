@@ -4,6 +4,9 @@
  * Dual-purpose timer:
  * - Teachers can project 5'/15' countdowns for quizzes & group discussions
  * - Students can run 25'/45' deep-focus Pomodoro study sessions with daily goal tracking
+ *
+ * The 1-second countdown tick is isolated inside `FocusTimerDial` using wall-clock
+ * timestamps so background tab throttling never drifts and parent UI stays idle.
  */
 
 import Ionicons from '@expo/vector-icons/Ionicons';
@@ -11,7 +14,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, Defs, LinearGradient as SvgGradient, Stop } from 'react-native-svg';
 
@@ -68,6 +71,180 @@ function formatClock(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+const RING_SIZE = 236;
+const RING_STROKE = 13;
+const RING_RADIUS = (RING_SIZE - RING_STROKE) / 2;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+const FocusTimerDial = memo(function FocusTimerDial({
+  preset,
+  onComplete,
+}: {
+  preset: FocusPreset;
+  onComplete: (completedMinutes: number, presetLabel: string) => void;
+}) {
+  const theme = useTheme();
+  const gradient = useBrandGradient();
+  const [totalSec, setTotalSec] = useState(preset.minutes * 60);
+  const [secondsLeft, setSecondsLeft] = useState(preset.minutes * 60);
+  const [running, setRunning] = useState(false);
+
+  const endTimeMsRef = useRef<number | null>(null);
+  const totalSecRef = useRef(totalSec);
+  const secondsLeftRef = useRef(secondsLeft);
+  const onCompleteRef = useRef(onComplete);
+
+  useEffect(() => {
+    totalSecRef.current = totalSec;
+  }, [totalSec]);
+
+  useEffect(() => {
+    secondsLeftRef.current = secondsLeft;
+  }, [secondsLeft]);
+
+  useEffect(() => {
+    onCompleteRef.current = onComplete;
+  }, [onComplete]);
+
+  // Drift-free wall-clock countdown tick
+  useEffect(() => {
+    if (!running) {
+      endTimeMsRef.current = null;
+      return;
+    }
+    if (endTimeMsRef.current === null) {
+      endTimeMsRef.current = Date.now() + secondsLeftRef.current * 1000;
+    }
+
+    const syncTick = () => {
+      if (endTimeMsRef.current === null) return;
+      const remaining = Math.max(0, Math.ceil((endTimeMsRef.current - Date.now()) / 1000));
+      setSecondsLeft((prev) => (prev === remaining ? prev : remaining));
+      if (remaining <= 0) {
+        endTimeMsRef.current = null;
+        setRunning(false);
+        const completedMin = Math.max(1, Math.round(totalSecRef.current / 60));
+        onCompleteRef.current(completedMin, preset.label);
+      }
+    };
+
+    const timer = setInterval(syncTick, 500);
+    return () => clearInterval(timer);
+  }, [running, preset.label]);
+
+  const reset = useCallback(() => {
+    endTimeMsRef.current = null;
+    setRunning(false);
+    setSecondsLeft(totalSecRef.current);
+  }, []);
+
+  const addMinute = useCallback(() => {
+    setTotalSec((t) => t + 60);
+    setSecondsLeft((s) => s + 60);
+    if (endTimeMsRef.current !== null) {
+      endTimeMsRef.current += 60_000;
+    }
+  }, []);
+
+  const toggleRun = useCallback(() => {
+    if (Platform.OS !== 'web') {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    }
+    setRunning((wasRunning) => {
+      if (wasRunning) {
+        endTimeMsRef.current = null;
+        return false;
+      }
+      const startFrom = secondsLeftRef.current === 0 ? totalSecRef.current : secondsLeftRef.current;
+      if (secondsLeftRef.current === 0) {
+        setSecondsLeft(totalSecRef.current);
+      }
+      endTimeMsRef.current = Date.now() + startFrom * 1000;
+      return true;
+    });
+  }, []);
+
+  const progress = totalSec === 0 ? 0 : (totalSec - secondsLeft) / totalSec;
+  const dashOffset = RING_CIRCUMFERENCE * (1 - Math.min(1, Math.max(0, progress)));
+
+  return (
+    <Card style={styles.dialCard}>
+      <Badge
+        label={running ? 'Đang tập trung...' : secondsLeft === 0 ? 'Đã hoàn thành 🎉' : preset.subtitle}
+        color={running ? 'success' : 'accentText'}
+        soft={running ? 'successSoft' : 'accentSoft'}
+        icon={running ? 'radio-button-on' : preset.icon}
+      />
+
+      <View style={styles.ringWrap}>
+        <Svg width={RING_SIZE} height={RING_SIZE}>
+          <Defs>
+            <SvgGradient id="focusRingGrad" x1="0" y1="0" x2="1" y2="1">
+              <Stop offset="0%" stopColor={gradient[0]} />
+              <Stop offset="100%" stopColor={gradient[1]} />
+            </SvgGradient>
+          </Defs>
+          <Circle
+            cx={RING_SIZE / 2}
+            cy={RING_SIZE / 2}
+            r={RING_RADIUS}
+            stroke={theme.backgroundElement}
+            strokeWidth={RING_STROKE}
+            fill="none"
+          />
+          <Circle
+            cx={RING_SIZE / 2}
+            cy={RING_SIZE / 2}
+            r={RING_RADIUS}
+            stroke="url(#focusRingGrad)"
+            strokeWidth={RING_STROKE}
+            strokeLinecap="round"
+            strokeDasharray={`${RING_CIRCUMFERENCE} ${RING_CIRCUMFERENCE}`}
+            strokeDashoffset={dashOffset}
+            fill="none"
+            transform={`rotate(-90 ${RING_SIZE / 2} ${RING_SIZE / 2})`}
+          />
+        </Svg>
+        <View style={styles.ringCenter}>
+          <Text style={[styles.clockDigits, { color: theme.text }]}>
+            {formatClock(secondsLeft)}
+          </Text>
+          <Text style={[styles.clockLabel, { color: theme.textMuted }]}>{preset.label}</Text>
+        </View>
+      </View>
+
+      <View style={styles.controls}>
+        <Pressable
+          onPress={reset}
+          style={({ pressed }) => [
+            styles.secBtn,
+            { backgroundColor: theme.backgroundElement },
+            pressed && styles.pressed,
+          ]}>
+          <Ionicons name="refresh" size={20} color={theme.textSecondary} />
+        </Pressable>
+
+        <Button
+          label={running ? 'Tạm dừng' : secondsLeft === 0 ? 'Bắt đầu lại' : 'Bắt đầu tập trung'}
+          icon={running ? 'pause' : 'play'}
+          style={styles.flex}
+          onPress={toggleRun}
+        />
+
+        <Pressable
+          onPress={addMinute}
+          style={({ pressed }) => [
+            styles.secBtn,
+            { backgroundColor: theme.accentSoft },
+            pressed && styles.pressed,
+          ]}>
+          <Text style={{ color: theme.accentText, fontSize: 12, fontWeight: '900' }}>+1p</Text>
+        </Pressable>
+      </View>
+    </Card>
+  );
+});
+
 export default function FocusScreen() {
   const { accountScopeKey } = useAuth();
   const { classInfo, schedule } = useClassStore();
@@ -78,9 +255,6 @@ export default function FocusScreen() {
 
   const focusKey = `${FOCUS_STORAGE_PREFIX}${accountScopeKey}`;
   const [preset, setPreset] = useState<FocusPreset>(PRESETS[3]);
-  const [totalSec, setTotalSec] = useState(PRESETS[3].minutes * 60);
-  const [secondsLeft, setSecondsLeft] = useState(PRESETS[3].minutes * 60);
-  const [running, setRunning] = useState(false);
   const [quoteIdx, setQuoteIdx] = useState(0);
   const [stats, setStats] = useState<FocusStats>({ date: todayIso(), sessions: 0, minutes: 0 });
 
@@ -109,61 +283,30 @@ export default function FocusScreen() {
     };
   }, [focusKey]);
 
-  // Countdown tick
-  useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          setRunning(false);
-          if (Platform.OS !== 'web') {
-            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-          }
-          const completedMin = Math.max(1, Math.round(totalSec / 60));
-          setStats((s) => {
-            const next: FocusStats = {
-              date: todayIso(),
-              sessions: s.sessions + 1,
-              minutes: s.minutes + completedMin,
-            };
-            AsyncStorage.setItem(focusKey, JSON.stringify(next)).catch(() => {});
-            return next;
-          });
-          recordMissionProgress('focus_session', 1);
-          showToast(`Hoàn thành phiên ${preset.label}! Hoàn thành nhiệm vụ Tập trung 🎉`);
-          return 0;
-        }
-        return prev - 1;
+  const handleSessionComplete = useCallback(
+    (completedMin: number, presetLabel: string) => {
+      if (Platform.OS !== 'web') {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      }
+      setStats((s) => {
+        const next: FocusStats = {
+          date: todayIso(),
+          sessions: s.sessions + 1,
+          minutes: s.minutes + completedMin,
+        };
+        AsyncStorage.setItem(focusKey, JSON.stringify(next)).catch(() => {});
+        return next;
       });
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [running, totalSec, preset.label, showToast, recordMissionProgress, focusKey]);
+      recordMissionProgress('focus_session', 1);
+      showToast(`Hoàn thành phiên ${presetLabel}! Hoàn thành nhiệm vụ Tập trung 🎉`);
+    },
+    [focusKey, recordMissionProgress, showToast],
+  );
 
-  const selectPreset = (item: FocusPreset) => {
-    setRunning(false);
+  const selectPreset = useCallback((item: FocusPreset) => {
     setPreset(item);
-    setTotalSec(item.minutes * 60);
-    setSecondsLeft(item.minutes * 60);
     setQuoteIdx((idx) => (idx + 1) % QUOTES.length);
-  };
-
-  const reset = () => {
-    setRunning(false);
-    setSecondsLeft(totalSec);
-  };
-
-  const addMinute = () => {
-    setTotalSec((t) => t + 60);
-    setSecondsLeft((s) => s + 60);
-  };
-
-  const progress = totalSec === 0 ? 0 : (totalSec - secondsLeft) / totalSec;
-  const ringSize = 236;
-  const stroke = 13;
-  const radius = (ringSize - stroke) / 2;
-  const circumference = 2 * Math.PI * radius;
-  const dashOffset = circumference * (1 - Math.min(1, Math.max(0, progress)));
+  }, []);
 
   const dailyGoalMin = 90;
   const dailyPct = Math.min(100, Math.round((stats.minutes / dailyGoalMin) * 100));
@@ -225,86 +368,9 @@ export default function FocusScreen() {
         </ScrollView>
       </FadeIn>
 
-      {/* Main Countdown Dial */}
+      {/* Isolated Countdown Dial (1s tick stays inside this component; key resets on preset switch) */}
       <FadeIn index={2}>
-        <Card style={styles.dialCard}>
-          <Badge
-            label={running ? 'Đang tập trung...' : secondsLeft === 0 ? 'Đã hoàn thành 🎉' : preset.subtitle}
-            color={running ? 'success' : 'accentText'}
-            soft={running ? 'successSoft' : 'accentSoft'}
-            icon={running ? 'radio-button-on' : preset.icon}
-          />
-
-          <View style={styles.ringWrap}>
-            <Svg width={ringSize} height={ringSize}>
-              <Defs>
-                <SvgGradient id="focusRingGrad" x1="0" y1="0" x2="1" y2="1">
-                  <Stop offset="0%" stopColor={gradient[0]} />
-                  <Stop offset="100%" stopColor={gradient[1]} />
-                </SvgGradient>
-              </Defs>
-              <Circle
-                cx={ringSize / 2}
-                cy={ringSize / 2}
-                r={radius}
-                stroke={theme.backgroundElement}
-                strokeWidth={stroke}
-                fill="none"
-              />
-              <Circle
-                cx={ringSize / 2}
-                cy={ringSize / 2}
-                r={radius}
-                stroke="url(#focusRingGrad)"
-                strokeWidth={stroke}
-                strokeLinecap="round"
-                strokeDasharray={`${circumference} ${circumference}`}
-                strokeDashoffset={dashOffset}
-                fill="none"
-                transform={`rotate(-90 ${ringSize / 2} ${ringSize / 2})`}
-              />
-            </Svg>
-            <View style={styles.ringCenter}>
-              <Text style={[styles.clockDigits, { color: theme.text }]}>
-                {formatClock(secondsLeft)}
-              </Text>
-              <Text style={[styles.clockLabel, { color: theme.textMuted }]}>{preset.label}</Text>
-            </View>
-          </View>
-
-          <View style={styles.controls}>
-            <Pressable
-              onPress={reset}
-              style={({ pressed }) => [
-                styles.secBtn,
-                { backgroundColor: theme.backgroundElement },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons name="refresh" size={20} color={theme.textSecondary} />
-            </Pressable>
-
-            <Button
-              label={running ? 'Tạm dừng' : secondsLeft === 0 ? 'Bắt đầu lại' : 'Bắt đầu tập trung'}
-              icon={running ? 'pause' : 'play'}
-              style={styles.flex}
-              onPress={() => {
-                if (Platform.OS !== 'web') Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-                if (secondsLeft === 0) setSecondsLeft(totalSec);
-                setRunning((v) => !v);
-              }}
-            />
-
-            <Pressable
-              onPress={addMinute}
-              style={({ pressed }) => [
-                styles.secBtn,
-                { backgroundColor: theme.accentSoft },
-                pressed && styles.pressed,
-              ]}>
-              <Text style={{ color: theme.accentText, fontSize: 12, fontWeight: '900' }}>+1p</Text>
-            </Pressable>
-          </View>
-        </Card>
+        <FocusTimerDial key={preset.id} preset={preset} onComplete={handleSessionComplete} />
       </FadeIn>
 
       {/* Daily Progress */}

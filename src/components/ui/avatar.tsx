@@ -1,10 +1,13 @@
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
+import { memo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
 import { AVATAR_FRAME_LIST, type AvatarFrame } from '@/constants/decor-meta';
 import { useIsDark } from '@/hooks/use-theme';
 import { avatarPalette, initialsOf } from '@/lib/utils';
+
+const AVATAR_FRAME_MAP = new Map(AVATAR_FRAME_LIST.map((f) => [f.key, f]));
 
 type AvatarProps = {
   name: string;
@@ -18,7 +21,13 @@ type AvatarProps = {
 };
 
 /** Circle with the student's initials on a stable gradient background (or profile photo). */
-export function Avatar({ name, size = 44, ring = false, imageUrl, frame = 'none' }: AvatarProps) {
+export const Avatar = memo(function Avatar({
+  name,
+  size = 44,
+  ring = false,
+  imageUrl,
+  frame = 'none',
+}: AvatarProps) {
   const palette = avatarPalette(name);
   const dark = useIsDark();
   const colors = dark ? palette.darkGradient : palette.gradient;
@@ -58,7 +67,7 @@ export function Avatar({ name, size = 44, ring = false, imageUrl, frame = 'none'
 
   if (!frame || frame === 'none') return core;
 
-  const meta = AVATAR_FRAME_LIST.find((f) => f.key === frame);
+  const meta = AVATAR_FRAME_MAP.get(frame);
   if (!meta) return core;
 
   const pad = Math.max(3, Math.round(size / 15));
@@ -98,7 +107,7 @@ export function Avatar({ name, size = 44, ring = false, imageUrl, frame = 'none'
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   circle: {
