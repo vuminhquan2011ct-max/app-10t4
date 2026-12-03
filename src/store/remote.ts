@@ -1460,11 +1460,13 @@ export async function fetchClassStateUpdatedAtRemote(): Promise<string | null> {
 }
 
 /** Pull the shared `class10t4` state directly from `public.class_state`. */
-export async function fetchClassStateRemote(): Promise<{
+export async function fetchClassStateRemote(options?: {
+  bypassCache?: boolean;
+}): Promise<{
   state: PersistedState;
   updatedAt: string;
 } | null> {
-  const raw = await fetchClassStateRaw();
+  const raw = await fetchClassStateRaw(options);
   if (!raw) return null;
   return { state: raw.state, updatedAt: raw.updatedAt };
 }

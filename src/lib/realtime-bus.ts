@@ -37,14 +37,14 @@ export type LiveBroadcastEvent =
     }
   | { type: 'photo-added'; item: Record<string, unknown>; senderId: string }
   | { type: 'photo-deleted'; id: string; driveFileId?: string; senderId: string }
-  | { type: 'accounts-reset'; resetAt: string; senderId: string };
+  | { type: 'accounts-reset'; resetAt?: string; senderId: string };
 
 export type LiveBroadcastPayload =
   | { type: 'state-updated'; updatedAt: string; reason?: string }
   | { type: 'member-registered'; kind: 'student' | 'teacher'; id: string; name: string }
   | { type: 'photo-added'; item: Record<string, unknown> }
   | { type: 'photo-deleted'; id: string; driveFileId?: string }
-  | { type: 'accounts-reset'; resetAt: string };
+  | { type: 'accounts-reset'; resetAt?: string };
 
 export type SubscribeLiveBroadcastOptions = {
   /**
@@ -95,6 +95,7 @@ let cloudSubscriberCount = 0;
 
 let supaChannel: RealtimeChannel | null = null;
 let supaStatus: 'idle' | 'subscribing' | 'subscribed' = 'idle';
+let channelConnectSeq = 0;
 let reconnectAttempt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let idleTeardownTimer: ReturnType<typeof setTimeout> | null = null;
@@ -180,7 +181,7 @@ function isValidLiveEvent(value: unknown): value is LiveBroadcastEvent {
         (candidate.driveFileId === undefined || typeof candidate.driveFileId === 'string')
       );
     case 'accounts-reset':
-      return typeof candidate.resetAt === 'string' && candidate.resetAt.length > 0;
+      return candidate.resetAt === undefined || typeof candidate.resetAt === 'string';
     default:
       return false;
   }
@@ -467,6 +468,7 @@ function teardownLifecycleHooks(): void {
 }
 
 function teardownSupabaseChannel(): void {
+  channelConnectSeq += 1;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -711,46 +713,70 @@ function ensureSupabaseChannel(): void {
     clearTimeout(idleTeardownTimer);
     idleTeardownTimer = null;
   }
-  if (supaChannel && (supaStatus === 'subscribing' || supaStatus === 'subscribed')) {
+  if (supaStatus === 'subscribing' || supaStatus === 'subscribed') {
     return;
   }
 
   ensureLifecycleHooks();
   supaStatus = 'subscribing';
+  const connectSeq = ++channelConnectSeq;
 
-  const channel = supabase.channel(SUPABASE_CHANNEL_NAME, {
-    config: {
-      broadcast: { self: false, ack: false },
-    },
-  });
+  const openChannel = () => {
+    if (connectSeq !== channelConnectSeq) return;
+    if (!shouldKeepCloudRealtimeOpen() && pendingQueue.length === 0) {
+      supaStatus = 'idle';
+      return;
+    }
 
-  // Assign before `.subscribe(...)` so synchronous status callbacks match `supaChannel === channel`.
-  supaChannel = channel;
-
-  channel
-    .on('broadcast', { event: SUPABASE_EVENT_NAME }, (message: { payload?: unknown }) => {
-      const payload = message?.payload;
-      if (!isValidLiveEvent(payload)) return;
-      if (payload.senderId === CLIENT_ID) return;
-      dispatchToListeners(payload);
-      // Leader relays incoming cloud broadcast to follower browser tabs at zero extra WS cost.
-      if (isWebBrowserWithBroadcast() && isTabLeader) {
-        postRawToTabChannel(payload);
-      }
-    })
-    .subscribe((status) => {
-      // Ignore callbacks from stale channels already replaced.
-      if (supaChannel !== channel) return;
-
-      if (status === 'SUBSCRIBED') {
-        supaStatus = 'subscribed';
-        reconnectAttempt = 0;
-        flushPendingQueue();
-      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-        teardownSupabaseChannel();
-        scheduleReconnect();
-      }
+    const channel = supabase.channel(SUPABASE_CHANNEL_NAME, {
+      config: {
+        private: true,
+        broadcast: { self: false, ack: false },
+      },
     });
+
+    // Assign before `.subscribe(...)` so synchronous status callbacks match `supaChannel === channel`.
+    supaChannel = channel;
+
+    channel
+      .on('broadcast', { event: SUPABASE_EVENT_NAME }, (message: { payload?: unknown }) => {
+        const payload = message?.payload;
+        if (!isValidLiveEvent(payload)) return;
+        if (payload.senderId === CLIENT_ID) return;
+        dispatchToListeners(payload);
+        // Leader relays incoming cloud broadcast to follower browser tabs at zero extra WS cost.
+        if (isWebBrowserWithBroadcast() && isTabLeader) {
+          postRawToTabChannel(payload);
+        }
+      })
+      .subscribe((status) => {
+        // Ignore callbacks from stale channels already replaced.
+        if (supaChannel !== channel) return;
+
+        if (status === 'SUBSCRIBED') {
+          supaStatus = 'subscribed';
+          reconnectAttempt = 0;
+          flushPendingQueue();
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          teardownSupabaseChannel();
+          scheduleReconnect();
+        }
+      });
+  };
+
+  // Sync the authenticated user's JWT into Realtime BEFORE joining a `private: true` channel
+  // so `realtime.messages` RLS (`public.app_is_member()`) evaluates against `auth.uid()`.
+  const setAuthResult =
+    typeof supabase.realtime?.setAuth === 'function' ? supabase.realtime.setAuth() : undefined;
+  if (setAuthResult && typeof (setAuthResult as PromiseLike<unknown>).then === 'function') {
+    void Promise.resolve(setAuthResult)
+      .catch(() => {})
+      .finally(() => {
+        openChannel();
+      });
+  } else {
+    openChannel();
+  }
 }
 
 /**

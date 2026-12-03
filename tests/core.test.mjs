@@ -1436,3 +1436,106 @@ describe('Shield v2 AI-Bot Detection, Rate Limiter & Client Lockout', () => {
     assert.match(vercelCfg, /noai/);
   });
 });
+
+/* ---------- 12. Accounts-Reset Spoofing Hardening & Private Realtime Channel ---------- */
+
+describe('Accounts-reset spoofing defense & private Realtime channel authorization', () => {
+  it('never trusts broadcast event.resetAt in use-remote-sync.ts or auth-store.tsx', () => {
+    const syncSrc = fs.readFileSync(path.join(SRC_DIR, 'store', 'use-remote-sync.ts'), 'utf8');
+    const authSrc = fs.readFileSync(path.join(SRC_DIR, 'store', 'auth-store.tsx'), 'utf8');
+
+    // use-remote-sync.ts must NOT read event.resetAt on broadcast and must pull authoritative class_state
+    const syncResetBranch = syncSrc.match(
+      /if\s*\(\s*event\.type\s*===\s*'accounts-reset'\s*\)\s*\{([\s\S]*?)\n\s{8}\}/,
+    );
+    assert.ok(syncResetBranch, 'use-remote-sync.ts must handle accounts-reset broadcast');
+    const syncResetCode = syncResetBranch[1].replace(/\/\/.*$/gm, '');
+    assert.equal(
+      /event\.resetAt/.test(syncResetCode),
+      false,
+      'use-remote-sync.ts must NEVER trust or reference broadcast event.resetAt in code',
+    );
+    assert.equal(
+      /onAccountsResetRef/.test(syncResetCode),
+      false,
+      'use-remote-sync.ts must NOT trigger onAccountsReset directly from broadcast event',
+    );
+    assert.match(
+      syncResetCode,
+      /scheduleCoalescedPull\(/,
+      'use-remote-sync.ts must trigger a DB pull of class_state on accounts-reset',
+    );
+
+    // auth-store.tsx must NOT read event.resetAt and must fetch authoritative class_state from DB
+    const authLiveIdx = authSrc.indexOf("if (event.type === 'accounts-reset')");
+    assert.ok(authLiveIdx >= 0, 'auth-store.tsx must handle accounts-reset broadcast');
+    const authResetSlice = authSrc.slice(Math.max(0, authLiveIdx - 1200), authLiveIdx + 400);
+    assert.equal(
+      /applyAccountsResetIfNeeded\s*\(\s*event\.resetAt/.test(authSrc),
+      false,
+      'auth-store.tsx must NEVER pass broadcast event.resetAt directly into applyAccountsResetIfNeeded',
+    );
+    assert.match(
+      authResetSlice,
+      /fetchClassStateRemote\s*\(\s*\{\s*bypassCache:\s*true\s*\}\s*\)/,
+      'auth-store.tsx must fetch fresh class_state from DB on accounts-reset',
+    );
+    assert.match(
+      authResetSlice,
+      /remote\?\.state\?\.accountsResetAt/,
+      'auth-store.tsx must read authoritative accountsResetAt from fetched class_state',
+    );
+  });
+
+  it('enforces targetMs <= Date.now() + 5 * 60_000 in applyAccountsResetInternal', () => {
+    const authSrc = fs.readFileSync(path.join(SRC_DIR, 'store', 'auth-store.tsx'), 'utf8');
+    assert.match(
+      authSrc,
+      /const\s+MAX_ACCOUNTS_RESET_FUTURE_SKEW_MS\s*=\s*5\s*\*\s*60_000/,
+      'auth-store.tsx must define 5-minute future clock-skew cap (5 * 60_000)',
+    );
+    const fnIdx = authSrc.indexOf('const applyAccountsResetInternal = useCallback(');
+    assert.ok(fnIdx >= 0, 'applyAccountsResetInternal must exist');
+    const fnHead = authSrc.slice(fnIdx, fnIdx + 600);
+    assert.match(
+      fnHead,
+      /targetMs\s*>\s*Date\.now\(\)\s*\+\s*MAX_ACCOUNTS_RESET_FUTURE_SKEW_MS/,
+      'applyAccountsResetInternal must reject timestamps beyond Date.now() + 5 * 60_000',
+    );
+  });
+
+  it('configures private: true on Realtime broadcast channel and secures realtime.messages for app_is_member()', () => {
+    const busSrc = fs.readFileSync(path.join(SRC_DIR, 'lib', 'realtime-bus.ts'), 'utf8');
+    const channelIdx = busSrc.indexOf('supabase.channel(SUPABASE_CHANNEL_NAME');
+    assert.ok(channelIdx >= 0, 'realtime-bus.ts must open SUPABASE_CHANNEL_NAME channel');
+    const channelConfigSlice = busSrc.slice(channelIdx, channelIdx + 220);
+    assert.match(
+      channelConfigSlice,
+      /private:\s*true/,
+      'realtime-bus.ts must set config.private = true on the broadcast channel',
+    );
+    assert.match(
+      busSrc,
+      /supabase\.realtime\?\.setAuth/,
+      'realtime-bus.ts must sync Realtime auth token before subscribing to private channel',
+    );
+
+    const sqlPath = path.join(
+      ROOT_DIR,
+      'supabase',
+      'migrations',
+      '20261201_accounts_reset_private_realtime.sql',
+    );
+    assert.ok(fs.existsSync(sqlPath), '20261201_accounts_reset_private_realtime.sql must exist');
+    const sql = fs.readFileSync(sqlPath, 'utf8');
+    const sqlNoComments = sql.replace(/--.*$/gm, '');
+    assert.match(sqlNoComments, /on\s+realtime\.messages[\s\S]*?for\s+select[\s\S]*?public\.app_is_member\(\)/i);
+    assert.match(sqlNoComments, /on\s+realtime\.messages[\s\S]*?for\s+insert[\s\S]*?public\.app_is_member\(\)/i);
+    assert.match(sqlNoComments, /realtime\.topic\(\)\s*=\s*'class10t4-live-v1'/i);
+    assert.equal(
+      /alter\s+table\s+realtime\.messages/i.test(sqlNoComments),
+      false,
+      'migration must NOT run ALTER TABLE realtime.messages (table ownership error)',
+    );
+  });
+});

@@ -1180,7 +1180,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
   const handleAccountsReset = useCallback(
     (resetAt: string) => {
       const nextMs = parseResetIsoMs(resetAt);
-      if (nextMs > 0) {
+      if (nextMs > 0 && nextMs <= Date.now() + 5 * 60_000) {
         mutate((prev) => {
           const prevMs = parseResetIsoMs(prev.accountsResetAt);
           if (nextMs <= prevMs) return prev;

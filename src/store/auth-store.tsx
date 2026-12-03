@@ -114,6 +114,7 @@ import { CLEAR_STUDENTS_MIGRATION_KEY, STORAGE_KEY, parseState } from './persist
 import {
   ACCOUNTS_RESET_EPOCH,
   fetchAuthRegistryRemote,
+  fetchClassStateRemote,
   resetAllAccountsRemote,
 } from './remote';
 
@@ -127,6 +128,7 @@ const NEW_ACCOUNT_WELCOME_PENDING_KEY = 'class10t4:new-account-welcome-pending:v
 const PENDING_OAUTH_LINK_KEY = 'class10t4:pending-oauth-link:v1';
 const APPLIED_ACCOUNTS_RESET_KEY = 'class10t4:applied-accounts-reset:v1';
 const PENDING_OAUTH_LINK_TTL_MS = 10 * 60 * 1000;
+const MAX_ACCOUNTS_RESET_FUTURE_SKEW_MS = 5 * 60_000;
 
 type StoredPassSession = {
   unlocked: boolean;
@@ -563,7 +565,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       options?: { preserveSupabaseSession?: boolean },
     ): Promise<boolean> => {
       const targetMs = Date.parse(targetResetAt);
-      if (!Number.isFinite(targetMs) || targetMs <= 0) return false;
+      if (
+        !Number.isFinite(targetMs) ||
+        targetMs <= 0 ||
+        targetMs > Date.now() + MAX_ACCOUNTS_RESET_FUTURE_SKEW_MS
+      ) {
+        return false;
+      }
       const preserveSupabaseSession = Boolean(options?.preserveSupabaseSession);
 
       const run = async (): Promise<boolean> => {
@@ -1366,10 +1374,42 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!unlocked) return;
 
+    let active = true;
+    let resetVerifyInFlight = false;
+    let resetVerifyQueued = false;
+
+    const verifyAccountsResetFromDb = () => {
+      if (!active || !isSupabaseConfigured) return;
+      if (resetVerifyInFlight) {
+        resetVerifyQueued = true;
+        return;
+      }
+      resetVerifyInFlight = true;
+      void fetchClassStateRemote({ bypassCache: true })
+        .then((remote) => {
+          if (!active) return;
+          const dbResetAt = remote?.state?.accountsResetAt ?? null;
+          if (dbResetAt) {
+            return applyAccountsResetIfNeeded(dbResetAt);
+          }
+          return undefined;
+        })
+        .catch((err) => reportNonFatal('auth-store', err, 'verify-accounts-reset-remote'))
+        .finally(() => {
+          resetVerifyInFlight = false;
+          if (active && resetVerifyQueued) {
+            resetVerifyQueued = false;
+            verifyAccountsResetFromDb();
+          }
+        });
+    };
+
     const unsubLive = subscribeLiveBroadcast(
       (event) => {
-        if (event.type === 'accounts-reset' && event.resetAt) {
-          void applyAccountsResetIfNeeded(event.resetAt);
+        if (event.type === 'accounts-reset') {
+          // Never trust untrusted broadcast `event.resetAt`; pull authoritative `class_state`
+          // from DB and read `accountsResetAt` directly from Postgres.
+          verifyAccountsResetFromDb();
           return;
         }
         if (event.type === 'member-registered' || event.type === 'state-updated') {
@@ -1379,6 +1419,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             loadTeacherAccounts({ forceRemote: true }),
           ])
             .then(([sList, tList]) => {
+              if (!active) return;
               setStudentAccountCount(sList.length);
               setTeacherAccountCount(tList.length);
               setStudentAccountsVersion((v) => v + 1);
@@ -1391,6 +1432,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     );
 
     return () => {
+      active = false;
       unsubLive();
     };
   }, [unlocked, applyAccountsResetIfNeeded]);

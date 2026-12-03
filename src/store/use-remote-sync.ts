@@ -57,6 +57,7 @@ const POLL_DEGRADED_JITTER_MS = 6_000;
 const PUSH_DEBOUNCE_MS = 500;
 const FOREGROUND_COOLDOWN_MS = 3_000;
 const HIDDEN_CHANNEL_DORMANCY_MS = 30_000;
+const MAX_ACCOUNTS_RESET_FUTURE_SKEW_MS = 5 * 60_000;
 const TAB_SYNC_TOPIC = 'class-state-sync';
 
 function parseIsoMs(iso?: string | null): number {
@@ -247,12 +248,15 @@ export function useRemoteSync(options: {
       lastRemoteUpdatedAtRef.current = remote.updatedAt;
       const wasResetSuppressed = suppressPushUntilPullRef.current;
       const remoteResetAt = remote.state.accountsResetAt ?? null;
+      const remoteResetMs = parseIsoMs(remoteResetAt);
       const knownResetMs = Math.max(
         parseIsoMs(lastSeenResetAtRef.current),
         parseIsoMs(current.accountsResetAt),
       );
       const hasNewerRemoteReset = Boolean(
-        remoteResetAt && parseIsoMs(remoteResetAt) > knownResetMs,
+        remoteResetAt &&
+          remoteResetMs > knownResetMs &&
+          remoteResetMs <= Date.now() + MAX_ACCOUNTS_RESET_FUTURE_SKEW_MS,
       );
 
       const merged = mergeClassStates(remote.state, current, { prefer: 'remote' });
@@ -397,11 +401,16 @@ export function useRemoteSync(options: {
             const latestLocalSig = sharedSyncSignature(latestLocal);
 
             const pushedResetAt = res.state.accountsResetAt ?? null;
+            const pushedResetMs = parseIsoMs(pushedResetAt);
             const knownResetMs = Math.max(
               parseIsoMs(lastSeenResetAtRef.current),
               parseIsoMs(latestLocal.accountsResetAt),
             );
-            if (pushedResetAt && parseIsoMs(pushedResetAt) > knownResetMs) {
+            if (
+              pushedResetAt &&
+              pushedResetMs > knownResetMs &&
+              pushedResetMs <= Date.now() + MAX_ACCOUNTS_RESET_FUTURE_SKEW_MS
+            ) {
               if (pushTimerRef.current) {
                 clearTimeout(pushTimerRef.current);
                 pushTimerRef.current = null;
@@ -530,7 +539,7 @@ export function useRemoteSync(options: {
               }
             }
 
-            const remote = await fetchClassStateRemote();
+            const remote = await fetchClassStateRemote({ bypassCache: !runConditional });
             const current = stateRef.current;
 
             if (!remote) {
@@ -872,24 +881,9 @@ export function useRemoteSync(options: {
     const unsubBroadcast = subscribeLiveBroadcast(
       (event) => {
         if (event.type === 'accounts-reset') {
-          const incomingMs = parseIsoMs(event.resetAt);
-          const seenMs = Math.max(
-            parseIsoMs(lastSeenResetAtRef.current),
-            parseIsoMs(stateRef.current.accountsResetAt),
-          );
-          if (incomingMs > seenMs) {
-            if (pushTimerRef.current) {
-              clearTimeout(pushTimerRef.current);
-              pushTimerRef.current = null;
-            }
-            clearRetryTimer();
-            flushQueuedRef.current = null;
-            setPendingPush(false);
-            suppressPushUntilPullRef.current = true;
-            applyingRemoteRef.current = true;
-            lastSeenResetAtRef.current = event.resetAt;
-            onAccountsResetRef.current?.(event.resetAt);
-          }
+          // Do NOT trust broadcast `event.resetAt`; treat the event strictly as a signal
+          // to pull authoritative `public.class_state` from DB (`applyRemoteSnapshot` reads
+          // the real `accountsResetAt` persisted in Postgres).
           if (isLeaderRef.current) {
             scheduleCoalescedPull({ minMs: 50, maxMs: 250, conditional: false });
           }
@@ -988,7 +982,6 @@ export function useRemoteSync(options: {
     clearRetryTimer,
     scheduleCoalescedPull,
     scheduleRetryPush,
-    setPendingPush,
   ]);
 
   // Coalesced debounced push for local mutations (strictly guarded by pull-first).
