@@ -1,22 +1,30 @@
 /**
- * Google Apps Script Web App — Cổng lưu trữ Google Drive `K8T4_app` + Google Sheets (Excel) cho Lớp 10T4.
+ * Google Apps Script Web App — Cổng lưu trữ Google Drive `K8T4_app` + Google Sheets (Excel)
+ * Phiên bản Shield v3 FORTRESS (Zero Direct Client Access · HMAC-SHA256 Signed Proxy Only).
  *
- * Tính năng:
- * - `action: 'upload'` (mặc định): Lưu tệp vào thư mục Google Drive `K8T4_app` (phân loại thư mục con),
- *   bật chia sẻ xem bằng liên kết và tự động ghi 1 dòng vào Google Sheet (nếu dự án gắn với Sheet).
- * - `action: 'delete'`: Đưa tệp vào Thùng rác trên Google Drive (`setTrashed(true)`) VÀ xoá sạch
- *   toàn bộ các dòng khớp `fileId` / `fileUrl` trên TẤT CẢ các trang tính (Sheet) của Google Sheet ("Excel").
+ * Bảo mật đa lớp:
+ * 1. Đọc bí mật từ `PropertiesService.getScriptProperties()` (`DRIVE_API_KEY`, `DRIVE_HMAC_SECRET`)
+ *    — KHÔNG lưu khóa cứng trong mã nguồn, TỪ CHỐI NGAY khóa cũ đã lộ (`K8T4_SUPER_SECRET_KEY_2026`).
+ * 2. Bắt buộc chữ ký **HMAC-SHA256** (`proxySignature`) từ Supabase Edge Function `drive-proxy`
+ *    kèm `proxyTimestampMs` (cửa sổ ±90 giây) và `proxyNonce` lưu trong `CacheService` (180s chống phát lại).
+ * 3. KHÔNG BAO GIỜ tin `actorRole` / `uploaderRole` từ người gọi trực tiếp: toàn bộ
+ *    `action | proxyTimestampMs | proxyNonce | actorUid | actorRole | category | target | contentSeal`
+ *    đều nằm trong chuỗi ký HMAC-SHA256 chỉ máy chủ `drive-proxy` mới tạo được sau khi đã qua
+ *    Shield v3 4D Quarantine + JWT + RBAC!
+ * 4. Kiểm tra Magic-Byte nhị phân (chặn EXE/ELF/Mach-O/Shell/HTML/SVG/PHP giả mạo ảnh),
+ *    khoá cứng `CONFIG.FOLDER_ID`, kiểm tra thư mục cha đệ quy khi xoá và chống Formula Injection.
  *
- * Cách cập nhật:
- * 1. Mở https://script.google.com -> dự án Apps Script gắn với thư mục `K8T4_app` (hoặc Google Sheet của bạn)
- * 2. Dán toàn bộ nội dung file này, điền `API_SECRET_KEY` khớp `EXPO_PUBLIC_DRIVE_API_KEY`
- *    (nếu Apps Script độc lập và muốn đồng bộ với 1 file Google Sheet cụ thể, điền thêm `SPREADSHEET_ID`)
- * 3. Bấm Deploy -> Manage deployments -> Edit -> New version -> Deploy
- *    (Execute as: Me | Who has access: Anyone)
+ * Cách cài đặt & xoay khóa mới (BẮT BUỘC sau khi đã lộ khóa cũ):
+ * 1. Mở https://script.google.com -> dự án Apps Script gắn với thư mục `K8T4_app`
+ * 2. Vào **Project Settings -> Script Properties -> Add script property**:
+ *    - `DRIVE_API_KEY`     = <chuỗi ngẫu nhiên >= 32 ký tự mới, khớp Supabase Secret `DRIVE_API_KEY`>
+ *    - `DRIVE_HMAC_SECRET` = <chuỗi ngẫu nhiên >= 32 ký tự mới, khớp Supabase Secret `DRIVE_HMAC_SECRET`>
+ * 3. Dán toàn bộ nội dung file này -> bấm **Deploy -> Manage deployments -> Edit -> New version -> Deploy**
+ *    *(Execute as: Me | Who has access: Anyone)* — đồng thời có thể tạo Deployment mới để đổi URL mới hoàn toàn!
  */
 
 const CONFIG = {
-  // ID thư mục K8T4_app trên Google Drive (khoá cứng phía server — bỏ qua mọi folderId từ client)
+  // ID thư mục K8T4_app trên Google Drive (khoá cứng phía server — bỏ qua mọi folderId từ request)
   FOLDER_ID: '1mjTLnW1ztWKD2PvKJ0aW8uowiLD5eR_D',
   FOLDER_NAME: 'K8T4_app',
   // Thư mục con riêng cho ảnh Thời khóa biểu chính thức (chỉ Ban cán sự / GVCN được ghi & xoá; cả lớp chỉ xem)
@@ -25,17 +33,23 @@ const CONFIG = {
   SPREADSHEET_ID: '',
   // Tên trang tính mặc định để ghi log upload (nếu chưa có sẽ tự dùng trang đầu tiên)
   LOG_SHEET_NAME: 'DanhSach_Anh_File',
-  // Khóa bảo mật khớp với EXPO_PUBLIC_DRIVE_API_KEY trong .env.local / Vercel / Netlify / Supabase Secrets
-  API_SECRET_KEY: 'THAY_BANG_EXPO_PUBLIC_DRIVE_API_KEY_CUA_BAN',
   // Bật chia sẻ "Bất kỳ ai có liên kết đều XEM được" (tuyệt đối KHÔNG cấp quyền chỉnh sửa)
   SHARE_ANYONE_VIEW: true,
-  // Giới hạn dung lượng tối đa cho mỗi tệp tải lên trực tiếp (25 MB)
+  // Giới hạn dung lượng tối đa cho mỗi tệp tải lên (25 MB)
   MAX_UPLOAD_BYTES: 25 * 1024 * 1024,
   // Độ sâu tối đa khi kiểm tra thư mục cha trên Google Drive (chống xoá tệp ngoài K8T4_app)
   MAX_PARENT_WALK_DEPTH: 6,
+  // Cửa sổ hợp lệ của chữ ký thời gian từ Supabase `drive-proxy` (±90 giây)
+  MAX_SIGNATURE_SKEW_MS: 90 * 1000,
+  // Thời gian ghi nhớ Nonce chống tấn công phát lại (180 giây)
+  NONCE_CACHE_TTL_SEC: 180,
 };
 
-const API_SECRET_PLACEHOLDER = 'THAY_BANG_EXPO_PUBLIC_DRIVE_API_KEY_CUA_BAN';
+const COMPROMISED_KEYS = {
+  K8T4_SUPER_SECRET_KEY_2026: true,
+  THAY_BANG_EXPO_PUBLIC_DRIVE_API_KEY_CUA_BAN: true,
+  'your-drive-secret-key': true,
+};
 
 const ALLOWED_TIMETABLE_IMAGE_EXTENSIONS = {
   jpg: true,
@@ -62,6 +76,8 @@ const ALLOWED_TIMETABLE_IMAGE_MIMES = {
 };
 
 const VALID_DRIVE_FILE_ID_REGEX = /^[A-Za-z0-9_-]{15,120}$/;
+const VALID_NONCE_REGEX = /^[0-9a-f]{16,64}$/i;
+const VALID_HEX64_REGEX = /^[0-9a-f]{64}$/i;
 
 const BLOCKED_EXTENSIONS = {
   html: true,
@@ -77,6 +93,7 @@ const BLOCKED_EXTENSIONS = {
   scr: true,
   vbs: true,
   ps1: true,
+  php: true,
 };
 
 const BLOCKED_MIME_TYPES = {
@@ -92,9 +109,50 @@ const BLOCKED_MIME_TYPES = {
   'application/x-sh': true,
   'application/x-bat': true,
   'application/x-powershell': true,
+  'application/x-httpd-php': true,
 };
 
 const FORMULA_INJECTION_REGEX = /^[\s]*[=+\-@\t\r]/;
+
+function gasBytesToHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    let b = bytes[i];
+    if (b < 0) b += 256;
+    const h = b.toString(16);
+    out += h.length === 1 ? '0' + h : h;
+  }
+  return out;
+}
+
+function sha256HexGas(text) {
+  const digest = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    String(text || ''),
+    Utilities.Charset.UTF_8,
+  );
+  return gasBytesToHex(digest);
+}
+
+function hmacSha256HexGas(secret, payload) {
+  const sig = Utilities.computeHmacSha256Signature(
+    String(payload || ''),
+    String(secret || ''),
+    Utilities.Charset.UTF_8,
+  );
+  return gasBytesToHex(sig);
+}
+
+function getScriptSecrets() {
+  const props = PropertiesService.getScriptProperties();
+  const apiKey = String(props.getProperty('DRIVE_API_KEY') || '').trim();
+  const hmacSecret = String(props.getProperty('DRIVE_HMAC_SECRET') || '').trim() || apiKey;
+  return { apiKey: apiKey, hmacSecret: hmacSecret };
+}
+
+function isSecretUsable(secret) {
+  return Boolean(secret && secret.length >= 20 && !COMPROMISED_KEYS[secret]);
+}
 
 function sanitizeSheetCell(value) {
   if (value === null || value === undefined) return '';
@@ -134,6 +192,45 @@ function isBlockedUploadType(fileName, mimeType) {
   return false;
 }
 
+function verifyUploadedMagicBytes(bytes) {
+  if (!bytes || bytes.length < 2) return { safe: true };
+  const b0 = bytes[0] < 0 ? bytes[0] + 256 : bytes[0];
+  const b1 = bytes[1] < 0 ? bytes[1] + 256 : bytes[1];
+  const b2 = bytes.length > 2 ? (bytes[2] < 0 ? bytes[2] + 256 : bytes[2]) : 0;
+  const b3 = bytes.length > 3 ? (bytes[3] < 0 ? bytes[3] + 256 : bytes[3]) : 0;
+
+  if (b0 === 0x4d && b1 === 0x5a) return { safe: false, reason: 'disguised_pe_executable' };
+  if (b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46) {
+    return { safe: false, reason: 'disguised_elf_binary' };
+  }
+  if (
+    (b0 === 0xfe && b1 === 0xed && b2 === 0xfa && (b3 === 0xce || b3 === 0xcf)) ||
+    (b0 === 0xcf && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
+    (b0 === 0xce && b1 === 0xfa && b2 === 0xed && b3 === 0xfe)
+  ) {
+    return { safe: false, reason: 'disguised_macho_binary' };
+  }
+  if (b0 === 0x23 && b1 === 0x21) return { safe: false, reason: 'disguised_shell_script' };
+
+  const headLen = Math.min(bytes.length, 96);
+  let headStr = '';
+  for (let i = 0; i < headLen; i += 1) {
+    const ch = bytes[i] < 0 ? bytes[i] + 256 : bytes[i];
+    headStr += String.fromCharCode(ch);
+  }
+  const cleanHead = headStr.replace(/^\uFEFF/, '').trim().toLowerCase();
+  if (
+    cleanHead.indexOf('<!doctype html') === 0 ||
+    cleanHead.indexOf('<html') === 0 ||
+    cleanHead.indexOf('<script') === 0 ||
+    cleanHead.indexOf('<svg') === 0 ||
+    cleanHead.indexOf('<?php') === 0
+  ) {
+    return { safe: false, reason: 'disguised_html_svg_or_php' };
+  }
+  return { safe: true };
+}
+
 function isAllowedTimetableImage(fileName, mimeType) {
   const ext = extractFileExtension(fileName);
   const normalizedMime = String(mimeType || '')
@@ -167,16 +264,81 @@ function timingSafeEqualStrings(a, b) {
   return diff === 0;
 }
 
+function computeContentSealGas(rawBase64) {
+  const clean = String(rawBase64 || '').trim();
+  const head = clean.slice(0, 4096);
+  const tail = clean.length > 4096 ? clean.slice(clean.length - 4096) : clean;
+  return clean.length + ':' + sha256HexGas(head + '|' + tail);
+}
+
+/**
+ * Cryptographically verifies that the incoming request was signed by Supabase
+ * Edge Function `drive-proxy` (HMAC-SHA256 + ±90s timestamp + anti-replay nonce).
+ * Guarantees callers CANNOT call Apps Script directly and CANNOT forge `actorRole`.
+ */
+function verifySignedProxyEnvelope(data, action, secrets) {
+  const ts = Number(data.proxyTimestampMs);
+  const nonce = String(data.proxyNonce || '').trim().toLowerCase();
+  const sig = String(data.proxySignature || '').trim().toLowerCase();
+  const actorUid = String(data.actorUid || data.uploaderAuthUid || '').trim();
+  const actorRole = String(data.actorRole || data.uploaderRole || '').trim().toLowerCase();
+  const category = String(data.category || '').trim().toLowerCase();
+
+  if (!isFinite(ts) || Math.abs(Date.now() - ts) > CONFIG.MAX_SIGNATURE_SKEW_MS) {
+    return { ok: false, error: 'Chữ ký yêu cầu đã hết hạn hoặc lệch đồng hồ quá ±90 giây.' };
+  }
+  if (!VALID_NONCE_REGEX.test(nonce) || !VALID_HEX64_REGEX.test(sig) || !actorUid) {
+    return { ok: false, error: 'Thiếu chữ ký bảo mật HMAC-SHA256 từ cổng drive-proxy.' };
+  }
+
+  let target = '';
+  const parts = ['v3', action, String(ts), nonce, actorUid, actorRole, category];
+  if (action === 'upload') {
+    target = sanitizeFileName(data.fileName);
+    const actualSeal = computeContentSealGas(data.fileBase64);
+    parts.push(target, actualSeal);
+  } else if (action === 'delete') {
+    target = normalizeValidDriveFileId(data.fileId, data.fileUrl);
+    if (!target) {
+      return { ok: false, error: 'Thiếu hoặc mã Drive fileId không hợp lệ.' };
+    }
+    parts.push(target);
+  } else {
+    return { ok: false, error: 'Hành động không được hỗ trợ.' };
+  }
+
+  const expectedSig = hmacSha256HexGas(secrets.hmacSecret, parts.join('|'));
+  if (!timingSafeEqualStrings(sig, expectedSig)) {
+    return { ok: false, error: 'Chữ ký HMAC-SHA256 không hợp lệ (từ chối truy cập trực tiếp).' };
+  }
+
+  // Anti-replay Nonce check using ScriptCache (180s window > 2x ±90s skew)
+  try {
+    const cache = CacheService.getScriptCache();
+    const cacheKey = 'c10t4_nonce_' + nonce;
+    if (cache.get(cacheKey)) {
+      return { ok: false, error: 'Phát hiện phát lại yêu cầu cũ (Replay Attack bị chặn).' };
+    }
+    cache.put(cacheKey, '1', CONFIG.NONCE_CACHE_TTL_SEC);
+  } catch (err) {
+    // Non-fatal if cache service temporarily unavailable; timestamp skew still protects window
+  }
+
+  return {
+    ok: true,
+    verifiedActorUid: actorUid,
+    verifiedActorRole: actorRole,
+    verifiedCategory: category,
+    verifiedTarget: target,
+  };
+}
+
 function normalizeValidDriveFileId(rawFileId, rawFileUrl) {
   const direct = rawFileId ? String(rawFileId).trim() : '';
   const candidate = direct || extractDriveFileIdFromUrl(rawFileUrl);
   return VALID_DRIVE_FILE_ID_REGEX.test(candidate) ? candidate : '';
 }
 
-/**
- * Walk ancestor folders recursively (cycle-safe, bounded depth) to guarantee
- * a Drive file belongs strictly inside CONFIG.FOLDER_ID (`K8T4_app`).
- */
 function isFileInsideRootFolder(file, rootFolderId, maxDepth) {
   if (!file || !rootFolderId) return false;
   const limit = typeof maxDepth === 'number' && maxDepth > 0 ? maxDepth : 6;
@@ -246,10 +408,6 @@ function lockItemViewOnly(item) {
   }
 }
 
-/**
- * Chạy tay 1 lần trong Apps Script Editor để khoá chặt quyền chỉ-xem (VIEW-only)
- * cho thư mục gốc `K8T4_app` và thư mục con `ThoiKhoaBieu_Lop` (chống chỉnh sửa/xoá trực tiếp trên Drive).
- */
 function lockDriveFolderPermissions() {
   const rootFolder = DriveApp.getFolderById(CONFIG.FOLDER_ID);
   lockItemViewOnly(rootFolder);
@@ -297,19 +455,12 @@ function jsonResponse(obj) {
   );
 }
 
+/** Minimal health check — leaks ZERO folder IDs, versions, or internal config to scanners. */
 function doGet() {
   return jsonResponse({
     ok: true,
-    code: 200,
     status: 'online',
-    service: 'K8T4_app Drive & Excel Integration API',
-    version: '2026-12-01-timetable-lock',
-    folderName: CONFIG.FOLDER_NAME,
-    folderId: CONFIG.FOLDER_ID,
-    timetableFolder: CONFIG.TIMETABLE_SUBFOLDER_NAME,
-    timetableOfficerOnly: true,
-    supportsDelete: true,
-    timestamp: new Date().toISOString(),
+    authMode: 'hmac-sha256-proxy-only',
   });
 }
 
@@ -342,7 +493,7 @@ function resolveSpreadsheet() {
   }
 }
 
-function appendUploadRowToSheet(fileInfo, data) {
+function appendUploadRowToSheet(fileInfo, data, verifiedRole) {
   try {
     const ss = resolveSpreadsheet();
     if (!ss) return;
@@ -373,7 +524,7 @@ function appendUploadRowToSheet(fileInfo, data) {
       sanitizeSheetCell(fileInfo.mimeType || ''),
       typeof fileInfo.size === 'number' && isFinite(fileInfo.size) ? fileInfo.size : 0,
       sanitizeSheetCell(data.uploaderName || ''),
-      sanitizeSheetCell(data.uploaderRole || ''),
+      sanitizeSheetCell(verifiedRole || ''),
       sanitizeSheetCell(data.category || ''),
       sanitizeSheetCell(fileInfo.url || ''),
     ]);
@@ -405,11 +556,9 @@ function removeMatchingRowsFromSheets(fileId, fileUrl) {
   const ss = resolveSpreadsheet();
   if (!ss) return 0;
 
-  // Strictly require a valid Drive fileId — NEVER match arbitrary substring fileUrl (prevents full Sheet wipe).
   const targetId = normalizeValidDriveFileId(fileId, fileUrl);
   if (!targetId) return 0;
 
-  // Match exact fileId token (standalone cell or embedded Drive URL segment, never partial ID prefix).
   const exactIdTokenRegex = new RegExp('(?:^|[^A-Za-z0-9_-])' + targetId + '(?:$|[^A-Za-z0-9_-])');
 
   let removedCount = 0;
@@ -422,7 +571,6 @@ function removeMatchingRowsFromSheets(fileId, fileUrl) {
     if (lastRow <= 1 || lastCol <= 0) continue;
 
     const values = sheet.getRange(1, 1, lastRow, lastCol).getDisplayValues();
-    // Iterate bottom-to-top and stop at r >= 1 to protect Row 1 header.
     for (let r = values.length - 1; r >= 1; r -= 1) {
       const row = values[r];
       let matched = false;
@@ -448,22 +596,12 @@ function removeMatchingRowsFromSheets(fileId, fileUrl) {
   return removedCount;
 }
 
-function handleDelete(data) {
+function handleDelete(data, verified) {
   const fileUrl = data.fileUrl ? String(data.fileUrl).trim() : '';
-  const rawFileId = data.fileId ? String(data.fileId).trim() : '';
-  const fileId = normalizeValidDriveFileId(rawFileId, fileUrl);
-
-  if (!fileId) {
-    return jsonResponse({
-      ok: false,
-      status: 'error',
-      error: 'Invalid or missing Drive fileId',
-      message: 'Thiếu hoặc mã Drive fileId không hợp lệ.',
-    });
-  }
-
-  const deleteCategory = data.category ? String(data.category).trim().toLowerCase() : '';
-  const deleteActorRole = data.actorRole || data.uploaderRole || '';
+  const fileId = verified.verifiedTarget;
+  const deleteCategory = verified.verifiedCategory;
+  // Strictly use HMAC-verified role signed by Supabase `drive-proxy` (NEVER untrusted client role!)
+  const deleteActorRole = verified.verifiedActorRole;
 
   if (deleteCategory === 'timetable' && !isAuthorizedTimetableRole(deleteActorRole)) {
     return jsonResponse({
@@ -479,7 +617,6 @@ function handleDelete(data) {
   try {
     file = DriveApp.getFileById(fileId);
   } catch (err) {
-    // File may already be permanently deleted or inaccessible; still proceed to clean exact fileId Sheet rows.
     file = null;
   }
 
@@ -529,13 +666,14 @@ function handleDelete(data) {
   });
 }
 
-function handleUpload(data) {
+function handleUpload(data, verified) {
   if (!data.fileName || !data.fileBase64) {
     return jsonResponse({ status: 'error', message: 'Thiếu tên tệp hoặc dữ liệu fileBase64.' });
   }
 
-  const safeFileName = sanitizeFileName(data.fileName);
-  const mimeType = String(data.mimeType || 'application/octet-stream').trim() || 'application/octet-stream';
+  const safeFileName = verified.verifiedTarget;
+  const mimeType =
+    String(data.mimeType || 'application/octet-stream').trim() || 'application/octet-stream';
 
   if (isBlockedUploadType(safeFileName, mimeType)) {
     return jsonResponse({
@@ -564,8 +702,18 @@ function handleUpload(data) {
     });
   }
 
-  const normalizedCategory = data.category ? String(data.category).trim().toLowerCase() : '';
-  const normalizedRole = data.uploaderRole ? String(data.uploaderRole).trim().toLowerCase() : '';
+  const magicCheck = verifyUploadedMagicBytes(bytes);
+  if (!magicCheck.safe) {
+    return jsonResponse({
+      status: 'error',
+      error: 'Forbidden file signature: ' + magicCheck.reason,
+      message: 'Tệp bị từ chối do phát hiện chữ ký nhị phân nguy hiểm.',
+    });
+  }
+
+  const normalizedCategory = verified.verifiedCategory;
+  // Strictly use HMAC-verified role signed by Supabase `drive-proxy`
+  const normalizedRole = verified.verifiedActorRole;
   const isTimetableUpload =
     normalizedCategory === 'timetable' || /\[tkb\]/i.test(safeFileName);
 
@@ -586,7 +734,6 @@ function handleUpload(data) {
     }
   }
 
-  // Strictly lock uploads inside server-configured CONFIG.FOLDER_ID (ignore client data.folderId).
   const rootFolder = DriveApp.getFolderById(CONFIG.FOLDER_ID);
   const effectiveCategory = isTimetableUpload ? 'timetable' : normalizedCategory;
   const subName = resolveSubfolderName(normalizedRole, effectiveCategory);
@@ -602,7 +749,6 @@ function handleUpload(data) {
   lockItemViewOnly(file);
 
   if (isTimetableUpload) {
-    // Keep strictly 1 active Timetable image inside `ThoiKhoaBieu_Lop` on Drive & Sheets.
     trashOlderTimetableFiles(destFolder, file.getId());
   }
 
@@ -616,7 +762,7 @@ function handleUpload(data) {
     createdAt: file.getDateCreated().toISOString(),
   };
 
-  appendUploadRowToSheet(fileInfo, data);
+  appendUploadRowToSheet(fileInfo, data, normalizedRole);
 
   return jsonResponse({
     status: 'success',
@@ -630,22 +776,38 @@ function doPost(e) {
       return jsonResponse({ status: 'error', message: 'Thiếu dữ liệu gửi lên.' });
     }
 
+    const secrets = getScriptSecrets();
+    if (!isSecretUsable(secrets.apiKey) || !isSecretUsable(secrets.hmacSecret)) {
+      return jsonResponse({
+        status: 'error',
+        error: 'key_rotation_required',
+        message:
+          'Script Properties chưa cấu hình DRIVE_API_KEY / DRIVE_HMAC_SECRET mới (>= 20 ký tự, không dùng khóa cũ đã lộ).',
+      });
+    }
+
     const data = JSON.parse(e.postData.contents);
 
-    if (
-      !CONFIG.API_SECRET_KEY ||
-      CONFIG.API_SECRET_KEY === API_SECRET_PLACEHOLDER ||
-      !timingSafeEqualStrings(data.apiKey, CONFIG.API_SECRET_KEY)
-    ) {
+    if (!timingSafeEqualStrings(data.apiKey, secrets.apiKey)) {
       return jsonResponse({ status: 'error', message: 'API Secret Key không hợp lệ.' });
     }
 
     const action = data.action ? String(data.action).trim().toLowerCase() : 'upload';
-    if (action === 'delete') {
-      return handleDelete(data);
+    const verified = verifySignedProxyEnvelope(data, action, secrets);
+    if (!verified.ok) {
+      return jsonResponse({
+        ok: false,
+        status: 'error',
+        error: 'invalid_proxy_signature',
+        message: verified.error,
+      });
     }
 
-    return handleUpload(data);
+    if (action === 'delete') {
+      return handleDelete(data, verified);
+    }
+
+    return handleUpload(data, verified);
   } catch (err) {
     return jsonResponse({
       status: 'error',

@@ -10,7 +10,6 @@ import { callDriveProxyRemote, isServerSecurityEnabled } from '@/lib/server-secu
 import {
   computeJitteredBackoffMs,
   isSupabaseConfigured,
-  parseRetryAfterMs,
 } from '@/lib/supabase';
 import type { MemberRole } from '@/types/auth';
 
@@ -56,13 +55,8 @@ const IMAGE_EXT_REGEX = /\.(jpg|jpeg|png|gif|webp|bmp|heic|heif|avif|svg)$/i;
 const VIDEO_EXT_REGEX = /\.(mp4|mov|m4v|webm|avi|mkv|3gp)$/i;
 
 export function isDriveUploadConfigured(): boolean {
-  if (isServerSecurityEnabled()) {
-    return isSupabaseConfigured;
-  }
-  return Boolean(
-    process.env.EXPO_PUBLIC_DRIVE_API_URL?.trim() &&
-      process.env.EXPO_PUBLIC_DRIVE_API_KEY?.trim(),
-  );
+  // Strictly server-proxied through Supabase Edge Function `drive-proxy` (ZERO client secrets).
+  return isServerSecurityEnabled() && isSupabaseConfigured;
 }
 
 export function detectDriveMediaKind(fileName: string, mimeType?: string | null): DriveMediaKind {
@@ -314,8 +308,6 @@ export function getFileVisualMeta(fileName: string, mimeType?: string | null): {
   return { icon: 'document', badge: ext.toUpperCase() || 'FILE', tone: 'accent' };
 }
 
-const DRIVE_UPLOAD_TIMEOUT_MS = 45_000;
-const DRIVE_DELETE_TIMEOUT_MS = 20_000;
 const DRIVE_UPLOAD_MAX_ATTEMPTS = 2;
 const DRIVE_RETRY_BACKOFF_MS = 800;
 
@@ -335,138 +327,22 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit,
-  timeoutMs: number,
-): Promise<Response> {
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const callerSignal = init.signal;
-  const onCallerAbort = () => controller?.abort();
-  if (controller && callerSignal) {
-    if (callerSignal.aborted) {
-      controller.abort();
-    } else {
-      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-    }
-  }
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-  try {
-    return await fetch(url, {
-      ...init,
-      signal: controller?.signal,
-    });
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
-  }
-}
-
 /**
- * Upload a Base64-encoded file directly into Google Drive folder `K8T4_app`
- * via the configured Google Apps Script Web App endpoint (45s timeout + 1 auto-retry).
+ * Upload a Base64-encoded file into Google Drive folder `K8T4_app` strictly through
+ * the authenticated Supabase Edge Function `drive-proxy` (zero client secrets,
+ * HMAC-SHA256 signed server-to-server upstream call, Magic-Byte WAF, 4D ban check).
  */
 export async function uploadFileToDrive(params: UploadToDriveParams): Promise<UploadedDriveFile> {
   const cleanMime = params.mimeType?.trim() || 'application/octet-stream';
   const sizeBytes = params.sizeBytes ?? estimateBytesFromBase64(params.base64Content);
 
-  // P0-B Server Security Mode: proxy through Supabase Edge Function `drive-proxy`
-  // so `DRIVE_API_KEY` & `DRIVE_SCRIPT_URL` stay strictly server-side.
-  if (isServerSecurityEnabled()) {
-    if (!isSupabaseConfigured) {
-      throw new Error(
-        'Chưa cấu hình máy chủ Supabase để tải tệp qua cổng bảo mật Google Drive K8T4_app.',
-      );
-    }
-
-    const proxyPayload: Record<string, unknown> = {
-      fileName: params.fileName,
-      mimeType: cleanMime,
-      fileBase64: params.base64Content,
-      folderId: DRIVE_CONFIG.folderId,
-      folderName: DRIVE_CONFIG.folderName,
-      uploaderName: params.uploaderName,
-      uploaderRole: params.uploaderRole,
-      category: params.category,
-    };
-
-    let lastProxyError: Error | null = null;
-    for (let attempt = 1; attempt <= DRIVE_UPLOAD_MAX_ATTEMPTS; attempt += 1) {
-      const proxyRes = await callDriveProxyRemote<{
-        status?: string;
-        message?: string;
-        error?: string;
-        fileInfo?: {
-          id?: string;
-          name?: string;
-          url?: string;
-          createdAt?: string;
-          size?: number;
-          mimeType?: string;
-        };
-      }>({
-        action: 'upload',
-        payload: proxyPayload,
-      });
-
-      if (
-        (proxyRes.networkError || isTransientStatus(proxyRes.status)) &&
-        attempt < DRIVE_UPLOAD_MAX_ATTEMPTS
-      ) {
-        lastProxyError = new Error(
-          proxyRes.error || `Không thể tải "${params.fileName}" lên Google Drive qua máy chủ bảo mật.`,
-        );
-        await sleepMs(
-          computeJitteredBackoffMs(attempt - 1, { baseMs: DRIVE_RETRY_BACKOFF_MS, maxMs: 8_000 }),
-        );
-        continue;
-      }
-
-      const payload = proxyRes.data;
-      if (!proxyRes.ok || payload?.status !== 'success' || !payload?.fileInfo?.id) {
-        throw new Error(
-          payload?.message ||
-            payload?.error ||
-            proxyRes.error ||
-            `Không thể tải "${params.fileName}" lên Google Drive ${DRIVE_CONFIG.folderName}.`,
-        );
-      }
-
-      const info = payload.fileInfo;
-      const fileId = String(info.id);
-      const finalName = info.name?.trim() || params.fileName;
-      const finalMime = info.mimeType?.trim() || cleanMime;
-      const kind = detectDriveMediaKind(finalName, finalMime);
-
-      return {
-        id: fileId,
-        name: finalName,
-        url: info.url?.trim() || buildDriveViewUrl(fileId),
-        thumbnailUrl: kind === 'photo' ? buildDriveThumbnailUrl(fileId, 800) : null,
-        downloadUrl: buildDriveDownloadUrl(fileId),
-        mimeType: finalMime,
-        sizeBytes: typeof info.size === 'number' && info.size > 0 ? info.size : sizeBytes,
-        kind,
-        folderId: DRIVE_CONFIG.folderId,
-        folderName: DRIVE_CONFIG.folderName,
-        createdAt: info.createdAt || new Date().toISOString(),
-      };
-    }
-
-    throw lastProxyError ?? new Error(`Không thể tải "${params.fileName}" lên Google Drive.`);
-  }
-
-  const url = process.env.EXPO_PUBLIC_DRIVE_API_URL?.trim();
-  const apiKey = process.env.EXPO_PUBLIC_DRIVE_API_KEY?.trim();
-
-  if (!url || !apiKey) {
+  if (!isServerSecurityEnabled() || !isSupabaseConfigured) {
     throw new Error(
-      'Chưa cấu hình EXPO_PUBLIC_DRIVE_API_URL hoặc EXPO_PUBLIC_DRIVE_API_KEY để kết nối Google Drive K8T4_app.',
+      'Tải tệp Google Drive yêu cầu bật chế độ bảo mật máy chủ (EXPO_PUBLIC_SERVER_SECURITY_MODE=1) và cấu hình Supabase `drive-proxy`.',
     );
   }
 
-  const requestBody = JSON.stringify({
-    apiKey,
+  const proxyPayload: Record<string, unknown> = {
     fileName: params.fileName,
     mimeType: cleanMime,
     fileBase64: params.base64Content,
@@ -475,120 +351,78 @@ export async function uploadFileToDrive(params: UploadToDriveParams): Promise<Up
     uploaderName: params.uploaderName,
     uploaderRole: params.uploaderRole,
     category: params.category,
-  });
+  };
 
-  let lastError: Error | null = null;
-
+  let lastProxyError: Error | null = null;
   for (let attempt = 1; attempt <= DRIVE_UPLOAD_MAX_ATTEMPTS; attempt += 1) {
-    try {
-      const response = await fetchWithTimeout(
-        url,
-        {
-          method: 'POST',
-          redirect: 'follow',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: requestBody,
-        },
-        DRIVE_UPLOAD_TIMEOUT_MS,
-      );
-
-      if (isTransientStatus(response.status) && attempt < DRIVE_UPLOAD_MAX_ATTEMPTS) {
-        const retryAfter = parseRetryAfterMs(response.headers?.get?.('retry-after'), Date.now(), {
-          minMs: DRIVE_RETRY_BACKOFF_MS,
-          maxMs: 10_000,
-        });
-        await sleepMs(
-          retryAfter ??
-            computeJitteredBackoffMs(attempt - 1, { baseMs: DRIVE_RETRY_BACKOFF_MS, maxMs: 8_000 }),
-        );
-        continue;
-      }
-
-      const rawText = await response.text();
-      let payload: {
-        status?: string;
-        message?: string;
-        fileInfo?: {
-          id?: string;
-          name?: string;
-          url?: string;
-          createdAt?: string;
-          size?: number;
-          mimeType?: string;
-        };
-      } | null = null;
-
-      try {
-        payload = JSON.parse(rawText);
-      } catch {
-        const parseErr = new Error(
-          `Google Drive API (${DRIVE_CONFIG.folderName}) trả về phản hồi không hợp lệ (HTTP ${response.status}). Hãy kiểm tra lại quyền Deploy Web App của Google Apps Script.`,
-        );
-        if (attempt < DRIVE_UPLOAD_MAX_ATTEMPTS && (response.status >= 500 || response.status === 0)) {
-          lastError = parseErr;
-          await sleepMs(DRIVE_RETRY_BACKOFF_MS);
-          continue;
-        }
-        throw parseErr;
-      }
-
-      if (!response.ok || payload?.status !== 'success' || !payload?.fileInfo?.id) {
-        throw new Error(
-          payload?.message ||
-            `Không thể tải "${params.fileName}" lên Google Drive ${DRIVE_CONFIG.folderName}.`,
-        );
-      }
-
-      const info = payload.fileInfo;
-      const fileId = String(info.id);
-      const finalName = info.name?.trim() || params.fileName;
-      const finalMime = info.mimeType?.trim() || cleanMime;
-      const kind = detectDriveMediaKind(finalName, finalMime);
-
-      return {
-        id: fileId,
-        name: finalName,
-        url: info.url?.trim() || buildDriveViewUrl(fileId),
-        thumbnailUrl: kind === 'photo' ? buildDriveThumbnailUrl(fileId, 800) : null,
-        downloadUrl: buildDriveDownloadUrl(fileId),
-        mimeType: finalMime,
-        sizeBytes: typeof info.size === 'number' && info.size > 0 ? info.size : sizeBytes,
-        kind,
-        folderId: DRIVE_CONFIG.folderId,
-        folderName: DRIVE_CONFIG.folderName,
-        createdAt: info.createdAt || new Date().toISOString(),
+    const proxyRes = await callDriveProxyRemote<{
+      status?: string;
+      message?: string;
+      error?: string;
+      fileInfo?: {
+        id?: string;
+        name?: string;
+        url?: string;
+        createdAt?: string;
+        size?: number;
+        mimeType?: string;
       };
-    } catch (err) {
-      const isAbort = err instanceof Error && err.name === 'AbortError';
-      const isNetworkErr =
-        isAbort ||
-        (err instanceof TypeError) ||
-        (err instanceof Error && /network|fetch|timeout|abort|failed to fetch/i.test(err.message));
+    }>({
+      action: 'upload',
+      payload: proxyPayload,
+    });
 
-      lastError = isAbort
-        ? new Error(
-            `Tải "${params.fileName}" lên Google Drive bị quá thời gian (45 giây). Hãy thử lại khi mạng ổn định hơn.`,
-          )
-        : err instanceof Error
-          ? err
-          : new Error(`Không thể tải "${params.fileName}" lên Google Drive.`);
-
-      if (isNetworkErr && attempt < DRIVE_UPLOAD_MAX_ATTEMPTS) {
-        await sleepMs(DRIVE_RETRY_BACKOFF_MS);
-        continue;
-      }
-      throw lastError;
+    if (
+      (proxyRes.networkError || isTransientStatus(proxyRes.status)) &&
+      attempt < DRIVE_UPLOAD_MAX_ATTEMPTS
+    ) {
+      lastProxyError = new Error(
+        proxyRes.error || `Không thể tải "${params.fileName}" lên Google Drive qua máy chủ bảo mật.`,
+      );
+      await sleepMs(
+        computeJitteredBackoffMs(attempt - 1, { baseMs: DRIVE_RETRY_BACKOFF_MS, maxMs: 8_000 }),
+      );
+      continue;
     }
+
+    const payload = proxyRes.data;
+    if (!proxyRes.ok || payload?.status !== 'success' || !payload?.fileInfo?.id) {
+      throw new Error(
+        payload?.message ||
+          payload?.error ||
+          proxyRes.error ||
+          `Không thể tải "${params.fileName}" lên Google Drive ${DRIVE_CONFIG.folderName}.`,
+      );
+    }
+
+    const info = payload.fileInfo;
+    const fileId = String(info.id);
+    const finalName = info.name?.trim() || params.fileName;
+    const finalMime = info.mimeType?.trim() || cleanMime;
+    const kind = detectDriveMediaKind(finalName, finalMime);
+
+    return {
+      id: fileId,
+      name: finalName,
+      url: info.url?.trim() || buildDriveViewUrl(fileId),
+      thumbnailUrl: kind === 'photo' ? buildDriveThumbnailUrl(fileId, 800) : null,
+      downloadUrl: buildDriveDownloadUrl(fileId),
+      mimeType: finalMime,
+      sizeBytes: typeof info.size === 'number' && info.size > 0 ? info.size : sizeBytes,
+      kind,
+      folderId: DRIVE_CONFIG.folderId,
+      folderName: DRIVE_CONFIG.folderName,
+      createdAt: info.createdAt || new Date().toISOString(),
+    };
   }
 
-  throw lastError ?? new Error(`Không thể tải "${params.fileName}" lên Google Drive.`);
+  throw lastProxyError ?? new Error(`Không thể tải "${params.fileName}" lên Google Drive.`);
 }
 
 /**
- * Request Google Apps Script (`action: 'delete'`) to move a file to Trash in
- * Google Drive `K8T4_app` AND delete any matching row(s) in bound Google Sheets.
- *
- * Never throws: degrades cleanly when offline or before Apps Script is re-deployed.
+ * Request Drive deletion strictly through the authenticated Supabase Edge Function
+ * `drive-proxy` (server verifies owner / GVCN / officer RBAC and signs the upstream
+ * Apps Script request with HMAC-SHA256).
  */
 export async function deleteFileFromDrive(params: {
   fileId?: string | null;
@@ -598,62 +432,7 @@ export async function deleteFileFromDrive(params: {
 }): Promise<DeleteDriveFileResult> {
   const resolvedFileId = params.fileId?.trim() || extractDriveFileIdFromUrl(params.fileUrl);
 
-  // P0-B Server Security Mode: proxy deletion through Supabase Edge Function `drive-proxy`.
-  if (isServerSecurityEnabled()) {
-    if (!isSupabaseConfigured || !resolvedFileId) {
-      return {
-        ok: false,
-        trashedDrive: false,
-        removedSheetRows: 0,
-        skipped: true,
-      };
-    }
-
-    const proxyRes = await callDriveProxyRemote<{
-      ok?: boolean;
-      status?: string;
-      trashedDrive?: boolean;
-      removedSheetRows?: number;
-      message?: string;
-      error?: string;
-    }>({
-      action: 'delete',
-      payload: {
-        fileId: resolvedFileId,
-        fileUrl: params.fileUrl?.trim() ?? '',
-        fileName: params.fileName?.trim() ?? '',
-        folderId: DRIVE_CONFIG.folderId,
-        folderName: DRIVE_CONFIG.folderName,
-      },
-    });
-
-    const payload = proxyRes.data;
-    const ok =
-      proxyRes.ok &&
-      (payload?.ok === true || payload?.status === 'deleted' || payload?.status === 'success');
-    const trashedDrive = Boolean(payload?.trashedDrive);
-    const removedSheetRows =
-      typeof payload?.removedSheetRows === 'number' && Number.isFinite(payload.removedSheetRows)
-        ? Math.max(0, Math.round(payload.removedSheetRows))
-        : 0;
-
-    return {
-      ok,
-      trashedDrive,
-      removedSheetRows,
-      error: ok
-        ? undefined
-        : payload?.message ||
-          payload?.error ||
-          proxyRes.error ||
-          'Không thể xoá tệp qua cổng bảo mật Google Drive.',
-    };
-  }
-
-  const apiUrl = process.env.EXPO_PUBLIC_DRIVE_API_URL?.trim();
-  const apiKey = process.env.EXPO_PUBLIC_DRIVE_API_KEY?.trim();
-
-  if (!apiUrl || !apiKey || !resolvedFileId) {
+  if (!isServerSecurityEnabled() || !isSupabaseConfigured || !resolvedFileId) {
     return {
       ok: false,
       trashedDrive: false,
@@ -662,70 +441,45 @@ export async function deleteFileFromDrive(params: {
     };
   }
 
-  try {
-    const response = await fetchWithTimeout(
-      apiUrl,
-      {
-        method: 'POST',
-        redirect: 'follow',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'delete',
-          apiKey,
-          fileId: resolvedFileId,
-          fileUrl: params.fileUrl?.trim() ?? '',
-          fileName: params.fileName?.trim() ?? '',
-          actorRole: params.actorRole ?? '',
-          folderId: DRIVE_CONFIG.folderId,
-          folderName: DRIVE_CONFIG.folderName,
-        }),
-      },
-      DRIVE_DELETE_TIMEOUT_MS,
-    );
+  const proxyRes = await callDriveProxyRemote<{
+    ok?: boolean;
+    status?: string;
+    trashedDrive?: boolean;
+    removedSheetRows?: number;
+    message?: string;
+    error?: string;
+  }>({
+    action: 'delete',
+    payload: {
+      fileId: resolvedFileId,
+      fileUrl: params.fileUrl?.trim() ?? '',
+      fileName: params.fileName?.trim() ?? '',
+      folderId: DRIVE_CONFIG.folderId,
+      folderName: DRIVE_CONFIG.folderName,
+    },
+  });
 
-    const rawText = await response.text();
-    let payload: {
-      ok?: boolean;
-      status?: string;
-      trashedDrive?: boolean;
-      removedSheetRows?: number;
-      message?: string;
-    } | null = null;
+  const payload = proxyRes.data;
+  const ok =
+    proxyRes.ok &&
+    (payload?.ok === true || payload?.status === 'deleted' || payload?.status === 'success');
+  const trashedDrive = Boolean(payload?.trashedDrive);
+  const removedSheetRows =
+    typeof payload?.removedSheetRows === 'number' && Number.isFinite(payload.removedSheetRows)
+      ? Math.max(0, Math.round(payload.removedSheetRows))
+      : 0;
 
-    try {
-      payload = JSON.parse(rawText);
-    } catch {
-      return {
-        ok: false,
-        trashedDrive: false,
-        removedSheetRows: 0,
-        error: `Google Drive API trả về phản hồi không hợp lệ (HTTP ${response.status}).`,
-      };
-    }
-
-    const ok =
-      response.ok &&
-      (payload?.ok === true || payload?.status === 'deleted' || payload?.status === 'success');
-    const trashedDrive = Boolean(payload?.trashedDrive);
-    const removedSheetRows =
-      typeof payload?.removedSheetRows === 'number' && Number.isFinite(payload.removedSheetRows)
-        ? Math.max(0, Math.round(payload.removedSheetRows))
-        : 0;
-
-    return {
-      ok,
-      trashedDrive,
-      removedSheetRows,
-      error: ok ? undefined : payload?.message || 'Apps Script chưa hỗ trợ lệnh xoá (action: delete).',
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      trashedDrive: false,
-      removedSheetRows: 0,
-      error: err instanceof Error ? err.message : 'Không thể kết nối Google Drive API để xoá tệp.',
-    };
-  }
+  return {
+    ok,
+    trashedDrive,
+    removedSheetRows,
+    error: ok
+      ? undefined
+      : payload?.message ||
+        payload?.error ||
+        proxyRes.error ||
+        'Không thể xoá tệp qua cổng bảo mật Google Drive.',
+  };
 }
 
 /** Upload UTF-8 text (e.g. JSON class backup) straight into Google Drive folder `K8T4_app`. */

@@ -10,7 +10,7 @@ import { Screen } from '@/components/ui/screen';
 import { Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { activateShieldLock, isHoneypotDecoyPath } from '@/lib/client-shield';
-import { reportSecurityTrapRemote } from '@/lib/server-security';
+import { isServerSecurityEnabled, reportSecurityTrapRemote } from '@/lib/server-security';
 import { useAuth } from '@/store/auth-store';
 
 /**
@@ -30,7 +30,9 @@ export default function NotFoundOrHoneypotScreen() {
   const [teacherTrapNotice, setTeacherTrapNotice] = useState<string | null>(null);
 
   const isDecoy = isHoneypotDecoyPath(pathname);
-  const isTeacherAccount = auth.accountRole === 'teacher' || auth.profile?.role === 'teacher';
+  const isTeacherAccount = isServerSecurityEnabled()
+    ? auth.hasSupabaseAuth && auth.accountRole === 'teacher'
+    : auth.accountRole === 'teacher' || auth.profile?.role === 'teacher';
 
   useEffect(() => {
     if (!isDecoy || trippedRef.current) return;

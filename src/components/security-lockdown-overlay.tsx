@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Platform, StyleSheet, Text, View } from 'react-native';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { ActivityIndicator, AppState, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Radius, Spacing } from '@/constants/theme';
 import {
@@ -10,14 +10,26 @@ import {
   detectClientAutomationSignals,
   getShieldLockState,
   hydrateShieldLock,
+  isHoneypotDecoyPath,
+  registerShieldShredHook,
   subscribeShieldLock,
   type ShieldLockCategory,
   type ShieldLockState,
 } from '@/lib/client-shield';
-import { reportSecurityTrapRemote } from '@/lib/server-security';
+import { getDeviceIdentity } from '@/lib/device-identity';
+import { setRealtimeCloudEnabled, subscribeLiveBroadcast } from '@/lib/realtime-bus';
+import {
+  checkSecurityStatusRemote,
+  isServerSecurityEnabled,
+  reportSecurityTrapRemote,
+} from '@/lib/server-security';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { useAuth } from '@/store/auth-store';
 
-const LOCKDOWN_GRADIENT = ['#090406', '#22080E', '#12050A'] as const;
+const LOCKDOWN_GRADIENT = ['#070305', '#1F070E', '#0F0409'] as const;
+const SERVER_HEARTBEAT_MS = 90_000;
+const FOCUS_RECHECK_COOLDOWN_MS = 15_000;
+const MANUAL_RECHECK_COOLDOWN_MS = 5_000;
 
 function formatCountdown(ms: number): string {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
@@ -40,6 +52,18 @@ function categoryLabel(cat: ShieldLockCategory): string {
       return 'BẪY HONEYPOT KÍCH HOẠT';
     case 'injection_payload':
       return 'MÃ ĐỘC / INJECTION';
+    case 'storage_tamper':
+      return 'CAN THIỆP BỘ NHỚ TRÌNH DUYỆT';
+    case 'dom_tamper':
+      return 'CAN THIỆP GIAO DIỆN BẢO MẬT (DOM)';
+    case 'device_quarantine':
+      return 'KHÓA THIẾT BỊ (4D QUARANTINE)';
+    case 'global_lockdown':
+      return 'PHONG TỎA KHẨN CẤP TOÀN LỚP';
+    case 'session_hijack':
+      return 'BẤT THƯỜNG PHIÊN ĐĂNG NHẬP';
+    case 'privilege_escalation':
+      return 'GIẢ MẠO QUYỀN QUẢN TRỊ';
     default:
       return 'CẢNH BÁO XÂM NHẬP';
   }
@@ -53,27 +77,105 @@ function isLocalDevelopmentHost(): boolean {
 }
 
 /**
- * Full-screen Shield v2 Lockdown Gate wrapping the app root.
+ * Full-screen Shield v3 FORTRESS Lockdown Gate wrapping the entire app root.
  *
- * - For legitimate students & teachers: renders `{children}` with zero UI/perf overhead.
- * - On production Web, passively checks high-confidence WebDriver / Playwright / Puppeteer /
- *   Selenium automation signals (skipping localhost/dev and never locking GVCN).
- * - Whenever a server Edge Function returns `403 banned` or a honeypot trap triggers,
- *   unmounts the workspace completely and displays an active lockdown countdown screen
- *   without performing any unsafe CPU/memory/browser-crashing behavior.
+ * Defense layers active here:
+ * 1. Multi-storage Quarantine Seal hydration + storage-wipe evasion detection.
+ * 2. Root-level Decoy Route Honeypot (catches unauthenticated bots hitting `/wp-admin`, `/.env`, etc.).
+ * 3. Stealth WebDriver / Playwright / Puppeteer / Selenium passive sensor (zero human false positives).
+ * 4. Authoritative 4D Server Status Heartbeat (`ip` + `device` + `fp` + `user` + `global_lockdown`)
+ *    on boot, focus wake, periodic 90s interval, and instant `<1s` Realtime `'security-lockdown'` push.
+ * 5. Zero-trace local session & Realtime WebSocket shredder upon confirmed lock.
+ * 6. Web DOM `MutationObserver` anti-tamper watchdog while locked (workspace remains 100% unmounted).
  */
 export function SecurityLockdownGate({ children }: { children: ReactNode }) {
   const auth = useAuth();
   const [lockState, setLockState] = useState<ShieldLockState | null>(() => getShieldLockState());
+  const [deviceTag, setDeviceTag] = useState<string>('DEV-...');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [checkingServer, setCheckingServer] = useState(false);
+  const [recheckHint, setRecheckHint] = useState<string | null>(null);
+  const [domGuardNonce, setDomGuardNonce] = useState(0);
+
   const automationCheckedRef = useRef(false);
+  const lastServerCheckRef = useRef(0);
+  const lastManualCheckRef = useRef(0);
+  const domTamperReportedRef = useRef(false);
 
-  const isTeacherAccount = auth.accountRole === 'teacher' || auth.profile?.role === 'teacher';
+  // ONLY treat caller as GVCN teacher bypass when backed by server-verified profile/JWT in P0-B mode
+  // (prevents localStorage-forged `accountRole` from ever skipping Fortress checks).
+  const isVerifiedTeacherAccount = isServerSecurityEnabled()
+    ? auth.hasSupabaseAuth && auth.accountRole === 'teacher'
+    : auth.accountRole === 'teacher' || auth.profile?.role === 'teacher';
 
+  const syncServerSecurityStatus = useCallback(
+    async (opts?: { force?: boolean; allowUnlock?: boolean }) => {
+      if (!isSupabaseConfigured) return;
+      const now = Date.now();
+      if (!opts?.force && now - lastServerCheckRef.current < FOCUS_RECHECK_COOLDOWN_MS) {
+        return;
+      }
+      lastServerCheckRef.current = now;
+
+      const res = await checkSecurityStatusRemote({ loginId: auth.loginId });
+      if (!res.reachable) return;
+
+      if (res.teacherBypass) {
+        if (getShieldLockState()?.locked) {
+          clearShieldLock();
+        }
+        return;
+      }
+
+      if (res.banned || res.globalLockdown) {
+        activateShieldLock({
+          category: res.category ?? (res.globalLockdown ? 'global_lockdown' : 'device_quarantine'),
+          reason:
+            res.reason ||
+            (res.globalLockdown
+              ? 'GVCN đang bật Phong tỏa Khẩn cấp toàn hệ thống Lớp 10T4.'
+              : 'Thiết bị hoặc tài khoản này đang bị khóa bởi Pháo đài Bảo mật 10T4.'),
+          permanent: Boolean(res.permanent),
+          bannedUntilMs: res.permanent ? null : res.bannedUntilMs ?? null,
+          signals: [res.globalLockdown ? 'global_lockdown_active' : 'server_4d_ban_active'],
+        });
+        return;
+      }
+
+      // Server explicitly confirmed clean (e.g., GVCN clicked Unban or turned off Panic Mode)
+      if (opts?.allowUnlock && getShieldLockState()?.locked) {
+        clearShieldLock();
+      }
+    },
+    [auth.loginId],
+  );
+
+  // Register Realtime + Supabase local session shredder hook
+  useEffect(() => {
+    return registerShieldShredHook(async () => {
+      setRealtimeCloudEnabled(false);
+      if (isSupabaseConfigured) {
+        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+      }
+    });
+  }, []);
+
+  // Initialize cryptographic Device Identity + Multi-Storage Quarantine Seal hydration
   useEffect(() => {
     let mounted = true;
-    void hydrateShieldLock().then((restored) => {
-      if (mounted) setLockState(restored);
+    void getDeviceIdentity().then((id) => {
+      if (mounted) setDeviceTag(id.shortTag);
+    });
+    void hydrateShieldLock().then(({ state: restored, evasionDetected }) => {
+      if (!mounted) return;
+      setLockState(restored);
+      if (evasionDetected && !isLocalDevelopmentHost()) {
+        void reportSecurityTrapRemote({
+          trapType: 'quarantine_evasion',
+          path: '/quarantine-evasion',
+          signals: ['quarantine_storage_evasion'],
+        });
+      }
     });
     const unsub = subscribeShieldLock((next) => {
       if (mounted) setLockState(next);
@@ -84,13 +186,45 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // Passive WebDriver / headless AI-agent sensor on production web only (zero false positives)
+  // Root-level Decoy Route Honeypot + Passive Stealth WebDriver Sensor (production Web only)
   useEffect(() => {
     if (automationCheckedRef.current) return;
     if (auth.loading) return;
     automationCheckedRef.current = true;
 
-    if (isLocalDevelopmentHost() || isTeacherAccount) return;
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      const currentPath = window.location?.pathname ?? '/';
+      if (isHoneypotDecoyPath(currentPath) && !isVerifiedTeacherAccount) {
+        activateShieldLock({
+          category: 'honeypot_trap',
+          reason: `Phát hiện dò quét đường dẫn bẫy bảo mật (${currentPath}). Toàn bộ thiết bị đã bị khóa.`,
+          signals: ['decoy_route_probe'],
+        });
+        void reportSecurityTrapRemote({
+          trapType: 'decoy_route',
+          path: currentPath,
+          signals: ['decoy_route_probe'],
+        }).then((res) => {
+          if (res.teacherBypass) {
+            clearShieldLock();
+            return;
+          }
+          if (res.incidentId || res.bannedUntilMs !== undefined || res.permanent) {
+            activateShieldLock({
+              category: 'honeypot_trap',
+              reason: `Phát hiện dò quét đường dẫn bẫy bảo mật (${currentPath}). Toàn bộ thiết bị đã bị khóa.`,
+              incidentId: res.incidentId,
+              permanent: res.permanent,
+              bannedUntilMs: res.permanent ? null : res.bannedUntilMs ?? undefined,
+              signals: ['decoy_route_probe'],
+            });
+          }
+        });
+        return;
+      }
+    }
+
+    if (isLocalDevelopmentHost() || isVerifiedTeacherAccount) return;
 
     const signals = detectClientAutomationSignals();
     if (signals.length === 0) return;
@@ -103,7 +237,7 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
     activateShieldLock({
       category: 'headless_automation',
       reason:
-        'Hệ thống phòng thủ 10T4 phát hiện trình duyệt tự động hóa / AI Agent và đã khóa phiên truy cập.',
+        'Pháo đài Bảo mật 10T4 phát hiện trình duyệt tự động hóa / AI Agent và đã khóa thiết bị này.',
       signals,
     });
 
@@ -116,18 +250,69 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
         clearShieldLock();
         return;
       }
-      if (res.incidentId || res.bannedUntilMs) {
+      if (res.incidentId || res.bannedUntilMs !== undefined || res.permanent) {
         activateShieldLock({
           category: 'headless_automation',
           reason:
-            'Hệ thống phòng thủ 10T4 phát hiện trình duyệt tự động hóa / AI Agent và đã khóa phiên truy cập.',
+            'Pháo đài Bảo mật 10T4 phát hiện trình duyệt tự động hóa / AI Agent và đã khóa thiết bị này.',
           incidentId: res.incidentId,
-          bannedUntilMs: res.bannedUntilMs ?? undefined,
+          permanent: res.permanent,
+          bannedUntilMs: res.permanent ? null : res.bannedUntilMs ?? undefined,
           signals,
         });
       }
     });
-  }, [auth.loading, isTeacherAccount]);
+  }, [auth.loading, isVerifiedTeacherAccount]);
+
+  // Authoritative Server Heartbeat (boot + foreground wake + 90s interval + instant Realtime push)
+  useEffect(() => {
+    if (auth.loading || !isSupabaseConfigured) return;
+
+    // Initial boot check (only auto-unlock on clean response if currently in global_lockdown)
+    void syncServerSecurityStatus({
+      force: true,
+      allowUnlock: getShieldLockState()?.category === 'global_lockdown',
+    });
+
+    const intervalId = setInterval(() => {
+      if (Platform.OS === 'web' && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      void syncServerSecurityStatus({ force: true });
+    }, SERVER_HEARTBEAT_MS);
+
+    // Instant Realtime Kill-Switch Push: when GVCN clicks "Khóa máy" or "Nút Đỏ Phong Tỏa",
+    // verify against authoritative server within ~150ms (zero spoofed-broadcast DoS!).
+    const unsubLive = subscribeLiveBroadcast((ev) => {
+      if (ev.type === 'security-lockdown') {
+        void syncServerSecurityStatus({ force: true, allowUnlock: true });
+      }
+    });
+
+    let cleanupFocus: (() => void) | null = null;
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      const onVis = () => {
+        if (document.visibilityState === 'visible') {
+          void syncServerSecurityStatus();
+        }
+      };
+      document.addEventListener('visibilitychange', onVis);
+      cleanupFocus = () => document.removeEventListener('visibilitychange', onVis);
+    } else {
+      const sub = AppState.addEventListener('change', (state) => {
+        if (state === 'active') {
+          void syncServerSecurityStatus();
+        }
+      });
+      cleanupFocus = () => sub.remove();
+    }
+
+    return () => {
+      clearInterval(intervalId);
+      unsubLive();
+      cleanupFocus?.();
+    };
+  }, [auth.loading, syncServerSecurityStatus]);
 
   // Live countdown ticker while locked
   useEffect(() => {
@@ -135,37 +320,123 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
     const timer = setInterval(() => {
       const current = Date.now();
       setNowMs(current);
-      if (lockState.bannedUntilMs !== null && lockState.bannedUntilMs <= current) {
+      if (
+        !lockState.permanent &&
+        lockState.bannedUntilMs !== null &&
+        lockState.bannedUntilMs <= current
+      ) {
         clearShieldLock();
       }
     }, 1_000);
     return () => clearInterval(timer);
   }, [lockState]);
 
+  // Web DOM Anti-Tamper Watchdog while locked (re-renders & reports escalation if overlay is removed/hidden in DevTools)
+  useEffect(() => {
+    if (!lockState?.locked || Platform.OS !== 'web' || typeof document === 'undefined') return;
+    if (typeof MutationObserver === 'undefined') return;
+
+    const rootEl = document.getElementById('root') ?? document.body;
+    if (!rootEl) return;
+
+    const observer = new MutationObserver(() => {
+      const sentinel = document.querySelector('[data-testid="fortress-lockdown-card"]') as HTMLElement | null;
+      const hidden =
+        !sentinel ||
+        sentinel.style.display === 'none' ||
+        sentinel.style.visibility === 'hidden' ||
+        sentinel.style.opacity === '0';
+      if (hidden) {
+        setDomGuardNonce((n) => n + 1);
+        if (!domTamperReportedRef.current && !isLocalDevelopmentHost()) {
+          domTamperReportedRef.current = true;
+          void reportSecurityTrapRemote({
+            trapType: 'dom_tamper',
+            path: '/lockdown-dom-tamper',
+            signals: ['dom_tamper'],
+          });
+        }
+      }
+    });
+
+    observer.observe(rootEl, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['style', 'class', 'hidden'],
+    });
+
+    return () => observer.disconnect();
+  }, [lockState?.locked, domGuardNonce]);
+
+  const handleManualRecheck = async () => {
+    const now = Date.now();
+    if (checkingServer || now - lastManualCheckRef.current < MANUAL_RECHECK_COOLDOWN_MS) {
+      return;
+    }
+    lastManualCheckRef.current = now;
+    setCheckingServer(true);
+    setRecheckHint(null);
+    try {
+      const res = await checkSecurityStatusRemote({ loginId: auth.loginId });
+      if (!res.reachable) {
+        setRecheckHint('Không thể kết nối máy chủ bảo mật. Vui lòng thử lại sau vài giây.');
+        return;
+      }
+      if (!res.banned && !res.globalLockdown) {
+        clearShieldLock();
+        return;
+      }
+      setRecheckHint(
+        res.globalLockdown
+          ? 'Lệnh Phong tỏa Khẩn cấp của GVCN vẫn đang có hiệu lực.'
+          : 'Lệnh khóa thiết bị trên máy chủ vẫn đang có hiệu lực. Hãy liên hệ GVCN kèm Mã sự cố.',
+      );
+    } finally {
+      setCheckingServer(false);
+    }
+  };
+
   if (!lockState?.locked) {
     return <>{children}</>;
   }
 
   const remainingMs =
-    lockState.bannedUntilMs !== null ? Math.max(0, lockState.bannedUntilMs - nowMs) : null;
+    !lockState.permanent && lockState.bannedUntilMs !== null
+      ? Math.max(0, lockState.bannedUntilMs - nowMs)
+      : null;
+
+  const isGlobalLockdown = lockState.category === 'global_lockdown';
+  const displayDeviceTag = lockState.deviceTag || deviceTag;
 
   return (
     <LinearGradient
+      key={`lock-${domGuardNonce}`}
       colors={LOCKDOWN_GRADIENT}
       start={{ x: 0, y: 0 }}
       end={{ x: 1, y: 1 }}
       style={styles.backdrop}>
-      <View style={styles.card}>
+      <View testID="fortress-lockdown-card" style={styles.card}>
         <View style={styles.pillRow}>
           <View style={styles.liveDot} />
-          <Text style={styles.pillText}>LÁ CHẮN BẢO MẬT 10T4 · SHIELD V2</Text>
+          <Text style={styles.pillText}>PHÁO ĐÀI BẢO MẬT 10T4 · SHIELD V3 FORTRESS</Text>
         </View>
 
         <View style={styles.iconCircle}>
-          <Ionicons name="shield-half" size={44} color="#F87171" />
+          <Ionicons
+            name={isGlobalLockdown ? 'lock-closed' : 'shield-half'}
+            size={44}
+            color="#F87171"
+          />
         </View>
 
-        <Text style={styles.title}>Phiên truy cập đã bị khóa</Text>
+        <Text style={styles.title}>
+          {isGlobalLockdown
+            ? 'Hệ thống đang Phong tỏa Khẩn cấp'
+            : lockState.permanent
+              ? 'Thiết bị đã bị khóa vĩnh viễn'
+              : 'Thiết bị & phiên truy cập đã bị khóa'}
+        </Text>
 
         <View style={styles.catBadge}>
           <Ionicons name="warning" size={14} color="#FCA5A5" />
@@ -180,9 +451,19 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
             <Text style={styles.telemetryValue}>{lockState.incidentId}</Text>
           </View>
           <View style={styles.telemetryRow}>
-            <Text style={styles.telemetryLabel}>Thời gian khóa còn lại</Text>
+            <Text style={styles.telemetryLabel}>Định danh thiết bị</Text>
+            <Text style={styles.telemetryValue}>{displayDeviceTag}</Text>
+          </View>
+          <View style={styles.telemetryRow}>
+            <Text style={styles.telemetryLabel}>Trạng thái khóa</Text>
             <Text style={[styles.telemetryValue, styles.countdownText]}>
-              {remainingMs !== null ? formatCountdown(remainingMs) : 'Chờ GVCN xét duyệt'}
+              {lockState.permanent
+                ? 'VĨNH VIỄN · CHỜ GVCN'
+                : remainingMs !== null
+                  ? formatCountdown(remainingMs)
+                  : isGlobalLockdown
+                    ? 'ĐANG PHONG TỎA'
+                    : 'CHỜ GVCN XÉT DUYỆT'}
             </Text>
           </View>
           {lockState.signals.length > 0 ? (
@@ -195,10 +476,29 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
           ) : null}
         </View>
 
+        <Pressable
+          onPress={() => void handleManualRecheck()}
+          disabled={checkingServer}
+          accessibilityRole="button"
+          accessibilityLabel="Kiểm tra lại trạng thái mở khóa"
+          style={({ pressed }) => [styles.recheckBtn, pressed && styles.pressed]}>
+          {checkingServer ? (
+            <ActivityIndicator size="small" color="#FECACA" />
+          ) : (
+            <Ionicons name="refresh" size={15} color="#FECACA" />
+          )}
+          <Text style={styles.recheckText}>
+            {checkingServer ? 'Đang kiểm tra máy chủ...' : 'Kiểm tra lại trạng thái mở khóa'}
+          </Text>
+        </Pressable>
+
+        {recheckHint ? <Text style={styles.recheckHint}>{recheckHint}</Text> : null}
+
         <Text style={styles.footerNote}>
-          Mọi hành vi dò quét tự động, AI scraper hoặc truy cập trái phép đều được ghi nhận và khóa
-          đồng bộ trên máy chủ. Nếu bạn là học sinh lớp 10T4 bị khóa nhầm, hãy gửi Mã sự cố ở trên
-          cho GVCN để mở khóa trong Trung tâm Radar Bảo mật.
+          Toàn bộ phiên đăng nhập & dữ liệu tạm trên thiết bị này đã được xóa sạch. Lệnh khóa được
+          đồng bộ 4 chiều (Thiết bị · Dấu vân tay · IP · Tài khoản) trên máy chủ. Nếu bạn là học
+          sinh lớp 10T4 bị khóa nhầm, hãy gửi Mã sự cố & Định danh thiết bị cho GVCN để mở khóa
+          trong Trung tâm Pháo đài Bảo mật (Gói Pro).
         </Text>
       </View>
     </LinearGradient>
@@ -214,11 +514,11 @@ const styles = StyleSheet.create({
   },
   card: {
     width: '100%',
-    maxWidth: 460,
+    maxWidth: 470,
     borderRadius: Radius.xl,
     borderWidth: 1.5,
-    borderColor: 'rgba(248, 113, 113, 0.35)',
-    backgroundColor: 'rgba(20, 8, 12, 0.92)',
+    borderColor: 'rgba(248, 113, 113, 0.38)',
+    backgroundColor: 'rgba(18, 6, 10, 0.94)',
     padding: Spacing.four + 4,
     alignItems: 'center',
     gap: Spacing.three,
@@ -242,7 +542,7 @@ const styles = StyleSheet.create({
   },
   pillText: {
     color: '#FECACA',
-    fontSize: 10.5,
+    fontSize: 10,
     fontWeight: '900',
     letterSpacing: 0.7,
   },
@@ -258,7 +558,7 @@ const styles = StyleSheet.create({
   },
   title: {
     color: '#FFFFFF',
-    fontSize: 22,
+    fontSize: 21,
     fontWeight: '900',
     textAlign: 'center',
     letterSpacing: -0.3,
@@ -291,7 +591,7 @@ const styles = StyleSheet.create({
     borderRadius: Radius.lg,
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.12)',
-    backgroundColor: 'rgba(0, 0, 0, 0.35)',
+    backgroundColor: 'rgba(0, 0, 0, 0.38)',
     padding: Spacing.three,
     gap: Spacing.two,
   },
@@ -316,10 +616,36 @@ const styles = StyleSheet.create({
   countdownText: {
     color: '#FCA5A5',
     fontVariant: ['tabular-nums'],
-    fontSize: 14,
+    fontSize: 13.5,
+  },
+  recheckBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: Radius.md,
+    borderWidth: 1,
+    borderColor: 'rgba(248, 113, 113, 0.35)',
+    backgroundColor: 'rgba(239, 68, 68, 0.12)',
+  },
+  recheckText: {
+    color: '#FECACA',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  recheckHint: {
+    color: '#FBBF24',
+    fontSize: 11.5,
+    textAlign: 'center',
+    lineHeight: 16,
+  },
+  pressed: {
+    opacity: 0.78,
   },
   footerNote: {
-    color: 'rgba(255, 255, 255, 0.58)',
+    color: 'rgba(255, 255, 255, 0.56)',
     fontSize: 11.5,
     lineHeight: 17,
     textAlign: 'center',

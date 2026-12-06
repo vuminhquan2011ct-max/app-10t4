@@ -484,9 +484,14 @@ export async function downloadOrShareExcelCsv(
   fileName: string,
   csvContent: string,
 ): Promise<void> {
-  const safeName = fileName.trim().endsWith('.csv')
-    ? fileName.trim()
-    : `${fileName.trim() || `lop-10t4-${todayIso()}`}.csv`;
+  const sanitizedBase = fileName
+    .trim()
+    .replace(/[/\\]+/g, '-')
+    .replace(/\.\.+/g, '.')
+    .replace(/[\u0000-\u001F\u007F<>:"|?*]/g, '_');
+  const safeName = sanitizedBase.endsWith('.csv')
+    ? sanitizedBase
+    : `${sanitizedBase || `lop-10t4-${todayIso()}`}.csv`;
   const withBom = csvContent.startsWith('\uFEFF') ? csvContent : `\uFEFF${csvContent}`;
 
   if (Platform.OS === 'web' && typeof document !== 'undefined') {

@@ -21,20 +21,28 @@ import {
   jsonCorsResponse,
   rejectDisallowedOrigin,
 } from '../_shared/cors.ts';
-import { hashPasswordV2, sha256Hex, verifyPasswordHash } from '../_shared/crypto.ts';
+import {
+  derivePbkdf2Sha256Hex,
+  hashPasswordV2,
+  sha256Hex,
+  verifyPasswordHash,
+} from '../_shared/crypto.ts';
 import {
   applyTarpitDelay,
-  banEntity,
   checkActiveBan,
+  checkGlobalLockdown,
   checkRateLimit,
   clearDbLockout,
-  extractTrustedClientIp,
+  extractClientIdentity,
   generateIncidentId,
-  hashClientIp,
   inspectRequestThreat,
+  quarantineAttacker,
   readDbLockout,
   recordSecurityEvent,
+  safeReadJsonBody,
+  upsertSecurityDevice,
   writeDbLockout,
+  type ClientIdentity,
 } from '../_shared/security-defense.ts';
 
 const LOGIN_MAX_ATTEMPTS = 5;
@@ -237,8 +245,15 @@ async function ensureAuthUserAndMintSession(params: {
     throw new Error('ACCOUNT_BLOCKED');
   }
 
-  const profileRole = account.kind === 'student' ? 'student' : 'teacher';
-  await adminClient.from('profiles').upsert(
+  // Preserve strict separation: only homeroom `teacher` gets `profiles.role = 'teacher'` (GVCN).
+  // `subject_teacher` stays `'subject_teacher'` (fallback `'editor'` if legacy constraint active).
+  const profileRole =
+    account.kind === 'teacher'
+      ? 'teacher'
+      : account.kind === 'subject_teacher'
+        ? 'subject_teacher'
+        : 'student';
+  const upsertRes = await adminClient.from('profiles').upsert(
     {
       id: authUserId,
       email: authEmail,
@@ -249,6 +264,21 @@ async function ensureAuthUserAndMintSession(params: {
     },
     { onConflict: 'id' },
   );
+  if (upsertRes.error && profileRole === 'subject_teacher') {
+    // Graceful fallback if Shield v3 `subject_teacher` constraint migration hasn't run yet:
+    // NEVER elevate subject_teacher to GVCN `teacher`; fall back to `editor`.
+    await adminClient.from('profiles').upsert(
+      {
+        id: authUserId,
+        email: authEmail,
+        display_name: account.display_name,
+        role: 'editor',
+        status: 'approved',
+        student_id: null,
+      },
+      { onConflict: 'id' },
+    );
+  }
 
   // Mint real signed Supabase JWTs without mutating/sending any password or email.
   const { data: linkData, error: linkErr } = await adminClient.auth.admin.generateLink({
@@ -293,12 +323,12 @@ function buildPublicProfile(row: CredentialRow, authUserId: string) {
 }
 
 async function recordFailedInviteProbe(
+  adminClient: SupabaseClient,
   privateClient: SupabaseClient,
-  ipHash: string,
-  ipBanKey: string,
+  identity: ClientIdentity,
   endpointAction: string,
-): Promise<{ banned: boolean; bannedUntilMs: number | null }> {
-  const inviteLockKey = `invite_ip:${ipHash}`;
+): Promise<{ banned: boolean; bannedUntilMs: number | null; permanent?: boolean }> {
+  const inviteLockKey = `invite_ip:${identity.ipHash}`;
   const nowMs = Date.now();
   const prev = await readDbLockout(privateClient, inviteLockKey);
   const nextAttempts = prev.failedAttempts + 1;
@@ -307,37 +337,25 @@ async function recordFailedInviteProbe(
     severity: 'warn',
     eventType: 'teacher_invite_probe_failed',
     endpoint: 'auth-gateway',
-    ipHash,
+    ipHash: identity.ipHash,
     detail: { action: endpointAction, attempts: nextAttempts },
   });
 
   if (nextAttempts >= INVITE_PROBE_AUTOBAN_THRESHOLD) {
-    const ban = await banEntity(privateClient, {
-      banKey: ipBanKey,
-      banType: 'ip',
+    const q = await quarantineAttacker(adminClient, privateClient, {
+      identity,
+      endpoint: 'auth-gateway',
+      eventType: 'teacher_invite_ip_autobanned',
       reason: `teacher_invite_bruteforce (${nextAttempts} failed probes)`,
+      detail: { action: endpointAction, attempts: nextAttempts },
     });
-    await Promise.all([
-      writeDbLockout(privateClient, inviteLockKey, {
-        failedAttempts: nextAttempts,
-        lockoutCount: prev.lockoutCount + 1,
-        lockedUntilMs: ban.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000,
-        updatedAtMs: nowMs,
-      }),
-      recordSecurityEvent(privateClient, {
-        severity: 'critical',
-        eventType: 'teacher_invite_ip_autobanned',
-        endpoint: 'auth-gateway',
-        ipHash,
-        detail: {
-          action: endpointAction,
-          attempts: nextAttempts,
-          bannedUntilMs: ban.bannedUntilMs,
-          strikeCount: ban.strikeCount,
-        },
-      }),
-    ]);
-    return { banned: true, bannedUntilMs: ban.bannedUntilMs };
+    await writeDbLockout(privateClient, inviteLockKey, {
+      failedAttempts: nextAttempts,
+      lockoutCount: prev.lockoutCount + 1,
+      lockedUntilMs: q.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000,
+      updatedAtMs: nowMs,
+    });
+    return { banned: true, bannedUntilMs: q.bannedUntilMs, permanent: q.permanent };
   }
 
   await writeDbLockout(privateClient, inviteLockKey, {
@@ -384,26 +402,74 @@ Deno.serve(async (req: Request) => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  // 1. Check active IP ban on every incoming auth-gateway request
-  const clientIp = extractTrustedClientIp(req);
-  const ipHash = await hashClientIp(clientIp);
-  const ipBanKey = `ip:${ipHash}`;
+  const bodyRes = await safeReadJsonBody(req, 32_768);
+  if (!bodyRes.ok) {
+    return jsonCorsResponse(req, bodyRes.status, { ok: false, error: bodyRes.error });
+  }
+  const body = bodyRes.body;
 
-  const activeIpBan = await checkActiveBan(privateClient, [ipBanKey]);
-  if (activeIpBan.banned) {
+  // 1. Check active 4D ban (`ip` + `device` + `fp`) on every incoming auth-gateway request.
+  //    Shared classroom Wi-Fi safeguard: device/fingerprint bans ALWAYS block immediately;
+  //    IP-only bans allow verified GVCN `teacher` credentials to proceed on `login_by_id`
+  //    so one student triggering a school-Wi-Fi IP ban can never lock out the GVCN.
+  const identity = await extractClientIdentity(req, body);
+  const ipHash = identity.ipHash;
+
+  const deviceOnlyKeys = [identity.deviceBanKey, identity.fpBanKey].filter(
+    (k): k is string => Boolean(k),
+  );
+  const [deviceBan, ipOnlyBan, globalLockdown] = await Promise.all([
+    checkActiveBan(privateClient, deviceOnlyKeys),
+    checkActiveBan(privateClient, [identity.ipBanKey]),
+    checkGlobalLockdown(privateClient),
+  ]);
+
+  if (deviceBan.banned) {
     await recordSecurityEvent(privateClient, {
       severity: 'warn',
       eventType: 'auth_gateway_banned_attempt',
       endpoint: 'auth-gateway',
       ipHash,
-      detail: { reason: activeIpBan.reason, bannedUntilMs: activeIpBan.bannedUntilMs },
+      detail: {
+        banKey: deviceBan.banKey,
+        reason: deviceBan.reason,
+        permanent: deviceBan.permanent,
+        bannedUntilMs: deviceBan.bannedUntilMs,
+      },
     });
     await applyTarpitDelay(1_600);
     return jsonCorsResponse(req, 403, {
       ok: false,
       error: 'banned',
-      bannedUntilMs: activeIpBan.bannedUntilMs,
-      message: 'Địa chỉ truy cập đang tạm bị khóa do vi phạm bảo mật.',
+      category: 'device_quarantine',
+      permanent: deviceBan.permanent,
+      bannedUntilMs: deviceBan.bannedUntilMs,
+      message: 'Thiết bị này đang bị khóa bảo vệ bởi Pháo đài 10T4.',
+    });
+  }
+
+  const incomingAction = typeof body.action === 'string' ? body.action.trim() : '';
+  if (ipOnlyBan.banned && incomingAction !== 'login_by_id') {
+    await recordSecurityEvent(privateClient, {
+      severity: 'warn',
+      eventType: 'auth_gateway_banned_attempt',
+      endpoint: 'auth-gateway',
+      ipHash,
+      detail: {
+        banKey: ipOnlyBan.banKey,
+        reason: ipOnlyBan.reason,
+        permanent: ipOnlyBan.permanent,
+        bannedUntilMs: ipOnlyBan.bannedUntilMs,
+      },
+    });
+    await applyTarpitDelay(1_600);
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'banned',
+      category: 'intrusion_ban',
+      permanent: ipOnlyBan.permanent,
+      bannedUntilMs: ipOnlyBan.bannedUntilMs,
+      message: 'Địa chỉ mạng đang tạm bị khóa do vi phạm bảo mật.',
     });
   }
 
@@ -411,26 +477,23 @@ Deno.serve(async (req: Request) => {
   const rl = await checkRateLimit(privateClient, `rl:auth:${ipHash}`, 30, 60_000);
   if (!rl.allowed) {
     if (rl.count >= 60) {
-      const ban = await banEntity(privateClient, {
-        banKey: ipBanKey,
-        banType: 'ip',
-        reason: 'Automated burst flood on auth-gateway (>= 60 req/min)',
-      });
       const incidentId = generateIncidentId();
-      await recordSecurityEvent(privateClient, {
-        severity: 'critical',
-        eventType: 'auth_burst_flood_autoban',
+      const q = await quarantineAttacker(adminClient, privateClient, {
+        identity,
         endpoint: 'auth-gateway',
-        ipHash,
-        detail: { incidentId, count: rl.count, bannedUntilMs: ban.bannedUntilMs },
+        eventType: 'auth_burst_flood_autoban',
+        reason: 'Automated burst flood on auth-gateway (>= 60 req/min)',
+        detail: { incidentId, count: rl.count },
       });
       await applyTarpitDelay(2_000);
       return jsonCorsResponse(req, 403, {
         ok: false,
         error: 'banned',
         incidentId,
-        bannedUntilMs: ban.bannedUntilMs,
-        message: 'Phát hiện gửi yêu cầu tự động quá nhanh. Địa chỉ đã bị khóa bảo vệ.',
+        category: 'device_quarantine',
+        permanent: q.permanent,
+        bannedUntilMs: q.bannedUntilMs,
+        message: 'Phát hiện gửi yêu cầu tự động quá nhanh. Thiết bị đã bị khóa bảo vệ.',
       });
     }
     return jsonCorsResponse(
@@ -445,37 +508,20 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  let body: Record<string, unknown>;
-  try {
-    const parsed = await req.json();
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return jsonCorsResponse(req, 400, { ok: false, error: 'invalid_json' });
-    }
-    body = parsed as Record<string, unknown>;
-  } catch {
-    return jsonCorsResponse(req, 400, { ok: false, error: 'invalid_json' });
-  }
-
-  // 1c. Multi-signal AI Bot, Headless Automation, Exploit Scanner & Honeypot Detection
+  // 1c. Multi-signal AI Bot, Headless Automation, Exploit Scanner, WAF & Honeypot Detection
   const threat = inspectRequestThreat(req, body);
   if (threat.shouldBan) {
     const incidentId = generateIncidentId();
-    const ban = await banEntity(privateClient, {
-      banKey: ipBanKey,
-      banType: 'ip',
-      reason: `Shield v2 (${threat.category}): ${threat.reasons.join(', ')}`,
-    });
-    await recordSecurityEvent(privateClient, {
-      severity: 'critical',
-      eventType: `blocked_${threat.category}`,
+    const q = await quarantineAttacker(adminClient, privateClient, {
+      identity,
       endpoint: 'auth-gateway',
-      ipHash,
+      eventType: `blocked_${threat.category}`,
+      reason: `Shield v3 (${threat.category}): ${threat.reasons.join(', ')}`,
       detail: {
         incidentId,
         category: threat.category,
         reasons: threat.reasons,
         userAgent: threat.userAgent,
-        bannedUntilMs: ban.bannedUntilMs,
       },
     });
     await applyTarpitDelay(2_200);
@@ -484,8 +530,9 @@ Deno.serve(async (req: Request) => {
       error: 'banned',
       incidentId,
       category: threat.category,
-      bannedUntilMs: ban.bannedUntilMs,
-      message: 'Phát hiện công cụ tự động / AI bot hoặc mã độc. Phiên truy cập đã bị khóa.',
+      permanent: q.permanent,
+      bannedUntilMs: q.bannedUntilMs,
+      message: 'Phát hiện công cụ tự động / AI bot hoặc mã độc. Thiết bị đã bị khóa bảo vệ.',
     });
   }
 
@@ -493,21 +540,33 @@ Deno.serve(async (req: Request) => {
 
   /* ---------- Action 1: verify_teacher_invite ---------- */
   if (action === 'verify_teacher_invite') {
+    if (globalLockdown.active) {
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'global_lockdown',
+        category: 'global_lockdown',
+        message: globalLockdown.reason || 'Hệ thống đang trong chế độ Phong tỏa Khẩn cấp.',
+      });
+    }
+    // Action 1: verify_teacher_invite supports optional `consume: true` for atomic 1-use enforcement
     const code = typeof body.code === 'string' ? body.code : '';
-    const res = await checkTeacherInvite(privateClient, code, false);
+    const shouldConsume = body.consume === true;
+    const res = await checkTeacherInvite(privateClient, code, shouldConsume);
     if (!res.ok) {
       const probe = await recordFailedInviteProbe(
+        adminClient,
         privateClient,
-        ipHash,
-        ipBanKey,
+        identity,
         'verify_teacher_invite',
       );
       if (probe.banned) {
         return jsonCorsResponse(req, 403, {
           ok: false,
           error: 'banned',
+          category: 'device_quarantine',
+          permanent: probe.permanent,
           bannedUntilMs: probe.bannedUntilMs,
-          reason: 'Phát hiện dò mã mời giáo viên. Địa chỉ truy cập đã bị khóa 24 giờ.',
+          reason: 'Phát hiện dò mã mời giáo viên. Thiết bị truy cập đã bị khóa bảo vệ.',
         });
       }
       return jsonCorsResponse(req, 200, { ok: false, reason: res.reason });
@@ -577,9 +636,12 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    // Constant-time anti-enumeration: run dummy PBKDF2 when account does not exist
+    // so attackers cannot distinguish valid vs invalid IDs by response latency.
     const verify = account
       ? await verifyPasswordHash(password, account.password_hash)
-      : { ok: false, needsRehash: false };
+      : (await derivePbkdf2Sha256Hex(password, 'c10t4-dummy-timing-salt', 100_000),
+        { ok: false, needsRehash: false });
 
     if (!account || !verify.ok) {
       const baseAttempts =
@@ -598,34 +660,30 @@ Deno.serve(async (req: Request) => {
         detail: { attempts: nextAttempts, ipTotalFailures: nextIpTotal },
       });
 
-      // Auto-ban IP on >= 10 cumulative login failures (credential stuffing protection)
+      // Auto-quarantine Device + Fingerprint + IP on >= 10 cumulative login failures
       if (nextIpTotal >= LOGIN_IP_AUTOBAN_THRESHOLD) {
-        const ban = await banEntity(privateClient, {
-          banKey: ipBanKey,
-          banType: 'ip',
+        const incidentId = generateIncidentId();
+        const q = await quarantineAttacker(adminClient, privateClient, {
+          identity,
+          endpoint: 'auth-gateway',
+          eventType: 'login_ip_autobanned',
           reason: `login_bruteforce (${nextIpTotal} failed attempts)`,
+          detail: { incidentId, loginId: lookupKey, ipTotalFailures: nextIpTotal },
         });
-        await Promise.all([
-          writeDbLockout(privateClient, ipLoginLockKey, {
-            failedAttempts: nextIpTotal,
-            lockoutCount: ipLoginState.lockoutCount + 1,
-            lockedUntilMs: ban.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000,
-            updatedAtMs: nowMs,
-          }),
-          recordSecurityEvent(privateClient, {
-            severity: 'critical',
-            eventType: 'login_ip_autobanned',
-            endpoint: 'auth-gateway',
-            ipHash,
-            loginId: lookupKey,
-            detail: { ipTotalFailures: nextIpTotal, bannedUntilMs: ban.bannedUntilMs },
-          }),
-        ]);
+        await writeDbLockout(privateClient, ipLoginLockKey, {
+          failedAttempts: nextIpTotal,
+          lockoutCount: ipLoginState.lockoutCount + 1,
+          lockedUntilMs: q.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000,
+          updatedAtMs: nowMs,
+        });
         return jsonCorsResponse(req, 403, {
           ok: false,
           error: 'banned',
-          bannedUntilMs: ban.bannedUntilMs,
-          message: 'Phát hiện đăng nhập sai liên tục. Địa chỉ truy cập đã bị khóa 24 giờ.',
+          incidentId,
+          category: 'device_quarantine',
+          permanent: q.permanent,
+          bannedUntilMs: q.bannedUntilMs,
+          message: 'Phát hiện đăng nhập sai liên tục. Toàn bộ thiết bị truy cập đã bị khóa bảo vệ.',
         });
       }
 
@@ -675,6 +733,32 @@ Deno.serve(async (req: Request) => {
         error: 'invalid_credentials',
         attemptsRemaining: Math.max(0, LOGIN_MAX_ATTEMPTS - nextAttempts),
         message: 'Mã ID / Email hoặc mật khẩu chưa chính xác.',
+      });
+    }
+
+    // Shared classroom Wi-Fi safeguard: if the IP was banned, only verified GVCN `teacher`
+    // logins (from an unbanned device) can bypass for emergency admin recovery.
+    if (ipOnlyBan.banned && account.kind !== 'teacher') {
+      await applyTarpitDelay(1_600);
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'banned',
+        category: 'intrusion_ban',
+        permanent: ipOnlyBan.permanent,
+        bannedUntilMs: ipOnlyBan.bannedUntilMs,
+        message: 'Địa chỉ mạng đang tạm bị khóa do vi phạm bảo mật.',
+      });
+    }
+
+    // During Global Emergency Lockdown, ONLY verified GVCN homeroom teachers may sign in!
+    if (globalLockdown.active && account.kind !== 'teacher') {
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'global_lockdown',
+        category: 'global_lockdown',
+        message:
+          globalLockdown.reason ||
+          'GVCN đang bật chế độ Phong tỏa Khẩn cấp toàn hệ thống. Chỉ GVCN mới có thể đăng nhập.',
       });
     }
 
@@ -740,6 +824,13 @@ Deno.serve(async (req: Request) => {
         account,
       });
 
+      await upsertSecurityDevice(privateClient, {
+        identity,
+        userId: minted.authUserId,
+        loginId: account.login_id,
+        displayName: account.display_name,
+      });
+
       return jsonCorsResponse(req, 200, {
         ok: true,
         access_token: minted.access_token,
@@ -773,7 +864,18 @@ Deno.serve(async (req: Request) => {
 
   /* ---------- Action 3: register ---------- */
   if (action === 'register') {
-    // Persistent DB sliding-window rate-limit (>= 5 registrations / 15min per IP -> 24h IP ban!)
+    if (globalLockdown.active) {
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'global_lockdown',
+        category: 'global_lockdown',
+        message:
+          globalLockdown.reason ||
+          'Hệ thống đang trong chế độ Phong tỏa Khẩn cấp. Tạm dừng đăng ký tài khoản mới.',
+      });
+    }
+
+    // Persistent DB sliding-window rate-limit (>= 5 registrations / 15min per IP -> 4D quarantine!)
     const regLockKey = `reg_ip:${ipHash}`;
     const nowMs = Date.now();
     const regState = await readDbLockout(privateClient, regLockKey);
@@ -782,23 +884,22 @@ Deno.serve(async (req: Request) => {
     const windowCount = inCurrentWindow ? regState.failedAttempts : 0;
 
     if (windowCount >= REGISTER_MAX_PER_WINDOW) {
-      const ban = await banEntity(privateClient, {
-        banKey: ipBanKey,
-        banType: 'ip',
-        reason: `register_flood (${windowCount} registrations in 15min)`,
-      });
-      await recordSecurityEvent(privateClient, {
-        severity: 'critical',
-        eventType: 'register_ip_autobanned',
+      const incidentId = generateIncidentId();
+      const q = await quarantineAttacker(adminClient, privateClient, {
+        identity,
         endpoint: 'auth-gateway',
-        ipHash,
-        detail: { windowCount, bannedUntilMs: ban.bannedUntilMs },
+        eventType: 'register_ip_autobanned',
+        reason: `register_flood (${windowCount} registrations in 15min)`,
+        detail: { incidentId, windowCount },
       });
       return jsonCorsResponse(req, 403, {
         ok: false,
         error: 'banned',
-        bannedUntilMs: ban.bannedUntilMs,
-        message: 'Đăng ký quá nhiều tài khoản liên tục. Địa chỉ truy cập đã bị khóa 24 giờ.',
+        incidentId,
+        category: 'device_quarantine',
+        permanent: q.permanent,
+        bannedUntilMs: q.bannedUntilMs,
+        message: 'Đăng ký quá nhiều tài khoản liên tục. Thiết bị truy cập đã bị khóa bảo vệ.',
       });
     }
 
@@ -894,17 +995,19 @@ Deno.serve(async (req: Request) => {
       const inviteRes = await checkTeacherInvite(privateClient, teacherInviteCode, true);
       if (!inviteRes.ok) {
         const probe = await recordFailedInviteProbe(
+          adminClient,
           privateClient,
-          ipHash,
-          ipBanKey,
+          identity,
           'register_teacher',
         );
         if (probe.banned) {
           return jsonCorsResponse(req, 403, {
             ok: false,
             error: 'banned',
+            category: 'device_quarantine',
+            permanent: probe.permanent,
             bannedUntilMs: probe.bannedUntilMs,
-            message: 'Phát hiện dò mã mời giáo viên. Địa chỉ truy cập đã bị khóa 24 giờ.',
+            message: 'Phát hiện dò mã mời giáo viên. Thiết bị truy cập đã bị khóa bảo vệ.',
           });
         }
         return jsonCorsResponse(req, 403, {
@@ -1007,6 +1110,13 @@ Deno.serve(async (req: Request) => {
         anonClient,
         privateClient,
         account: newRow,
+      });
+
+      await upsertSecurityDevice(privateClient, {
+        identity,
+        userId: minted.authUserId,
+        loginId,
+        displayName: fullName,
       });
 
       return jsonCorsResponse(req, 201, {

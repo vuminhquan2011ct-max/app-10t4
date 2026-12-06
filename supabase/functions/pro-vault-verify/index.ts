@@ -1,16 +1,18 @@
 /**
- * Supabase Edge Function: `pro-vault-verify` (`P0-6` Active-Defense Server-Side Pro Vault).
+ * Supabase Edge Function: `pro-vault-verify` (Shield v3 Fortress Server-Side Pro Vault).
  *
  * Security model:
  * - Reads `PRO_VAULT_PASSWORD_HASH` & `PRO_VAULT_PIN_HASH` strictly from `Deno.env.get(...)`
  *   (ZERO hardcoded secrets or digests in source).
- * - Checks active IP bans (`private.security_bans`) before processing.
+ * - Checks 4-dimensional bans (`ip`, `device`, `fp`, optional `user`) & Global Emergency
+ *   Lockdown before processing.
  * - Enforces 2-tier independent DB lockouts (`private.security_lockouts`):
- *   (a) Pure IP lockout `pro_ip:<ipHash>` (immune to `deviceId` spoofing; 5 failures -> escalating
- *       cooldown `20s -> 60s -> 180s`, `>= 8` cumulative failures -> automatic 24h IP ban!).
- *   (b) Global lockout `global:pro-vault` (`>= 15` failures across all IPs -> 5-min global cooldown
- *       + `critical` audit alert!).
- * - Records every failure (`warn`) and lockout/ban (`critical`) in `private.security_audit_logs`.
+ *   (a) Pure IP + Device lockout (`pro_ip:<ipHash>` & `pro_dev:<deviceHash>`); 5 failures ->
+ *       escalating cooldown `20s -> 60s -> 180s -> 600s`; `>= 8` failures -> full 4D
+ *       device + fingerprint + IP (+ authenticated user account!) quarantine!
+ *   (b) Global lockout `global:pro-vault` (`>= 15` failures across all IPs -> 5-min global cooldown).
+ * - Issues a short-lived HMAC-SHA256 signed server Vault Session Token (`vaultToken`, 30m TTL)
+ *   bound to `deviceHash` + `userId` on successful unlock.
  */
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
@@ -23,16 +25,19 @@ import {
 import { verifyProVaultSecret } from '../_shared/crypto.ts';
 import {
   applyTarpitDelay,
-  banEntity,
   checkActiveBan,
+  checkGlobalLockdown,
   checkRateLimit,
   clearDbLockout,
-  extractTrustedClientIp,
+  extractClientIdentity,
   generateIncidentId,
-  hashClientIp,
   inspectRequestThreat,
+  quarantineAttacker,
   readDbLockout,
   recordSecurityEvent,
+  safeReadJsonBody,
+  signProVaultToken,
+  upsertSecurityDevice,
   writeDbLockout,
 } from '../_shared/security-defense.ts';
 
@@ -42,17 +47,14 @@ const IP_COOLDOWN_LADDER_MS = [20_000, 60_000, 180_000, 600_000] as const;
 
 const GLOBAL_LOCK_KEY = 'global:pro-vault';
 const GLOBAL_FAILURE_THRESHOLD = 15;
-const GLOBAL_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
-const GLOBAL_WINDOW_MS = 15 * 60 * 1000; // 15-minute rolling failure window
+const GLOBAL_COOLDOWN_MS = 5 * 60 * 1000;
+const GLOBAL_WINDOW_MS = 15 * 60 * 1000;
 
-function getPrivateClient() {
-  const url = Deno.env.get('SUPABASE_URL')?.trim();
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
-  if (!url || !serviceKey) return null;
-  return createClient(url, serviceKey, {
-    db: { schema: 'private' },
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
+function extractBearerToken(req: Request): string | null {
+  const header = req.headers.get('authorization')?.trim() ?? '';
+  if (!header.toLowerCase().startsWith('bearer ')) return null;
+  const token = header.slice(7).trim();
+  return token.length > 0 ? token : null;
 }
 
 Deno.serve(async (req: Request) => {
@@ -66,54 +68,130 @@ Deno.serve(async (req: Request) => {
     return jsonCorsResponse(req, 405, { ok: false, error: 'method_not_allowed' });
   }
 
-  const privateClient = getPrivateClient();
-  const clientIp = extractTrustedClientIp(req);
-  const ipHash = await hashClientIp(clientIp);
-  const ipBanKey = `ip:${ipHash}`;
+  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim() ?? '';
+  const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY')?.trim() ?? '';
+  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ?? '';
 
-  // 1. Reject actively banned IPs immediately (with bounded server tarpit)
-  const activeBan = await checkActiveBan(privateClient, [ipBanKey]);
-  if (activeBan.banned) {
-    await recordSecurityEvent(privateClient, {
-      severity: 'warn',
-      eventType: 'pro_vault_banned_attempt',
-      endpoint: 'pro-vault-verify',
-      ipHash,
-      detail: { reason: activeBan.reason, bannedUntilMs: activeBan.bannedUntilMs },
-    });
-    await applyTarpitDelay(1_600);
-    return jsonCorsResponse(req, 403, {
-      ok: false,
-      error: 'banned',
-      bannedUntilMs: activeBan.bannedUntilMs,
-      message: 'Địa chỉ truy cập đang tạm bị khóa do vi phạm bảo mật.',
-    });
+  const adminClient =
+    supabaseUrl && serviceRoleKey
+      ? createClient(supabaseUrl, serviceRoleKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        })
+      : null;
+  const privateClient =
+    supabaseUrl && serviceRoleKey
+      ? createClient(supabaseUrl, serviceRoleKey, {
+          db: { schema: 'private' },
+          auth: { persistSession: false, autoRefreshToken: false },
+        })
+      : null;
+
+  const bodyRes = await safeReadJsonBody(req, 16_384);
+  if (!bodyRes.ok) {
+    return jsonCorsResponse(req, bodyRes.status, { ok: false, error: bodyRes.error });
+  }
+  const body = bodyRes.body;
+
+  const identity = await extractClientIdentity(req, body);
+
+  // Resolve optional caller JWT so authenticated attackers get account + device quarantine
+  // while verified GVCN teachers retain emergency access during Global Lockdown.
+  let callerUserId: string | null = null;
+  let callerIsTeacher = false;
+  const token = extractBearerToken(req);
+  if (token && supabaseUrl && supabaseAnonKey && token !== supabaseAnonKey) {
+    try {
+      const authClient = createClient(supabaseUrl, supabaseAnonKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: userData } = await authClient.auth.getUser(token);
+      if (userData?.user) {
+        callerUserId = userData.user.id;
+        if (adminClient) {
+          const { data: prof } = await adminClient
+            .from('profiles')
+            .select('role, status')
+            .eq('id', callerUserId)
+            .maybeSingle<{ role?: string | null; status?: string | null }>();
+          callerIsTeacher = prof?.role === 'teacher' && prof?.status === 'approved';
+        }
+      }
+    } catch {
+      // Ignore invalid optional JWT
+    }
+  }
+
+  const allBanKeys = callerUserId
+    ? [...identity.banKeys, `user:${callerUserId}`]
+    : identity.banKeys;
+
+  // 1. Reject actively banned IP / Device / Fingerprint / User immediately
+  if (!callerIsTeacher) {
+    const [activeBan, lockdown] = await Promise.all([
+      checkActiveBan(privateClient, allBanKeys),
+      checkGlobalLockdown(privateClient),
+    ]);
+
+    if (activeBan.banned) {
+      await recordSecurityEvent(privateClient, {
+        severity: 'warn',
+        eventType: 'pro_vault_banned_attempt',
+        endpoint: 'pro-vault-verify',
+        ipHash: identity.ipHash,
+        userId: callerUserId,
+        detail: {
+          banKey: activeBan.banKey,
+          reason: activeBan.reason,
+          permanent: activeBan.permanent,
+          bannedUntilMs: activeBan.bannedUntilMs,
+        },
+      });
+      await applyTarpitDelay(1_600);
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'banned',
+        category: activeBan.banKey.startsWith('device:') || activeBan.banKey.startsWith('fp:')
+          ? 'device_quarantine'
+          : 'intrusion_ban',
+        permanent: activeBan.permanent,
+        bannedUntilMs: activeBan.bannedUntilMs,
+        message: 'Thiết bị hoặc địa chỉ truy cập đang bị khóa do vi phạm bảo mật.',
+      });
+    }
+
+    if (lockdown.active) {
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'global_lockdown',
+        category: 'global_lockdown',
+        message: lockdown.reason || 'Hệ thống đang trong chế độ Phong tỏa Khẩn cấp.',
+      });
+    }
   }
 
   // 1b. Burst rate-limit guard on Pro Vault (20 req / 60s per IP)
-  const rl = await checkRateLimit(privateClient, `rl:provault:${ipHash}`, 20, 60_000);
+  const rl = await checkRateLimit(privateClient, `rl:provault:${identity.ipHash}`, 20, 60_000);
   if (!rl.allowed) {
-    if (rl.count >= 40) {
+    if (rl.count >= 40 && !callerIsTeacher) {
       const incidentId = generateIncidentId();
-      const ban = await banEntity(privateClient, {
-        banKey: ipBanKey,
-        banType: 'ip',
-        reason: 'Automated brute-force burst on pro-vault-verify (>= 40 req/min)',
-      });
-      await recordSecurityEvent(privateClient, {
-        severity: 'critical',
-        eventType: 'pro_vault_burst_autoban',
+      const q = await quarantineAttacker(adminClient, privateClient, {
+        identity,
+        userId: callerUserId,
+        userJwt: token,
         endpoint: 'pro-vault-verify',
-        ipHash,
-        detail: { incidentId, count: rl.count, bannedUntilMs: ban.bannedUntilMs },
+        eventType: 'pro_vault_burst_autoban',
+        reason: 'Automated brute-force burst on pro-vault-verify (>= 40 req/min)',
+        detail: { incidentId, count: rl.count },
       });
       await applyTarpitDelay(2_000);
       return jsonCorsResponse(req, 403, {
         ok: false,
         error: 'banned',
         incidentId,
-        bannedUntilMs: ban.bannedUntilMs,
-        message: 'Phát hiện dò mã Pro Vault tự động. Địa chỉ đã bị khóa bảo vệ.',
+        category: 'device_quarantine',
+        permanent: q.permanent,
+        bannedUntilMs: q.bannedUntilMs,
+        message: 'Phát hiện dò mã Pro Vault tự động. Toàn bộ thiết bị đã bị khóa bảo vệ.',
       });
     }
     return jsonCorsResponse(
@@ -128,37 +206,22 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  let body: Record<string, unknown>;
-  try {
-    const parsed = await req.json();
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return jsonCorsResponse(req, 400, { ok: false, error: 'invalid_json' });
-    }
-    body = parsed as Record<string, unknown>;
-  } catch {
-    return jsonCorsResponse(req, 400, { ok: false, error: 'invalid_json' });
-  }
-
-  // 1c. Multi-signal AI Bot, Headless Automation, Exploit Scanner & Honeypot Detection
+  // 1c. Multi-signal AI Bot, Headless Automation, Exploit Scanner, WAF & Honeypot Detection
   const threat = inspectRequestThreat(req, body);
-  if (threat.shouldBan) {
+  if (threat.shouldBan && !callerIsTeacher) {
     const incidentId = generateIncidentId();
-    const ban = await banEntity(privateClient, {
-      banKey: ipBanKey,
-      banType: 'ip',
-      reason: `Shield v2 (${threat.category}) on pro-vault: ${threat.reasons.join(', ')}`,
-    });
-    await recordSecurityEvent(privateClient, {
-      severity: 'critical',
-      eventType: `blocked_${threat.category}`,
+    const q = await quarantineAttacker(adminClient, privateClient, {
+      identity,
+      userId: callerUserId,
+      userJwt: token,
       endpoint: 'pro-vault-verify',
-      ipHash,
+      eventType: `blocked_${threat.category}`,
+      reason: `Shield v3 (${threat.category}) on pro-vault: ${threat.reasons.join(', ')}`,
       detail: {
         incidentId,
         category: threat.category,
         reasons: threat.reasons,
         userAgent: threat.userAgent,
-        bannedUntilMs: ban.bannedUntilMs,
       },
     });
     await applyTarpitDelay(2_200);
@@ -167,8 +230,9 @@ Deno.serve(async (req: Request) => {
       error: 'banned',
       incidentId,
       category: threat.category,
-      bannedUntilMs: ban.bannedUntilMs,
-      message: 'Phát hiện công cụ tự động / AI bot tại Gói Pro. Phiên truy cập đã bị khóa.',
+      permanent: q.permanent,
+      bannedUntilMs: q.bannedUntilMs,
+      message: 'Phát hiện công cụ tự động / AI bot tại Gói Pro. Thiết bị đã bị khóa bảo vệ.',
     });
   }
 
@@ -198,16 +262,19 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // 2. Enforce 2-tier independent DB lockout: (a) pure IP AND (b) global Pro Vault
-  const ipLockKey = `pro_ip:${ipHash}`;
+  // 2. Enforce independent DB lockout across IP, Device, and Global Pro Vault
+  const ipLockKey = `pro_ip:${identity.ipHash}`;
+  const devLockKey = identity.deviceHash ? `pro_dev:${identity.deviceHash}` : null;
   const nowMs = Date.now();
-  const [ipLock, globalLock] = await Promise.all([
+  const [ipLock, devLock, globalLock] = await Promise.all([
     readDbLockout(privateClient, ipLockKey),
+    devLockKey ? readDbLockout(privateClient, devLockKey) : Promise.resolve(null),
     readDbLockout(privateClient, GLOBAL_LOCK_KEY),
   ]);
 
   const activeLockedUntil = Math.max(
     ipLock.lockedUntilMs > nowMs ? ipLock.lockedUntilMs : 0,
+    devLock && devLock.lockedUntilMs > nowMs ? devLock.lockedUntilMs : 0,
     globalLock.lockedUntilMs > nowMs ? globalLock.lockedUntilMs : 0,
   );
 
@@ -230,25 +297,38 @@ Deno.serve(async (req: Request) => {
   const matched = await verifyProVaultSecret(mode, normalizedSecret, expectedHash);
 
   if (matched) {
+    const signed = await signProVaultToken({
+      mode,
+      deviceHash: identity.deviceHash,
+      userId: callerUserId,
+    });
     await Promise.all([
       clearDbLockout(privateClient, ipLockKey),
+      devLockKey ? clearDbLockout(privateClient, devLockKey) : Promise.resolve(),
+      upsertSecurityDevice(privateClient, { identity, userId: callerUserId }),
       recordSecurityEvent(privateClient, {
         severity: 'info',
         eventType: 'pro_vault_unlocked',
         endpoint: 'pro-vault-verify',
-        ipHash,
-        detail: { mode },
+        ipHash: identity.ipHash,
+        userId: callerUserId,
+        detail: { mode, deviceHashPrefix: identity.deviceHash?.slice(0, 12) ?? null },
       }),
     ]);
     return jsonCorsResponse(req, 200, {
       ok: true,
       mode,
       verifiedAt: new Date(nowMs).toISOString(),
+      vaultToken: signed.token,
+      vaultTokenExpiresAtMs: signed.expiresAtMs,
     });
   }
 
-  // 4. Failure path: update both pure-IP cumulative counter and global Pro Vault counter
+  // 4. Failure path: update IP, Device, and Global counters
   const nextIpCumulative = ipLock.failedAttempts + 1;
+  const nextDevCumulative = (devLock?.failedAttempts ?? 0) + 1;
+  const effectiveCumulative = Math.max(nextIpCumulative, nextDevCumulative);
+
   const globalExpiredOrStale =
     (globalLock.lockedUntilMs > 0 && globalLock.lockedUntilMs <= nowMs) ||
     (globalLock.updatedAtMs > 0 && nowMs - globalLock.updatedAtMs > GLOBAL_WINDOW_MS);
@@ -268,7 +348,8 @@ Deno.serve(async (req: Request) => {
         severity: 'critical',
         eventType: 'pro_vault_global_lockout',
         endpoint: 'pro-vault-verify',
-        ipHash,
+        ipHash: identity.ipHash,
+        userId: callerUserId,
         detail: {
           mode,
           globalFailures: nextGlobalAttempts,
@@ -285,59 +366,69 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // Log every invalid attempt (`warn`)
   await recordSecurityEvent(privateClient, {
     severity: 'warn',
     eventType: 'pro_vault_invalid_secret',
     endpoint: 'pro-vault-verify',
-    ipHash,
+    ipHash: identity.ipHash,
+    userId: callerUserId,
     detail: {
       mode,
       ipCumulativeFailures: nextIpCumulative,
+      deviceCumulativeFailures: nextDevCumulative,
       globalFailures: nextGlobalAttempts,
     },
   });
 
-  // Auto-ban IP for 24h at >= 8 cumulative failures
-  if (nextIpCumulative >= IP_AUTOBAN_THRESHOLD) {
-    const ban = await banEntity(privateClient, {
-      banKey: ipBanKey,
-      banType: 'ip',
-      reason: `pro_vault_bruteforce (${nextIpCumulative} failed attempts)`,
+  // Auto-quarantine Device + Fingerprint + IP (+ Account) at >= 8 cumulative failures
+  if (effectiveCumulative >= IP_AUTOBAN_THRESHOLD && !callerIsTeacher) {
+    const incidentId = generateIncidentId();
+    const q = await quarantineAttacker(adminClient, privateClient, {
+      identity,
+      userId: callerUserId,
+      userJwt: token,
+      endpoint: 'pro-vault-verify',
+      eventType: 'pro_vault_ip_autobanned',
+      reason: `pro_vault_bruteforce (${effectiveCumulative} failed attempts)`,
+      detail: { incidentId, mode, effectiveCumulative },
     });
+    const untilMs = q.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000;
     await Promise.all([
       writeDbLockout(privateClient, ipLockKey, {
         failedAttempts: nextIpCumulative,
         lockoutCount: ipLock.lockoutCount + 1,
-        lockedUntilMs: ban.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000,
+        lockedUntilMs: untilMs,
         updatedAtMs: nowMs,
       }),
-      recordSecurityEvent(privateClient, {
-        severity: 'critical',
-        eventType: 'pro_vault_ip_autobanned',
-        endpoint: 'pro-vault-verify',
-        ipHash,
-        detail: {
-          mode,
-          ipCumulativeFailures: nextIpCumulative,
-          bannedUntilMs: ban.bannedUntilMs,
-          strikeCount: ban.strikeCount,
-        },
-      }),
+      devLockKey
+        ? writeDbLockout(privateClient, devLockKey, {
+            failedAttempts: nextDevCumulative,
+            lockoutCount: (devLock?.lockoutCount ?? 0) + 1,
+            lockedUntilMs: untilMs,
+            updatedAtMs: nowMs,
+          })
+        : Promise.resolve(),
     ]);
 
     return jsonCorsResponse(req, 403, {
       ok: false,
       error: 'banned',
-      bannedUntilMs: ban.bannedUntilMs,
+      incidentId,
+      category: 'device_quarantine',
+      permanent: q.permanent,
+      bannedUntilMs: q.bannedUntilMs,
       attemptsRemaining: 0,
-      message: 'Phát hiện thử mật khẩu liên tục. Địa chỉ truy cập đã bị khóa 24 giờ.',
+      message:
+        'Phát hiện thử mật khẩu Gói Pro liên tục. Thiết bị và địa chỉ truy cập đã bị khóa bảo vệ.',
     });
   }
 
-  // Trigger IP lockout cooldown at >= 5 failures
-  if (nextIpCumulative >= IP_LOCKOUT_THRESHOLD) {
-    const cooldownIdx = Math.min(ipLock.lockoutCount, IP_COOLDOWN_LADDER_MS.length - 1);
+  // Trigger lockout cooldown at >= 5 failures
+  if (effectiveCumulative >= IP_LOCKOUT_THRESHOLD) {
+    const cooldownIdx = Math.min(
+      Math.max(ipLock.lockoutCount, devLock?.lockoutCount ?? 0),
+      IP_COOLDOWN_LADDER_MS.length - 1,
+    );
     const ipLockedUntilMs = nowMs + IP_COOLDOWN_LADDER_MS[cooldownIdx];
     const effectiveLockedUntilMs = Math.max(ipLockedUntilMs, globalLockedUntilMs);
 
@@ -348,14 +439,23 @@ Deno.serve(async (req: Request) => {
         lockedUntilMs: ipLockedUntilMs,
         updatedAtMs: nowMs,
       }),
+      devLockKey
+        ? writeDbLockout(privateClient, devLockKey, {
+            failedAttempts: nextDevCumulative,
+            lockoutCount: (devLock?.lockoutCount ?? 0) + 1,
+            lockedUntilMs: ipLockedUntilMs,
+            updatedAtMs: nowMs,
+          })
+        : Promise.resolve(),
       recordSecurityEvent(privateClient, {
         severity: 'critical',
         eventType: 'pro_vault_ip_lockout',
         endpoint: 'pro-vault-verify',
-        ipHash,
+        ipHash: identity.ipHash,
+        userId: callerUserId,
         detail: {
           mode,
-          ipCumulativeFailures: nextIpCumulative,
+          effectiveCumulative,
           lockedUntilMs: effectiveLockedUntilMs,
         },
       }),
@@ -369,17 +469,27 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  await writeDbLockout(privateClient, ipLockKey, {
-    failedAttempts: nextIpCumulative,
-    lockoutCount: ipLock.lockoutCount,
-    lockedUntilMs: 0,
-    updatedAtMs: nowMs,
-  });
+  await Promise.all([
+    writeDbLockout(privateClient, ipLockKey, {
+      failedAttempts: nextIpCumulative,
+      lockoutCount: ipLock.lockoutCount,
+      lockedUntilMs: 0,
+      updatedAtMs: nowMs,
+    }),
+    devLockKey
+      ? writeDbLockout(privateClient, devLockKey, {
+          failedAttempts: nextDevCumulative,
+          lockoutCount: devLock?.lockoutCount ?? 0,
+          lockedUntilMs: 0,
+          updatedAtMs: nowMs,
+        })
+      : Promise.resolve(),
+  ]);
 
   return jsonCorsResponse(req, 401, {
     ok: false,
     error: 'invalid_secret',
-    attemptsRemaining: Math.max(0, IP_LOCKOUT_THRESHOLD - nextIpCumulative),
+    attemptsRemaining: Math.max(0, IP_LOCKOUT_THRESHOLD - effectiveCumulative),
     ...(globalLockedUntilMs > 0 ? { lockedUntilMs: globalLockedUntilMs } : {}),
   });
 });

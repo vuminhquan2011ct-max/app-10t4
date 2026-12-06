@@ -42,6 +42,8 @@ import { GROUP_PRESETS } from '@/constants/entry-meta';
 import { Radius, Shadow, Spacing, type ThemeColor } from '@/constants/theme';
 import { SUBJECT_TEACHER_PRESETS } from '@/constants/utilities-meta';
 import { useBrandGradient, useIsDark, useTheme } from '@/hooks/use-theme';
+import { activateShieldLock } from '@/lib/client-shield';
+import { reportSecurityTrapRemote } from '@/lib/server-security';
 import {
   isLoginIdTaken,
   normalizeLoginIdDisplay,
@@ -1846,6 +1848,8 @@ function MainAuthPortal() {
 
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  // Invisible Shield v3 Honeypot decoy field (humans never see or focus it; bots autofill it)
+  const [authHpTrap, setAuthHpTrap] = useState('');
 
   const regIdCheck = useLiveIdAvailability(regLoginId, regRole);
 
@@ -1882,6 +1886,19 @@ function MainAuthPortal() {
   };
 
   const handleLogin = async () => {
+    if (authHpTrap.trim().length > 0) {
+      activateShieldLock({
+        category: 'honeypot_trap',
+        reason: 'Phát hiện bot / AI tự động điền ô bẫy Honeypot tại cổng đăng nhập Lớp 10T4.',
+        signals: ['honeypot_auth_login'],
+      });
+      void reportSecurityTrapRemote({
+        trapType: 'honeypot_form',
+        path: '/auth/login',
+        signals: ['honeypot_auth_login'],
+      });
+      return;
+    }
     setLocalError(null);
     setUnconfirmedLoginEmail(null);
     auth.clearError();
@@ -1957,6 +1974,19 @@ function MainAuthPortal() {
   };
 
   const handleRegister = async () => {
+    if (authHpTrap.trim().length > 0) {
+      activateShieldLock({
+        category: 'honeypot_trap',
+        reason: 'Phát hiện bot / AI tự động điền ô bẫy Honeypot tại cổng đăng ký Lớp 10T4.',
+        signals: ['honeypot_auth_register'],
+      });
+      void reportSecurityTrapRemote({
+        trapType: 'honeypot_form',
+        path: '/auth/register',
+        signals: ['honeypot_auth_register'],
+      });
+      return;
+    }
     setLocalError(null);
     auth.clearError();
 
@@ -2213,6 +2243,20 @@ function MainAuthPortal() {
               {/* Main Login Form */}
               {subView === 'login' ? (
                 <View style={styles.formStack}>
+                  {/* Invisible Shield v3 Honeypot field */}
+                  <View
+                    accessible={false}
+                    importantForAccessibility="no-hide-descendants"
+                    pointerEvents="none"
+                    style={{ position: 'absolute', left: -9999, width: 1, height: 1, opacity: 0 }}>
+                    <TextInput
+                      value={authHpTrap}
+                      onChangeText={setAuthHpTrap}
+                      autoComplete="off"
+                      tabIndex={-1}
+                      placeholder="company_website"
+                    />
+                  </View>
                   {/* Role Selector Pill */}
                   <View style={styles.twoColRow}>
                     {(

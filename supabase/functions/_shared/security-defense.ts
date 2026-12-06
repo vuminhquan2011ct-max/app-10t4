@@ -1,24 +1,32 @@
 /**
- * 5-Layer Active Defense Engine for Class 10T4 Supabase Edge Functions.
+ * Shield v3 Fortress — Multi-Dimensional Active Defense & Device Quarantine Engine
+ * for Class 10T4 Supabase Edge Functions.
  *
  * Capabilities:
- * 1. Spoofing-resistant trusted IP extraction (`extractTrustedClientIp`) + privacy-safe `hashClientIp`.
- * 2. Persistent active ban enforcement (`checkActiveBan`, `banEntity`) against `private.security_bans`.
- * 3. Persistent cross-isolate DB lockouts (`readDbLockout`, `writeDbLockout`, `clearDbLockout`)
- *    against `private.security_lockouts` with bounded isolate-memory fallback.
- * 4. Immutable security audit logging (`recordSecurityEvent`) into `private.security_audit_logs`
- *    plus non-blocking 4s-timeout critical webhook alerts (`SECURITY_ALERT_WEBHOOK_URL`).
- * 5. Active kill-switch (`blockAndRevokeUser`): bans user + IP, marks `public.profiles.status = 'blocked'`,
- *    revokes all Supabase Auth JWT sessions globally (`auth.admin.signOut`), and logs critical alert.
+ * 1. Spoofing-resistant trusted IP extraction (`extractTrustedClientIp`) + server-peppered
+ *    privacy-safe hashing (`hashClientIp`, `hashDeviceId`, `hashDeviceFingerprint`).
+ * 2. 4-Dimensional Persistent Ban Enforcement (`ip`, `device`, `fp`, `user`) against
+ *    `private.security_bans` with auto-escalation `24h -> 72h -> 7d -> PERMANENT`.
+ * 3. Full Device & Account Quarantine (`quarantineAttacker` + `blockAndRevokeUser`):
+ *    simultaneously bans IP + Device ID + Hardware/Browser Fingerprint + User Account,
+ *    marks `private.security_devices.quarantined = true`, sets `public.profiles.status = 'blocked'`,
+ *    revokes all Supabase Auth JWTs globally (`auth.admin.signOut`), and fires critical webhook alerts.
+ * 4. Global Emergency Panic Mode (`checkGlobalLockdown`) backed by `private.security_system_state`.
+ * 5. Expanded WAF / Threat Inspector catching AI scrapers, headless & stealth automation,
+ *    `Sec-CH-UA` headless hints, exploit scanners, honeypots, SQLi/XSS, Command Injection,
+ *    SSRF metadata probes, SSTI/JNDI, and client tamper signals with ZERO human false positives.
+ * 6. Magic-byte upload inspection (`verifyUploadMagicBytes`) blocking disguised executables/HTML/SVG.
+ * 7. Atomic cross-isolate sliding-window rate limiter & persistent DB lockouts.
+ * 8. HMAC-SHA256 signed short-lived Pro Vault session tokens (`signProVaultToken`).
  *
  * Uses strictly Web Standards + structural client interfaces (no `esm.sh` runtime import) so it
  * executes identically in Supabase Deno Edge Runtime, single-file bundles, and Node unit tests.
  */
 
-import { sha256Hex } from './crypto.ts';
+import { bytesToHex, sha256Hex, timingSafeEqualHex } from './crypto.ts';
 
 export type SecuritySeverity = 'info' | 'warn' | 'critical';
-export type BanType = 'ip' | 'user' | 'device';
+export type BanType = 'ip' | 'user' | 'device' | 'fp';
 
 export interface DbLockoutRecord {
   failedAttempts: number;
@@ -37,6 +45,28 @@ export type ActiveBanResult =
     }
   | { banned: false };
 
+export interface GlobalLockdownStatus {
+  active: boolean;
+  reason: string | null;
+  activatedAt: string | null;
+}
+
+export interface ClientIdentity {
+  clientIp: string;
+  ipHash: string;
+  ipBanKey: string;
+  deviceId: string | null;
+  deviceHash: string | null;
+  deviceBanKey: string | null;
+  deviceFp: string | null;
+  fpHash: string | null;
+  fpBanKey: string | null;
+  platform: string;
+  country: string | null;
+  userAgent: string;
+  banKeys: string[];
+}
+
 export interface SecurityEventInput {
   severity: SecuritySeverity;
   eventType: string;
@@ -50,6 +80,7 @@ export interface SecurityEventInput {
 /** Structural subset of `SupabaseClient` (`db: { schema: 'private' }`). */
 export interface SecurityPrivateClient {
   from: (table: string) => any; // eslint-disable-line @typescript-eslint/no-explicit-any
+  rpc?: (fn: string, args?: Record<string, unknown>) => Promise<{ data: any; error: any }>; // eslint-disable-line @typescript-eslint/no-explicit-any
 }
 
 /** Structural subset of `SupabaseClient` (`service_role`, default `public` schema). */
@@ -70,6 +101,8 @@ const DEFAULT_BAN_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours
 const WEBHOOK_TIMEOUT_MS = 4_000;
 const MAX_MEM_ENTRIES = 2_000;
 const MAX_TARPIT_DELAY_MS = 3_500;
+const LOCKDOWN_CACHE_TTL_MS = 10_000;
+const PRO_VAULT_TOKEN_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
 export type ThreatCategory =
   | 'none'
@@ -77,7 +110,10 @@ export type ThreatCategory =
   | 'headless_automation'
   | 'exploit_scanner'
   | 'honeypot_trap'
-  | 'injection_payload';
+  | 'injection_payload'
+  | 'command_injection'
+  | 'ssrf_probe'
+  | 'client_tamper';
 
 export interface ThreatInspectionResult {
   threatScore: number;
@@ -110,20 +146,50 @@ const HEADLESS_AUTOMATION_UA_REGEX =
 const EXPLOIT_SCANNER_UA_REGEX =
   /\b(sqlmap|nikto|nuclei|gobuster|ffuf|dirbuster|wpscan|burpsuite|acunetix|nessus|masscan|zgrab|hydra|commix|wfuzz|nmap|openvas|havij|netsparker|metasploit|jaeles|dalfox)\b/i;
 
-const INJECTION_PAYLOAD_PATTERNS: readonly { name: string; regex: RegExp }[] = [
+const INJECTION_PAYLOAD_PATTERNS: readonly {
+  name: string;
+  category: ThreatCategory;
+  regex: RegExp;
+}[] = [
   {
     name: 'sqli_union_or_comment',
-    regex: /(?:\bunion\s+(?:all\s+)?select\b|\bor\s+1\s*=\s*1\b|'\s*or\s*'1'\s*=\s*'1|;\s*drop\s+table\b|\bpg_sleep\s*\(|\bwaitfor\s+delay\b|\binformation_schema\b)/i,
+    category: 'injection_payload',
+    regex:
+      /(?:\bunion\s+(?:all\s+)?select\b|\bor\s+1\s*=\s*1\b|'\s*or\s*'1'\s*=\s*'1|;\s*drop\s+table\b|\bpg_sleep\s*\(|\bwaitfor\s+delay\b|\binformation_schema\b)/i,
   },
   {
     name: 'path_traversal_secret_probe',
-    regex: /(?:\.\.[/\\]\.\.[/\\]|\/etc\/passwd|\/proc\/self\/environ|\/\.env(?:\.local|\.production)?\b|\/wp-admin\b|\/phpmyadmin\b)/i,
+    category: 'injection_payload',
+    regex:
+      /(?:\.\.[/\\]\.\.[/\\]|\/etc\/passwd|\/proc\/self\/environ|\/\.env(?:\.local|\.production)?\b|\/wp-admin\b|\/phpmyadmin\b)/i,
   },
   {
     name: 'xss_or_proto_pollution',
-    regex: /(?:<\s*script\b|javascript\s*:\s*[^/\s]|on(?:error|load)\s*=\s*['"]?[^'"]*\(|__proto__|constructor\s*\.\s*prototype)/i,
+    category: 'injection_payload',
+    regex:
+      /(?:<\s*script\b|javascript\s*:\s*[^/\s]|on(?:error|load)\s*=\s*['"]?[^'"]*\(|__proto__|constructor\s*\.\s*prototype)/i,
+  },
+  {
+    name: 'command_or_shell_injection',
+    category: 'command_injection',
+    regex:
+      /(?:;\s*(?:cat|ls|id|whoami|uname|curl|wget|bash|sh|nc)\b|\$\(\s*(?:cat|id|whoami|curl|wget|sh|bash)\b|\/bin\/(?:sh|bash)\b)/i,
+  },
+  {
+    name: 'ssrf_metadata_or_jndi',
+    category: 'ssrf_probe',
+    regex:
+      /(?:169\.254\.169\.254|metadata\.google\.internal|\bgopher:\/\/|\bfile:\/\/\/etc\/|\$\{jndi:(?:ldap|rmi|dns):|\{\{\s*constructor\s*\.\s*constructor)/i,
   },
 ];
+
+const CONFIRMED_CLIENT_TAMPER_FLAGS = new Set([
+  'devtools_role_escalation_teacher',
+  'forged_unauthenticated_teacher_session',
+  'dom_tamper',
+  'quarantine_storage_evasion',
+  'session_auth_uid_mismatch',
+]);
 
 const HONEYPOT_BODY_KEYS = ['_hp_field', 'hp_trap', 'company_website', 'trapToken'] as const;
 
@@ -143,6 +209,7 @@ type MemBanRecord = {
 const memLockouts = new Map<string, DbLockoutRecord>();
 const memBans = new Map<string, MemBanRecord>();
 const memRateLimits = new Map<string, MemRateLimitRecord>();
+let cachedLockdown: { value: GlobalLockdownStatus; fetchedAtMs: number } | null = null;
 
 function readEnvVar(key: string): string | undefined {
   const denoEnv = (
@@ -162,7 +229,6 @@ function normalizeValidIp(raw: string | null | undefined): string | null {
   let candidate = raw.trim();
   if (!candidate || candidate.length > 64) return null;
 
-  // Strip optional brackets and IPv4 port suffix (e.g. "[::1]:443" or "203.0.113.5:54321")
   if (candidate.startsWith('[')) {
     const endBracket = candidate.indexOf(']');
     if (endBracket > 1) {
@@ -209,9 +275,135 @@ export function extractTrustedClientIp(req: Request): string {
   return 'unknown-ip';
 }
 
-/** Deterministic privacy-safe SHA-256 hash of client IP for ban & lockout keys. */
+function getOptionalHashPepper(): string {
+  return readEnvVar('SECURITY_HASH_PEPPER')?.trim() ?? '';
+}
+
+/** Deterministic privacy-safe SHA-256 hash of client IP (peppered when `SECURITY_HASH_PEPPER` is set). */
 export async function hashClientIp(ip: string): Promise<string> {
-  return sha256Hex(`class10t4-ip:${ip.trim().toLowerCase() || 'unknown-ip'}`);
+  const pepper = getOptionalHashPepper();
+  const normalized = ip.trim().toLowerCase() || 'unknown-ip';
+  return sha256Hex(
+    pepper ? `class10t4-ip:${pepper}:${normalized}` : `class10t4-ip:${normalized}`,
+  );
+}
+
+/** Deterministic privacy-safe SHA-256 hash of a client Device ID (`X-10T4-Device-Id`). */
+export async function hashDeviceId(deviceId: string): Promise<string> {
+  const pepper = getOptionalHashPepper();
+  const normalized = deviceId.trim().toLowerCase();
+  return sha256Hex(
+    pepper ? `class10t4-dev:${pepper}:${normalized}` : `class10t4-dev:${normalized}`,
+  );
+}
+
+/** Deterministic privacy-safe SHA-256 hash of a hardware/browser fingerprint (`X-10T4-Device-Fp`). */
+export async function hashDeviceFingerprint(deviceFp: string): Promise<string> {
+  const pepper = getOptionalHashPepper();
+  const normalized = deviceFp.trim().toLowerCase();
+  return sha256Hex(
+    pepper ? `class10t4-fp:${pepper}:${normalized}` : `class10t4-fp:${normalized}`,
+  );
+}
+
+function sanitizeDeviceToken(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  if (clean.length < 8 || clean.length > 128) return null;
+  if (!/^[a-z0-9._:-]+$/i.test(clean)) return null;
+  return clean;
+}
+
+/**
+ * Extracts all 3 network/machine identity dimensions (`ip`, `device`, `fp`) from
+ * request headers & optional JSON body so every Edge Function enforces unified 4D bans.
+ */
+export async function extractClientIdentity(
+  req: Request,
+  body?: Record<string, unknown> | null,
+): Promise<ClientIdentity> {
+  const clientIp = extractTrustedClientIp(req);
+  const ipHash = await hashClientIp(clientIp);
+  const ipBanKey = `ip:${ipHash}`;
+
+  const rawDeviceId =
+    sanitizeDeviceToken(req.headers.get('x-10t4-device-id')) ??
+    sanitizeDeviceToken(body?.deviceId);
+  const rawDeviceFp =
+    sanitizeDeviceToken(req.headers.get('x-10t4-device-fp')) ??
+    sanitizeDeviceToken(body?.deviceFp);
+
+  const [deviceHash, fpHash] = await Promise.all([
+    rawDeviceId ? hashDeviceId(rawDeviceId) : Promise.resolve(null),
+    rawDeviceFp ? hashDeviceFingerprint(rawDeviceFp) : Promise.resolve(null),
+  ]);
+
+  const deviceBanKey = deviceHash ? `device:${deviceHash}` : null;
+  const fpBanKey = fpHash ? `fp:${fpHash}` : null;
+
+  const banKeys = [ipBanKey];
+  if (deviceBanKey) banKeys.push(deviceBanKey);
+  if (fpBanKey) banKeys.push(fpBanKey);
+
+  const rawPlatform = (req.headers.get('x-10t4-platform') ?? '').trim().toLowerCase();
+  const platform =
+    rawPlatform === 'web' || rawPlatform === 'ios' || rawPlatform === 'android'
+      ? rawPlatform
+      : 'unknown';
+
+  return {
+    clientIp,
+    ipHash,
+    ipBanKey,
+    deviceId: rawDeviceId,
+    deviceHash,
+    deviceBanKey,
+    deviceFp: rawDeviceFp,
+    fpHash,
+    fpBanKey,
+    platform,
+    country: (req.headers.get('cf-ipcountry') ?? '').trim().slice(0, 8) || null,
+    userAgent: (req.headers.get('user-agent') ?? '').trim().slice(0, 300),
+    banKeys,
+  };
+}
+
+/** Safely parses a JSON request body with a strict max-byte guard against memory DoS. */
+export async function safeReadJsonBody(
+  req: Request,
+  maxBytes = 65_536,
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; status: number; error: string }> {
+  const contentLenRaw = req.headers.get('content-length');
+  if (contentLenRaw) {
+    const declared = Number(contentLenRaw);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { ok: false, status: 413, error: 'payload_too_large' };
+    }
+  }
+
+  let rawText: string;
+  try {
+    rawText = await req.text();
+  } catch {
+    return { ok: false, status: 400, error: 'invalid_json' };
+  }
+
+  if (rawText.length > maxBytes) {
+    return { ok: false, status: 413, error: 'payload_too_large' };
+  }
+  if (!rawText.trim()) {
+    return { ok: true, body: {} };
+  }
+
+  try {
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, status: 400, error: 'invalid_json' };
+    }
+    return { ok: true, body: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false, status: 400, error: 'invalid_json' };
+  }
 }
 
 function pruneMapIfNeeded<T extends { updatedAtMs: number }>(map: Map<string, T>): void {
@@ -225,8 +417,52 @@ function pruneMapIfNeeded<T extends { updatedAtMs: number }>(map: Map<string, T>
 }
 
 /**
+ * Checks whether GVCN has enabled Global Emergency Panic Lockdown (`private.security_system_state`).
+ * Cached briefly per isolate (10s) for minimal latency overhead.
+ */
+export async function checkGlobalLockdown(
+  privateClient: SecurityPrivateClient | null,
+  options?: { bypassCache?: boolean },
+): Promise<GlobalLockdownStatus> {
+  const nowMs = Date.now();
+  if (
+    !options?.bypassCache &&
+    cachedLockdown &&
+    nowMs - cachedLockdown.fetchedAtMs < LOCKDOWN_CACHE_TTL_MS
+  ) {
+    return cachedLockdown.value;
+  }
+
+  if (!privateClient) {
+    return { active: false, reason: null, activatedAt: null };
+  }
+
+  try {
+    const { data, error } = await privateClient
+      .from('security_system_state')
+      .select('lockdown_active, lockdown_reason, activated_at')
+      .eq('id', 'global')
+      .maybeSingle();
+
+    if (!error && data) {
+      const status: GlobalLockdownStatus = {
+        active: Boolean(data.lockdown_active),
+        reason: typeof data.lockdown_reason === 'string' ? data.lockdown_reason : null,
+        activatedAt: typeof data.activated_at === 'string' ? data.activated_at : null,
+      };
+      cachedLockdown = { value: status, fetchedAtMs: nowMs };
+      return status;
+    }
+  } catch {
+    // Gracefully degrade if Shield v3 migration has not been applied yet.
+  }
+
+  return { active: false, reason: null, activatedAt: null };
+}
+
+/**
  * Query `private.security_bans` (with isolate-memory mirror) for any active ban
- * across `banKeys` (e.g. `['ip:<hash>', 'user:<uuid>']`). Gracefully degrades if table absent.
+ * across `banKeys` (e.g. `['ip:<h>', 'device:<h>', 'fp:<h>', 'user:<uuid>']`).
  */
 export async function checkActiveBan(
   privateClient: SecurityPrivateClient | null,
@@ -305,7 +541,7 @@ export async function checkActiveBan(
 
 /**
  * Upsert an escalating ban into `private.security_bans` (default 24h duration).
- * Repeat strikes automatically escalate ban duration (`24h -> 72h -> 7d`).
+ * Repeat strikes automatically escalate: `24h -> 72h -> 7d -> PERMANENT (strike >= 4)`.
  */
 export async function banEntity(
   privateClient: SecurityPrivateClient | null,
@@ -316,7 +552,7 @@ export async function banEntity(
     durationMs?: number;
     permanent?: boolean;
   },
-): Promise<{ bannedUntilMs: number | null; strikeCount: number }> {
+): Promise<{ bannedUntilMs: number | null; strikeCount: number; permanent: boolean }> {
   const nowMs = Date.now();
   const baseDuration = params.durationMs ?? DEFAULT_BAN_DURATION_MS;
   let prevStrikes = memBans.get(params.banKey)?.strikeCount ?? 0;
@@ -337,8 +573,8 @@ export async function banEntity(
   }
 
   const strikeCount = prevStrikes + 1;
+  const permanent = Boolean(params.permanent) || strikeCount >= 4;
   const multiplier = strikeCount >= 3 ? 7 : strikeCount === 2 ? 3 : 1;
-  const permanent = Boolean(params.permanent);
   const bannedUntilMs = permanent ? null : nowMs + baseDuration * multiplier;
 
   pruneMapIfNeeded(memBans);
@@ -370,7 +606,58 @@ export async function banEntity(
     }
   }
 
-  return { bannedUntilMs, strikeCount };
+  return { bannedUntilMs, strikeCount, permanent };
+}
+
+/**
+ * Registers or updates a client machine in `private.security_devices` for GVCN visibility
+ * and 1-tap remote device quarantine. Non-fatal if migration hasn't been applied yet.
+ */
+export async function upsertSecurityDevice(
+  privateClient: SecurityPrivateClient | null,
+  params: {
+    identity: ClientIdentity;
+    userId?: string | null;
+    loginId?: string | null;
+    displayName?: string | null;
+    riskDelta?: number;
+    quarantined?: boolean;
+    quarantineReason?: string | null;
+  },
+): Promise<void> {
+  if (!privateClient || !params.identity.deviceHash) return;
+
+  const nowIso = new Date().toISOString();
+  try {
+    const patch: Record<string, unknown> = {
+      device_hash: params.identity.deviceHash,
+      fp_hash: params.identity.fpHash,
+      ip_hash: params.identity.ipHash,
+      platform: params.identity.platform,
+      user_agent: params.identity.userAgent.slice(0, 240),
+      country: params.identity.country,
+      last_seen_at: nowIso,
+    };
+
+    if (params.userId) patch.user_id = params.userId;
+    if (params.loginId) patch.login_id = params.loginId;
+    if (params.displayName) patch.display_name = params.displayName.slice(0, 100);
+    if (typeof params.riskDelta === 'number' && params.riskDelta > 0) {
+      patch.risk_score = Math.min(100, Math.floor(params.riskDelta));
+    }
+    if (params.quarantined !== undefined) {
+      patch.quarantined = params.quarantined;
+      if (params.quarantineReason !== undefined) {
+        patch.quarantine_reason = params.quarantineReason?.slice(0, 240) ?? null;
+      }
+    }
+
+    await privateClient
+      .from('security_devices')
+      .upsert(patch, { onConflict: 'device_hash' });
+  } catch {
+    // Non-fatal if `private.security_devices` table has not been migrated yet.
+  }
 }
 
 /**
@@ -405,7 +692,7 @@ export async function recordSecurityEvent(
     if (webhookUrl && /^https?:\/\//i.test(webhookUrl)) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
-      const summary = `[10T4 SECURITY CRITICAL] ${event.endpoint} · ${event.eventType} · ip=${event.ipHash?.slice(0, 12) ?? 'n/a'} · user=${event.userId ?? 'n/a'}`;
+      const summary = `[10T4 FORTRESS CRITICAL] ${event.endpoint} · ${event.eventType} · ip=${event.ipHash?.slice(0, 12) ?? 'n/a'} · user=${event.userId ?? 'n/a'}`;
       void fetch(webhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -433,10 +720,11 @@ export async function recordSecurityEvent(
 
 /**
  * Active Kill-Switch for confirmed intrusion/IDOR attempts:
- * 1. Bans `user:<userId>` (and `ip:<ipHash>` if provided) in `private.security_bans`
- * 2. Marks `public.profiles.status = 'blocked'`
- * 3. Revokes all active Supabase Auth JWT sessions globally (`auth.admin.signOut`)
- * 4. Records a `critical` audit log (+ optional webhook alert)
+ * 1. Bans `user:<userId>`, `ip:<ipHash>`, `device:<deviceHash>`, and `fp:<fpHash>`
+ * 2. Marks `private.security_devices.quarantined = true`
+ * 3. Marks `public.profiles.status = 'blocked'`
+ * 4. Revokes all active Supabase Auth JWT sessions globally (`auth.admin.signOut`)
+ * 5. Records a `critical` audit log (+ optional webhook alert)
  */
 export async function blockAndRevokeUser(
   adminClient: SecurityAdminClient | null,
@@ -445,26 +733,61 @@ export async function blockAndRevokeUser(
     userId: string;
     userJwt?: string | null;
     ipHash?: string | null;
+    identity?: ClientIdentity | null;
     endpoint: string;
     eventType: string;
     reason: string;
     detail?: Record<string, unknown>;
     banDurationMs?: number;
+    permanent?: boolean;
   },
-): Promise<{ bannedUntilMs: number | null }> {
+): Promise<{ bannedUntilMs: number | null; permanent: boolean; strikeCount: number }> {
   const userBan = await banEntity(privateClient, {
     banKey: `user:${params.userId}`,
     banType: 'user',
     reason: params.reason,
     durationMs: params.banDurationMs ?? DEFAULT_BAN_DURATION_MS,
+    permanent: params.permanent,
   });
 
-  if (params.ipHash) {
+  const effectiveIpHash = params.ipHash ?? params.identity?.ipHash ?? null;
+  if (effectiveIpHash) {
     await banEntity(privateClient, {
-      banKey: `ip:${params.ipHash}`,
+      banKey: `ip:${effectiveIpHash}`,
       banType: 'ip',
       reason: params.reason,
       durationMs: params.banDurationMs ?? DEFAULT_BAN_DURATION_MS,
+      permanent: params.permanent,
+    });
+  }
+
+  if (params.identity?.deviceBanKey) {
+    await banEntity(privateClient, {
+      banKey: params.identity.deviceBanKey,
+      banType: 'device',
+      reason: params.reason,
+      durationMs: params.banDurationMs ?? DEFAULT_BAN_DURATION_MS,
+      permanent: params.permanent,
+    });
+  }
+
+  if (params.identity?.fpBanKey) {
+    await banEntity(privateClient, {
+      banKey: params.identity.fpBanKey,
+      banType: 'fp',
+      reason: params.reason,
+      durationMs: params.banDurationMs ?? DEFAULT_BAN_DURATION_MS,
+      permanent: params.permanent,
+    });
+  }
+
+  if (params.identity) {
+    await upsertSecurityDevice(privateClient, {
+      identity: params.identity,
+      userId: params.userId,
+      riskDelta: 100,
+      quarantined: true,
+      quarantineReason: params.reason,
     });
   }
 
@@ -480,8 +803,9 @@ export async function blockAndRevokeUser(
 
     if (typeof adminClient.auth.admin.updateUserById === 'function') {
       try {
-        const effectiveDurationMs =
-          userBan.bannedUntilMs !== null
+        const effectiveDurationMs = userBan.permanent
+          ? 8760 * 3_600_000
+          : userBan.bannedUntilMs !== null
             ? Math.max(3_600_000, userBan.bannedUntilMs - Date.now())
             : (params.banDurationMs ?? DEFAULT_BAN_DURATION_MS);
         const banHours = Math.max(1, Math.ceil(effectiveDurationMs / 3_600_000));
@@ -506,17 +830,137 @@ export async function blockAndRevokeUser(
     severity: 'critical',
     eventType: params.eventType,
     endpoint: params.endpoint,
-    ipHash: params.ipHash ?? null,
+    ipHash: effectiveIpHash,
     userId: params.userId,
     detail: {
       reason: params.reason,
       bannedUntilMs: userBan.bannedUntilMs,
+      permanent: userBan.permanent,
       strikeCount: userBan.strikeCount,
+      deviceHashPrefix: params.identity?.deviceHash?.slice(0, 12) ?? null,
+      fpHashPrefix: params.identity?.fpHash?.slice(0, 12) ?? null,
       ...(params.detail ?? {}),
     },
   });
 
-  return { bannedUntilMs: userBan.bannedUntilMs };
+  return {
+    bannedUntilMs: userBan.bannedUntilMs,
+    permanent: userBan.permanent,
+    strikeCount: userBan.strikeCount,
+  };
+}
+
+/**
+ * 4-Dimensional Quarantine Helper for anonymous OR authenticated attackers:
+ * Locks `ip:<h>`, `device:<h>`, `fp:<h>`, and (if `userId` given) calls `blockAndRevokeUser`.
+ */
+export async function quarantineAttacker(
+  adminClient: SecurityAdminClient | null,
+  privateClient: SecurityPrivateClient | null,
+  params: {
+    identity: ClientIdentity;
+    userId?: string | null;
+    userJwt?: string | null;
+    endpoint: string;
+    eventType: string;
+    reason: string;
+    detail?: Record<string, unknown>;
+    durationMs?: number;
+    permanent?: boolean;
+  },
+): Promise<{ bannedUntilMs: number | null; permanent: boolean; strikeCount: number }> {
+  if (params.userId && adminClient) {
+    return blockAndRevokeUser(adminClient, privateClient, {
+      userId: params.userId,
+      userJwt: params.userJwt,
+      ipHash: params.identity.ipHash,
+      identity: params.identity,
+      endpoint: params.endpoint,
+      eventType: params.eventType,
+      reason: params.reason,
+      detail: params.detail,
+      banDurationMs: params.durationMs,
+      permanent: params.permanent,
+    });
+  }
+
+  const ipBan = await banEntity(privateClient, {
+    banKey: params.identity.ipBanKey,
+    banType: 'ip',
+    reason: params.reason,
+    durationMs: params.durationMs,
+    permanent: params.permanent,
+  });
+
+  let maxStrike = ipBan.strikeCount;
+  let effectivePermanent = ipBan.permanent;
+  let effectiveUntilMs = ipBan.bannedUntilMs;
+
+  if (params.identity.deviceBanKey) {
+    const devBan = await banEntity(privateClient, {
+      banKey: params.identity.deviceBanKey,
+      banType: 'device',
+      reason: params.reason,
+      durationMs: params.durationMs,
+      permanent: params.permanent,
+    });
+    maxStrike = Math.max(maxStrike, devBan.strikeCount);
+    effectivePermanent = effectivePermanent || devBan.permanent;
+    if (devBan.bannedUntilMs !== null) {
+      effectiveUntilMs =
+        effectiveUntilMs === null ? devBan.bannedUntilMs : Math.max(effectiveUntilMs, devBan.bannedUntilMs);
+    }
+  }
+
+  if (params.identity.fpBanKey) {
+    const fpBan = await banEntity(privateClient, {
+      banKey: params.identity.fpBanKey,
+      banType: 'fp',
+      reason: params.reason,
+      durationMs: params.durationMs,
+      permanent: params.permanent,
+    });
+    maxStrike = Math.max(maxStrike, fpBan.strikeCount);
+    effectivePermanent = effectivePermanent || fpBan.permanent;
+    if (fpBan.bannedUntilMs !== null) {
+      effectiveUntilMs =
+        effectiveUntilMs === null ? fpBan.bannedUntilMs : Math.max(effectiveUntilMs, fpBan.bannedUntilMs);
+    }
+  }
+
+  if (effectivePermanent) effectiveUntilMs = null;
+
+  await Promise.all([
+    upsertSecurityDevice(privateClient, {
+      identity: params.identity,
+      riskDelta: 100,
+      quarantined: true,
+      quarantineReason: params.reason,
+    }),
+    recordSecurityEvent(privateClient, {
+      severity: 'critical',
+      eventType: params.eventType,
+      endpoint: params.endpoint,
+      ipHash: params.identity.ipHash,
+      detail: {
+        reason: params.reason,
+        strikeCount: maxStrike,
+        permanent: effectivePermanent,
+        bannedUntilMs: effectiveUntilMs,
+        deviceHashPrefix: params.identity.deviceHash?.slice(0, 12) ?? null,
+        fpHashPrefix: params.identity.fpHash?.slice(0, 12) ?? null,
+        userAgent: params.identity.userAgent,
+        country: params.identity.country,
+        ...(params.detail ?? {}),
+      },
+    }),
+  ]);
+
+  return {
+    bannedUntilMs: effectiveUntilMs,
+    permanent: effectivePermanent,
+    strikeCount: maxStrike,
+  };
 }
 
 /** Read persistent DB lockout from `private.security_lockouts` with isolate-memory fallback. */
@@ -623,22 +1067,20 @@ export async function applyTarpitDelay(delayMs = 1_800): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, safeMs));
 }
 
-/** Scan arbitrary short text fields for SQLi, path traversal, or XSS/prototype-pollution probes. */
-export function detectInjectionPayload(text: string): string | null {
+/** Scan arbitrary short text fields for SQLi, path traversal, XSS, Command Injection, or SSRF/JNDI probes. */
+export function detectInjectionPayload(
+  text: string,
+): { name: string; category: ThreatCategory } | null {
   if (!text || text.length > 4_096) return null;
   for (const pattern of INJECTION_PAYLOAD_PATTERNS) {
     if (pattern.regex.test(text)) {
-      return pattern.name;
+      return { name: pattern.name, category: pattern.category };
     }
   }
   return null;
 }
 
-function collectInspectableStrings(
-  value: unknown,
-  out: string[],
-  depth = 0,
-): void {
+function collectInspectableStrings(value: unknown, out: string[], depth = 0): void {
   if (depth > 3 || out.length >= 24 || value === null || value === undefined) return;
   if (typeof value === 'string') {
     if (value.length > 0 && value.length <= 2_048) {
@@ -656,7 +1098,6 @@ function collectInspectableStrings(
     const obj = value as Record<string, unknown>;
     const keys = Object.keys(obj).slice(0, 20);
     for (const key of keys) {
-      // Skip large binary base64 payloads so legitimate Drive uploads are never scanned as text.
       if (key === 'fileBase64' || key === 'password' || key === 'secret') continue;
       if (key === '__proto__' || key === 'prototype') {
         out.push('__proto__');
@@ -667,9 +1108,9 @@ function collectInspectableStrings(
 }
 
 /**
- * Multi-signal server-side threat inspector catching AI scrapers, headless browser
- * automation (Playwright/Puppeteer/Selenium), exploit scanners (sqlmap/nuclei/nikto),
- * honeypot decoy field trips, and SQLi/XSS/path-traversal attack payloads.
+ * Multi-signal server-side WAF / Threat Inspector catching AI scrapers, headless browser
+ * automation (UA + `Sec-CH-UA`), exploit scanners, honeypot decoy fields, SQLi/XSS/Command
+ * Injection/SSRF/JNDI payloads, and confirmed client-side tamper reports.
  *
  * Designed for ZERO false positives on normal web browsers & React Native/Expo clients.
  */
@@ -678,9 +1119,24 @@ export function inspectRequestThreat(
   body?: Record<string, unknown> | null,
 ): ThreatInspectionResult {
   const userAgent = (req.headers.get('user-agent') ?? '').trim().slice(0, 300);
+  const secChUa = (req.headers.get('sec-ch-ua') ?? '').trim().slice(0, 200);
+  const integrityHeader = (req.headers.get('x-10t4-integrity') ?? '').trim().slice(0, 200);
   const reasons: string[] = [];
   let threatScore = 0;
   let category: ThreatCategory = 'none';
+
+  // 0. Client-reported confirmed tamper flag (e.g. DevTools role escalation or DOM tamper)
+  if (integrityHeader) {
+    const flags = integrityHeader
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter((f) => CONFIRMED_CLIENT_TAMPER_FLAGS.has(f));
+    if (flags.length > 0) {
+      threatScore += 100;
+      category = 'client_tamper';
+      reasons.push(...flags.map((f) => `tamper:${f}`));
+    }
+  }
 
   // 1. Honeypot decoy fields (invisible to human users; filled only by dumb/AI bots)
   if (body && typeof body === 'object') {
@@ -688,7 +1144,7 @@ export function inspectRequestThreat(
       const val = body[hpKey];
       if (typeof val === 'string' && val.trim().length > 0) {
         threatScore += 100;
-        category = 'honeypot_trap';
+        if (category === 'none') category = 'honeypot_trap';
         reasons.push(`honeypot:${hpKey}`);
         break;
       }
@@ -711,15 +1167,22 @@ export function inspectRequestThreat(
     reasons.push(`ai_bot_ua:${aiMatch[1].toLowerCase()}`);
   }
 
-  // 4. Headless / WebDriver automation User-Agent signatures
+  // 4. Headless / WebDriver automation User-Agent OR Client Hints (`Sec-CH-UA`)
   const headlessMatch = userAgent.match(HEADLESS_AUTOMATION_UA_REGEX);
   if (headlessMatch) {
     threatScore += 90;
     if (category === 'none') category = 'headless_automation';
     reasons.push(`headless_ua:${headlessMatch[1].toLowerCase()}`);
+  } else if (secChUa) {
+    const chMatch = secChUa.match(HEADLESS_AUTOMATION_UA_REGEX);
+    if (chMatch) {
+      threatScore += 95;
+      if (category === 'none') category = 'headless_automation';
+      reasons.push(`headless_sec_ch_ua:${chMatch[1].toLowerCase()}`);
+    }
   }
 
-  // 5. Explicit client-side automation header signal or URL path traversal probe
+  // 5. URL path traversal / injection / SSRF probes
   const urlPath = (() => {
     try {
       return new URL(req.url).pathname + new URL(req.url).search;
@@ -730,20 +1193,20 @@ export function inspectRequestThreat(
   const urlProbe = detectInjectionPayload(urlPath);
   if (urlProbe) {
     threatScore += 95;
-    if (category === 'none') category = 'injection_payload';
-    reasons.push(`url_${urlProbe}`);
+    if (category === 'none') category = urlProbe.category;
+    reasons.push(`url_${urlProbe.name}`);
   }
 
-  // 6. Inspect non-binary request body strings for SQLi / XSS / path traversal
+  // 6. Inspect non-binary request body strings for SQLi / XSS / Command Injection / SSRF / JNDI
   if (body && typeof body === 'object') {
     const strings: string[] = [];
     collectInspectableStrings(body, strings);
     for (const s of strings) {
-      const matchName = detectInjectionPayload(s);
-      if (matchName) {
+      const match = detectInjectionPayload(s);
+      if (match) {
         threatScore += 90;
-        if (category === 'none') category = 'injection_payload';
-        reasons.push(`body_${matchName}`);
+        if (category === 'none') category = match.category;
+        reasons.push(`body_${match.name}`);
         break;
       }
     }
@@ -763,8 +1226,201 @@ export function inspectRequestThreat(
 }
 
 /**
- * Sliding-window per-IP burst rate limiter backed by `private.security_rate_limits`
- * (with fast isolate-memory mirror so bursts are caught even across cold starts).
+ * Inspects the leading magic bytes of a Base64 upload to catch disguised executables,
+ * shell scripts, HTML/XSS payloads, PHP shells, or inline SVG scripts masquerading as images/docs.
+ */
+export function verifyUploadMagicBytes(rawBase64: string): { safe: boolean; reason?: string } {
+  const cleaned = rawBase64.replace(/\s+/g, '').slice(0, 256);
+  if (!cleaned) return { safe: true };
+
+  // Pad to multiple of 4 for clean `atob` decode of header slice
+  const usableLen = cleaned.length - (cleaned.length % 4);
+  if (usableLen < 4) return { safe: true };
+
+  let decodedStr = '';
+  try {
+    decodedStr = atob(cleaned.slice(0, usableLen));
+  } catch {
+    return { safe: false, reason: 'malformed_base64_payload' };
+  }
+
+  if (decodedStr.length >= 2) {
+    const b0 = decodedStr.charCodeAt(0);
+    const b1 = decodedStr.charCodeAt(1);
+    const b2 = decodedStr.length > 2 ? decodedStr.charCodeAt(2) : 0;
+    const b3 = decodedStr.length > 3 ? decodedStr.charCodeAt(3) : 0;
+
+    // Windows PE/EXE/DLL (`MZ`)
+    if (b0 === 0x4d && b1 === 0x5a) {
+      return { safe: false, reason: 'disguised_pe_executable' };
+    }
+    // Linux ELF (`\x7fELF`)
+    if (b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46) {
+      return { safe: false, reason: 'disguised_elf_binary' };
+    }
+    // Mach-O binary (`FEEDFACE`, `FEEDFACF`, `CAFEBABE` / `CEFAEDFE` / `CFFAEDFE`)
+    if (
+      (b0 === 0xfe && b1 === 0xed && b2 === 0xfa && (b3 === 0xce || b3 === 0xcf)) ||
+      (b0 === 0xcf && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
+      (b0 === 0xce && b1 === 0xfa && b2 === 0xed && b3 === 0xfe)
+    ) {
+      return { safe: false, reason: 'disguised_macho_binary' };
+    }
+    // Unix shebang script (`#!`)
+    if (b0 === 0x23 && b1 === 0x21) {
+      return { safe: false, reason: 'disguised_shell_script' };
+    }
+  }
+
+  const headText = decodedStr.replace(/^\uFEFF/, '').trimStart().toLowerCase();
+  if (
+    headText.startsWith('<!doctype html') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('<script') ||
+    headText.startsWith('<svg') ||
+    headText.startsWith('<?php')
+  ) {
+    return { safe: false, reason: 'disguised_html_svg_or_php' };
+  }
+
+  return { safe: true };
+}
+
+/* ---------- HMAC-SHA256 Signed Short-Lived Pro Vault Session Tokens ---------- */
+
+async function hmacSha256Hex(secretKey: string, payload: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await globalThis.crypto.subtle.importKey(
+    'raw',
+    enc.encode(secretKey),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await globalThis.crypto.subtle.sign('HMAC', key, enc.encode(payload));
+  return bytesToHex(new Uint8Array(sig));
+}
+
+function resolveVaultSigningSecret(): string {
+  return (
+    readEnvVar('PRO_VAULT_SIGNING_SECRET')?.trim() ||
+    readEnvVar('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
+    readEnvVar('PRO_VAULT_PASSWORD_HASH')?.trim() ||
+    'class10t4-fortress-ephemeral-signing-key'
+  );
+}
+
+/** Issues a server-signed short-lived HMAC token bound to device & optional user ID. */
+export async function signProVaultToken(params: {
+  mode: 'password' | 'pin';
+  deviceHash?: string | null;
+  userId?: string | null;
+  ttlMs?: number;
+}): Promise<{ token: string; expiresAtMs: number }> {
+  const nowMs = Date.now();
+  const expiresAtMs = nowMs + (params.ttlMs ?? PRO_VAULT_TOKEN_TTL_MS);
+  const payload = [
+    'pv3',
+    params.mode,
+    params.deviceHash?.slice(0, 24) ?? 'anon',
+    params.userId ?? 'anon',
+    String(expiresAtMs),
+  ].join('.');
+  const sig = await hmacSha256Hex(resolveVaultSigningSecret(), payload);
+  return { token: `${payload}.${sig}`, expiresAtMs };
+}
+
+/** Verifies a server-signed Pro Vault HMAC token in constant time. */
+export async function verifyProVaultToken(
+  token: string,
+  expected?: { deviceHash?: string | null; userId?: string | null },
+): Promise<boolean> {
+  const parts = token.trim().split('.');
+  if (parts.length !== 6 || parts[0] !== 'pv3') return false;
+  const [, mode, devSlice, uid, expStr, sigHex] = parts;
+  if (mode !== 'password' && mode !== 'pin') return false;
+  const expMs = Number(expStr);
+  if (!Number.isFinite(expMs) || expMs <= Date.now()) return false;
+  if (expected?.deviceHash && devSlice !== expected.deviceHash.slice(0, 24)) return false;
+  if (expected?.userId && uid !== expected.userId) return false;
+
+  const payload = parts.slice(0, 5).join('.');
+  const expectedSig = await hmacSha256Hex(resolveVaultSigningSecret(), payload);
+  return timingSafeEqualHex(sigHex, expectedSig);
+}
+
+/* ---------- Server-to-Server HMAC-SHA256 Signing for Google Apps Script (`drive-proxy`) ---------- */
+
+export const COMPROMISED_LEGACY_DRIVE_KEYS: ReadonlySet<string> = new Set([
+  'K8T4_SUPER_SECRET_KEY_2026',
+  'THAY_BANG_EXPO_PUBLIC_DRIVE_API_KEY_CUA_BAN',
+  'your-drive-secret-key',
+]);
+
+export function isCompromisedDriveKey(rawKey: string | null | undefined): boolean {
+  const clean = (rawKey ?? '').trim();
+  return !clean || clean.length < 20 || COMPROMISED_LEGACY_DRIVE_KEYS.has(clean);
+}
+
+/** Compact deterministic content seal matching Google Apps Script (`length:sha256(head|tail)`). */
+export async function computeDriveContentSeal(rawBase64: string): Promise<string> {
+  const clean = rawBase64.trim();
+  const head = clean.slice(0, 4_096);
+  const tail = clean.length > 4_096 ? clean.slice(-4_096) : clean;
+  const digest = await sha256Hex(`${head}|${tail}`);
+  return `${clean.length}:${digest}`;
+}
+
+/**
+ * Signs an upstream Google Apps Script envelope with HMAC-SHA256 + timestamp + CSPRNG nonce.
+ * Binds `action`, `actorUid`, server-verified `actorRole`, `category`, and target file identity
+ * so Apps Script NEVER trusts unsigned or caller-forged `actorRole` payloads.
+ */
+export async function signDriveProxyEnvelope(params: {
+  hmacSecret: string;
+  action: 'upload' | 'delete';
+  actorUid: string;
+  actorRole: string;
+  category: string;
+  target: string; // `safeFileName` for upload, `fileId` for delete
+  contentSeal?: string;
+  timestampMs?: number;
+  nonce?: string;
+}): Promise<{
+  proxyTimestampMs: number;
+  proxyNonce: string;
+  proxySignature: string;
+}> {
+  const proxyTimestampMs = params.timestampMs ?? Date.now();
+  const proxyNonce =
+    params.nonce ??
+    (() => {
+      const b = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(b);
+      return bytesToHex(b);
+    })();
+
+  const canonicalParts = [
+    'v3',
+    params.action,
+    String(proxyTimestampMs),
+    proxyNonce,
+    params.actorUid.trim(),
+    params.actorRole.trim().toLowerCase(),
+    params.category.trim().toLowerCase(),
+    params.target.trim(),
+  ];
+  if (params.action === 'upload') {
+    canonicalParts.push((params.contentSeal ?? '').trim());
+  }
+
+  const proxySignature = await hmacSha256Hex(params.hmacSecret, canonicalParts.join('|'));
+  return { proxyTimestampMs, proxyNonce, proxySignature };
+}
+
+/**
+ * Sliding-window per-IP/per-device burst rate limiter backed by `private.security_rate_limits`
+ * (using atomic SQL RPC when available, with isolate-memory mirror for sub-ms catches).
  */
 export async function checkRateLimit(
   privateClient: SecurityPrivateClient | null,
@@ -775,6 +1431,32 @@ export async function checkRateLimit(
   const nowMs = Date.now();
   const safeLimit = Math.max(1, Math.floor(limit));
   const safeWindowMs = Math.max(1_000, Math.floor(windowMs));
+
+  // Prefer atomic PostgreSQL increment RPC when available (eliminates concurrent burst races)
+  if (privateClient && typeof privateClient.rpc === 'function') {
+    try {
+      const { data, error } = await privateClient.rpc('increment_rate_limit', {
+        p_rate_key: rateKey,
+        p_window_ms: safeWindowMs,
+      });
+      if (!error && data && typeof data.hit_count === 'number') {
+        const nextCount = data.hit_count;
+        const startMs = data.window_started_at ? Date.parse(data.window_started_at) || nowMs : nowMs;
+        pruneMapIfNeeded(memRateLimits);
+        memRateLimits.set(rateKey, { count: nextCount, windowStartMs: startMs, updatedAtMs: nowMs });
+        const allowed = nextCount <= safeLimit;
+        const remainingWindowMs = Math.max(1_000, startMs + safeWindowMs - nowMs);
+        return {
+          allowed,
+          count: nextCount,
+          limit: safeLimit,
+          retryAfterSec: allowed ? 0 : Math.ceil(remainingWindowMs / 1_000),
+        };
+      }
+    } catch {
+      // Fall back smoothly to direct table read/upsert below.
+    }
+  }
 
   const mem = memRateLimits.get(rateKey);
   let count = 0;

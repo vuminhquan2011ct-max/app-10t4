@@ -621,8 +621,10 @@ export async function completeSupabaseAuthFromUrl(url: string): Promise<Complete
     return promise;
   }
 
-  const accessToken = hash.access_token || query.access_token || '';
-  const refreshToken = hash.refresh_token || query.refresh_token || '';
+  // Security: strictly accept implicit tokens ONLY from the URL hash fragment (`#access_token=...`),
+  // NEVER from query params (`?access_token=...`) to prevent session fixation & Referer/log leaks.
+  const accessToken = hash.access_token || '';
+  const refreshToken = hash.refresh_token || '';
   if (accessToken && refreshToken) {
     try {
       if (Platform.OS === 'web') {

@@ -25,6 +25,7 @@ import {
 import { useToast } from '@/components/ui/toast';
 import { Radius, Shadow, Spacing } from '@/constants/theme';
 import { useBrandGradient, useIsDark, useTheme } from '@/hooks/use-theme';
+import { sanitizeHttpUrl } from '@/lib/url-safety';
 import { DRIVE_CONFIG, formatUploaderRoleLabel, type DriveUploaderRole } from '@/lib/drive';
 import {
   TIMETABLE_PHOTO_TAG,
@@ -327,8 +328,12 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
 
   const openLink = useCallback(
     (url: string) => {
-      if (!url) return;
-      Linking.openURL(url).catch(() => showToast('Không thể mở liên kết ảnh trên Drive', 'warning'));
+      const safe = sanitizeHttpUrl(url);
+      if (!safe) {
+        showToast('Liên kết ảnh không hợp lệ hoặc không an toàn', 'warning');
+        return;
+      }
+      Linking.openURL(safe).catch(() => showToast('Không thể mở liên kết ảnh trên Drive', 'warning'));
     },
     [showToast],
   );

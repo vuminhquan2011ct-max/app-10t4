@@ -20,15 +20,21 @@ import {
 } from '../_shared/cors.ts';
 import {
   applyTarpitDelay,
-  banEntity,
   blockAndRevokeUser,
   checkActiveBan,
+  checkGlobalLockdown,
   checkRateLimit,
-  extractTrustedClientIp,
+  computeDriveContentSeal,
+  extractClientIdentity,
   generateIncidentId,
-  hashClientIp,
   inspectRequestThreat,
+  isCompromisedDriveKey,
+  quarantineAttacker,
   recordSecurityEvent,
+  safeReadJsonBody,
+  signDriveProxyEnvelope,
+  upsertSecurityDevice,
+  verifyUploadMagicBytes,
 } from '../_shared/security-defense.ts';
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -258,19 +264,24 @@ Deno.serve(async (req: Request) => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  const clientIp = extractTrustedClientIp(req);
-  const ipHash = await hashClientIp(clientIp);
-  const ipBanKey = `ip:${ipHash}`;
+  const identity = await extractClientIdentity(req);
+  const ipHash = identity.ipHash;
 
-  // 1. Check active IP ban before anything else (with bounded server tarpit)
-  const ipBan = await checkActiveBan(privateClient, [ipBanKey]);
-  if (ipBan.banned) {
+  // 1. Check active device/fingerprint ban immediately (IP ban checked after JWT so GVCN on
+  //    shared classroom Wi-Fi is never locked out by a student's IP ban).
+  const deviceOnlyKeys = [identity.deviceBanKey, identity.fpBanKey].filter(
+    (k): k is string => Boolean(k),
+  );
+  const deviceBan = await checkActiveBan(privateClient, deviceOnlyKeys);
+  if (deviceBan.banned) {
     await applyTarpitDelay(1_600);
     return jsonCorsResponse(req, 403, {
       ok: false,
       error: 'banned',
-      bannedUntilMs: ipBan.bannedUntilMs,
-      message: 'Địa chỉ truy cập đang tạm bị khóa bảo vệ.',
+      category: 'device_quarantine',
+      permanent: deviceBan.permanent,
+      bannedUntilMs: deviceBan.bannedUntilMs,
+      message: 'Thiết bị này đang bị khóa bảo vệ.',
     });
   }
 
@@ -278,22 +289,16 @@ Deno.serve(async (req: Request) => {
   const headerThreat = inspectRequestThreat(req);
   if (headerThreat.shouldBan) {
     const incidentId = generateIncidentId();
-    const ban = await banEntity(privateClient, {
-      banKey: ipBanKey,
-      banType: 'ip',
-      reason: `Shield v2 (${headerThreat.category}) on drive-proxy: ${headerThreat.reasons.join(', ')}`,
-    });
-    await recordSecurityEvent(privateClient, {
-      severity: 'critical',
-      eventType: `blocked_${headerThreat.category}`,
+    const q = await quarantineAttacker(adminClient, privateClient, {
+      identity,
       endpoint: 'drive-proxy',
-      ipHash,
+      eventType: `blocked_${headerThreat.category}`,
+      reason: `Shield v3 (${headerThreat.category}) on drive-proxy: ${headerThreat.reasons.join(', ')}`,
       detail: {
         incidentId,
         category: headerThreat.category,
         reasons: headerThreat.reasons,
         userAgent: headerThreat.userAgent,
-        bannedUntilMs: ban.bannedUntilMs,
       },
     });
     await applyTarpitDelay(2_200);
@@ -302,8 +307,9 @@ Deno.serve(async (req: Request) => {
       error: 'banned',
       incidentId,
       category: headerThreat.category,
-      bannedUntilMs: ban.bannedUntilMs,
-      message: 'Phát hiện công cụ tự động / AI bot. Phiên truy cập đã bị khóa bảo vệ.',
+      permanent: q.permanent,
+      bannedUntilMs: q.bannedUntilMs,
+      message: 'Phát hiện công cụ tự động / AI bot. Thiết bị đã bị khóa bảo vệ.',
     });
   }
 
@@ -346,22 +352,35 @@ Deno.serve(async (req: Request) => {
   const callerUser = userData.user;
   const userBanKey = `user:${callerUser.id}`;
 
-  // 3. Enforce active user ban & `public.profiles.status` check
-  const userBan = await checkActiveBan(privateClient, [ipBanKey, userBanKey]);
-  if (userBan.banned) {
+  // 3. Enforce active 4D ban (`ip` + `device` + `fp` + `user`), `profiles.status`, & Global Lockdown
+  const [userBan, callerProfRes, globalLockdown] = await Promise.all([
+    checkActiveBan(privateClient, [...identity.banKeys, userBanKey]),
+    adminClient
+      .from('profiles')
+      .select('role, status, student_id')
+      .eq('id', callerUser.id)
+      .maybeSingle<{ role?: string | null; status?: string | null; student_id?: string | null }>(),
+    checkGlobalLockdown(privateClient),
+  ]);
+
+  const callerProfile = callerProfRes.data;
+  const isVerifiedTeacher =
+    callerProfile?.role === 'teacher' && callerProfile?.status === 'approved';
+
+  if (userBan.banned && !isVerifiedTeacher) {
+    await applyTarpitDelay(1_400);
     return jsonCorsResponse(req, 403, {
       ok: false,
       error: 'banned',
+      category:
+        userBan.banKey.startsWith('device:') || userBan.banKey.startsWith('fp:')
+          ? 'device_quarantine'
+          : 'intrusion_ban',
+      permanent: userBan.permanent,
       bannedUntilMs: userBan.bannedUntilMs,
       message: 'Tài khoản hoặc thiết bị đang bị khóa bảo vệ.',
     });
   }
-
-  const { data: callerProfile } = await adminClient
-    .from('profiles')
-    .select('role, status, student_id')
-    .eq('id', callerUser.id)
-    .maybeSingle<{ role?: string | null; status?: string | null; student_id?: string | null }>();
 
   if (callerProfile?.status === 'blocked' || callerProfile?.status === 'rejected') {
     await recordSecurityEvent(privateClient, {
@@ -379,9 +398,21 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // 4. Read server-only Google Drive Apps Script configuration
+  if (globalLockdown.active && callerProfile?.role !== 'teacher') {
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'global_lockdown',
+      category: 'global_lockdown',
+      message: globalLockdown.reason || 'Hệ thống đang trong chế độ Phong tỏa Khẩn cấp.',
+    });
+  }
+
+  await upsertSecurityDevice(privateClient, { identity, userId: callerUser.id });
+
+  // 4. Read server-only Google Drive Apps Script configuration & HMAC signing secret
   const scriptUrl = Deno.env.get('DRIVE_SCRIPT_URL')?.trim() ?? '';
   const apiKey = Deno.env.get('DRIVE_API_KEY')?.trim() ?? '';
+  const hmacSecret = Deno.env.get('DRIVE_HMAC_SECRET')?.trim() || apiKey;
   const folderId = Deno.env.get('DRIVE_FOLDER_ID')?.trim() ?? '';
   const folderName = Deno.env.get('DRIVE_FOLDER_NAME')?.trim() || 'K8T4_app';
 
@@ -393,13 +424,21 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // 5. Parse and validate body
-  let body: { action?: unknown; payload?: unknown };
-  try {
-    body = (await req.json()) as { action?: unknown; payload?: unknown };
-  } catch {
-    return jsonCorsResponse(req, 400, { ok: false, error: 'invalid_json' });
+  if (isCompromisedDriveKey(apiKey) || isCompromisedDriveKey(hmacSecret)) {
+    return jsonCorsResponse(req, 503, {
+      ok: false,
+      error: 'drive_key_rotation_required',
+      message:
+        'Khóa DRIVE_API_KEY / DRIVE_HMAC_SECRET quá ngắn hoặc nằm trong danh sách khóa cũ đã lộ. Hãy xoay sang khóa mới (>= 32 ký tự ngẫu nhiên) trên Supabase Secrets & Google Apps Script.',
+    });
   }
+
+  // 5. Parse and validate body (36 MB cap accommodates 25 MB binary in Base64 + JSON envelope)
+  const bodyRes = await safeReadJsonBody(req, 36 * 1024 * 1024);
+  if (!bodyRes.ok) {
+    return jsonCorsResponse(req, bodyRes.status, { ok: false, error: bodyRes.error });
+  }
+  const body = bodyRes.body as { action?: unknown; payload?: unknown };
 
   const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
   const payload =
@@ -442,6 +481,39 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    // Magic-Byte Inspection: catches executables, scripts, HTML/XSS, PHP, SVG disguised as images!
+    const magicCheck = verifyUploadMagicBytes(rawBase64);
+    if (!magicCheck.safe) {
+      const incidentId = generateIncidentId();
+      if (callerProfile?.role !== 'teacher') {
+        const q = await blockAndRevokeUser(adminClient, privateClient, {
+          userId: callerUser.id,
+          userJwt: token,
+          ipHash,
+          identity,
+          endpoint: 'drive-proxy',
+          eventType: 'malicious_file_disguise',
+          reason: `Disguised malicious upload (${magicCheck.reason ?? 'unknown'}): ${safeName}`,
+          detail: { incidentId, fileName: safeName, mimeType, magicReason: magicCheck.reason },
+        });
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          error: 'banned',
+          incidentId,
+          category: 'device_quarantine',
+          permanent: q.permanent,
+          bannedUntilMs: q.bannedUntilMs,
+          message:
+            'Phát hiện tệp mã độc / thực thi giả mạo định dạng. Tài khoản và thiết bị đã bị khóa bảo vệ.',
+        });
+      }
+      return jsonCorsResponse(req, 400, {
+        ok: false,
+        error: 'forbidden_file_signature',
+        message: `Tệp bị từ chối do chữ ký nhị phân nguy hiểm (${magicCheck.reason}).`,
+      });
+    }
+
     const estimatedBytes = Math.ceil((rawBase64.length * 3) / 4);
     if (estimatedBytes > MAX_UPLOAD_BYTES + 1024) {
       return jsonCorsResponse(req, 413, {
@@ -456,8 +528,15 @@ Deno.serve(async (req: Request) => {
     const isTimetableUpload =
       category.toLowerCase() === 'timetable' || /\[tkb\]/i.test(safeName);
 
+    // Strictly derive uploaderRole server-side (never trust client-spoofed role metadata).
     let effectiveUploaderRole =
-      typeof payload.uploaderRole === 'string' ? payload.uploaderRole.trim().slice(0, 40) : '';
+      callerProfile?.role === 'teacher'
+        ? 'teacher'
+        : callerProfile?.role === 'subject_teacher'
+          ? 'subject_teacher'
+          : callerProfile?.role === 'editor'
+            ? 'editor'
+            : 'student';
 
     if (isTimetableUpload) {
       const canManageTimetable = await isCallerTimetableManager(
@@ -494,6 +573,18 @@ Deno.serve(async (req: Request) => {
       effectiveUploaderRole = callerProfile?.role === 'teacher' ? 'teacher' : 'editor';
     }
 
+    const effectiveCategory = isTimetableUpload ? 'timetable' : category;
+    const contentSeal = await computeDriveContentSeal(rawBase64);
+    const signed = await signDriveProxyEnvelope({
+      hmacSecret,
+      action: 'upload',
+      actorUid: callerUser.id,
+      actorRole: effectiveUploaderRole,
+      category: effectiveCategory,
+      target: safeName,
+      contentSeal,
+    });
+
     upstreamBody = {
       action: 'upload',
       apiKey,
@@ -507,8 +598,14 @@ Deno.serve(async (req: Request) => {
           ? payload.uploaderName.trim().slice(0, 120)
           : '',
       uploaderRole: effectiveUploaderRole,
-      category: isTimetableUpload ? 'timetable' : category,
+      actorRole: effectiveUploaderRole,
+      actorUid: callerUser.id,
+      category: effectiveCategory,
       uploaderAuthUid: callerUser.id,
+      contentSeal,
+      proxyTimestampMs: signed.proxyTimestampMs,
+      proxyNonce: signed.proxyNonce,
+      proxySignature: signed.proxySignature,
     };
   } else {
     const rawFileId = typeof payload.fileId === 'string' ? payload.fileId.trim() : '';
@@ -565,16 +662,19 @@ Deno.serve(async (req: Request) => {
       : isTeacher || isOwner;
 
     if (!allowedDelete) {
-      await blockAndRevokeUser(adminClient, privateClient, {
+      const incidentId = generateIncidentId();
+      const q = await blockAndRevokeUser(adminClient, privateClient, {
         userId: callerUser.id,
         userJwt: token,
         ipHash,
+        identity,
         endpoint: 'drive-proxy',
         eventType: 'unauthorized_drive_delete',
         reason: isTimetableRow
           ? 'IDOR attempt: unauthorized delete of official class timetable photo'
           : 'IDOR attempt: unauthorized delete of Drive file not owned by caller',
         detail: {
+          incidentId,
           driveFileId: candidateId,
           isTimetableRow,
           photoUploaderUid: photoRow?.uploader_uid ?? null,
@@ -584,7 +684,11 @@ Deno.serve(async (req: Request) => {
       return jsonCorsResponse(req, 403, {
         ok: false,
         error: 'forbidden_delete',
-        message: 'Phát hiện hành vi xóa tệp trái phép. Tài khoản đã bị khóa bảo vệ.',
+        incidentId,
+        category: 'device_quarantine',
+        permanent: q.permanent,
+        bannedUntilMs: q.bannedUntilMs,
+        message: 'Phát hiện hành vi xóa tệp trái phép. Tài khoản và thiết bị đã bị khóa bảo vệ.',
       });
     }
 
@@ -596,6 +700,16 @@ Deno.serve(async (req: Request) => {
           ? 'editor'
           : 'student';
 
+    const deleteCategory = isTimetableRow ? 'timetable' : '';
+    const signed = await signDriveProxyEnvelope({
+      hmacSecret,
+      action: 'delete',
+      actorUid: callerUser.id,
+      actorRole: serverActorRole,
+      category: deleteCategory,
+      target: candidateId,
+    });
+
     upstreamBody = {
       action: 'delete',
       apiKey,
@@ -604,7 +718,11 @@ Deno.serve(async (req: Request) => {
       fileId: candidateId,
       fileName: typeof payload.fileName === 'string' ? payload.fileName.trim().slice(0, 200) : '',
       actorRole: serverActorRole,
-      category: isTimetableRow ? 'timetable' : '',
+      actorUid: callerUser.id,
+      category: deleteCategory,
+      proxyTimestampMs: signed.proxyTimestampMs,
+      proxyNonce: signed.proxyNonce,
+      proxySignature: signed.proxySignature,
     };
   }
 

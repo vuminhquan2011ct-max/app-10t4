@@ -74,7 +74,8 @@ export function buildCorsHeaders(
   const headers: Record<string, string> = {
     Vary: 'Origin',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Headers':
+      'authorization, x-client-info, apikey, content-type, x-10t4-device-id, x-10t4-device-fp, x-10t4-platform, x-10t4-integrity',
     'Access-Control-Max-Age': '86400',
   };
 
@@ -146,6 +147,9 @@ export function jsonCorsResponse(
       ...buildCorsHeaders(origin),
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
       ...(extraHeaders ?? {}),
     },
   });

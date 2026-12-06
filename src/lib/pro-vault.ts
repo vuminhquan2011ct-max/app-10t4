@@ -14,6 +14,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
 
+import { registerShieldShredHook } from '@/lib/client-shield';
+import { getDeviceIdentity } from '@/lib/device-identity';
 import { isServerSecurityEnabled, verifyProVaultRemote } from '@/lib/server-security';
 
 export const PRO_PIN_LENGTH = 7;
@@ -33,29 +35,16 @@ export type ProVerifyResult = {
 export type ProVaultUnlockInfo = {
   unlockedAt: string;
   method: ProAuthMethod;
+  vaultToken?: string;
+  expiresAtMs?: number;
 };
 
 const PRO_VAULT_LOCKOUT_KEY = 'class10t4:pro-vault-lockout:v1';
-const PRO_VAULT_DEVICE_ID_KEY = 'class10t4:pro-vault-device-id:v1';
 const PIN_PATTERN = new RegExp(`^\\d{${PRO_PIN_LENGTH}}$`);
 
-let cachedDeviceId: string | null = null;
-
 async function getOrCreateProDeviceId(): Promise<string> {
-  if (cachedDeviceId) return cachedDeviceId;
-  try {
-    const existing = await AsyncStorage.getItem(PRO_VAULT_DEVICE_ID_KEY);
-    if (existing && existing.trim()) {
-      cachedDeviceId = existing.trim();
-      return cachedDeviceId;
-    }
-  } catch {
-    // Fallback to an ephemeral ID below when storage is unavailable.
-  }
-  const generated = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  cachedDeviceId = generated;
-  await AsyncStorage.setItem(PRO_VAULT_DEVICE_ID_KEY, generated).catch(() => {});
-  return generated;
+  const id = await getDeviceIdentity();
+  return id.deviceId;
 }
 
 type PersistedLockoutRecord = {
@@ -192,11 +181,21 @@ export function getProLockoutRemainingMs(): number {
 }
 
 export function isProVaultUnlocked(): boolean {
-  return unlockInfo !== null;
+  if (unlockInfo === null) return false;
+  if (
+    typeof unlockInfo.expiresAtMs === 'number' &&
+    unlockInfo.expiresAtMs > 0 &&
+    unlockInfo.expiresAtMs <= Date.now()
+  ) {
+    unlockInfo = null;
+    notifyListeners();
+    return false;
+  }
+  return true;
 }
 
 export function getProVaultUnlockInfo(): ProVaultUnlockInfo | null {
-  return unlockInfo;
+  return isProVaultUnlocked() ? unlockInfo : null;
 }
 
 export function lockProVault(): void {
@@ -204,6 +203,11 @@ export function lockProVault(): void {
   unlockInfo = null;
   notifyListeners();
 }
+
+// Immediately wipe Pro Vault in-memory session whenever Shield v3 quarantine triggers.
+registerShieldShredHook(() => {
+  lockProVault();
+});
 
 export function subscribeProVault(listener: () => void): () => void {
   listeners.add(listener);
@@ -269,6 +273,8 @@ export async function verifyProVaultCredential(
     unlockInfo = {
       unlockedAt: new Date().toISOString(),
       method: mode,
+      vaultToken: remote.vaultToken,
+      expiresAtMs: remote.vaultTokenExpiresAtMs ?? Date.now() + 30 * 60 * 1000,
     };
     notifyListeners();
     return {

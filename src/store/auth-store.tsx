@@ -28,14 +28,17 @@ import {
 } from 'react';
 import { Platform } from 'react-native';
 
+import { activateShieldLock, detectSessionStorageTamper } from '@/lib/client-shield';
 import { reportNonFatal } from '@/lib/logger';
 import { hasStoredPasswordHash, verifyPasswordHash } from '@/lib/password-crypto';
+import { lockProVault } from '@/lib/pro-vault';
 import { setRealtimeCloudEnabled, subscribeLiveBroadcast } from '@/lib/realtime-bus';
 import {
   callAuthGatewayLogin,
   callAuthGatewayRegister,
   callAuthGatewayVerifyTeacherInvite,
   isServerSecurityEnabled,
+  reportSecurityTrapRemote,
   type AuthGatewaySessionResponse,
 } from '@/lib/server-security';
 import {
@@ -979,7 +982,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const verifyTeacherInviteServerMode = useCallback(
-    async (rawCode: string): Promise<{ ok: boolean; error?: string }> => {
+    async (
+      rawCode: string,
+      options?: { consume?: boolean; expectedRole?: 'teacher' | 'subject_teacher' },
+    ): Promise<{ ok: boolean; role?: 'teacher' | 'subject_teacher'; error?: string }> => {
       if (!isServerSecurityEnabled()) {
         return {
           ok: false,
@@ -993,7 +999,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           error: 'Vui lòng nhập Mã mời giáo viên để xác thực quyền.',
         };
       }
-      const res = await callAuthGatewayVerifyTeacherInvite(cleanCode);
+      const res = await callAuthGatewayVerifyTeacherInvite(cleanCode, {
+        consume: options?.consume,
+      });
       if (!res.ok) {
         return {
           ok: false,
@@ -1002,7 +1010,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             'Mã mời giáo viên không chính xác, đã hết hạn hoặc đã hết lượt sử dụng.',
         };
       }
-      return { ok: true };
+      if (options?.expectedRole === 'teacher' && res.role === 'subject_teacher') {
+        return {
+          ok: false,
+          error: 'Mã mời này chỉ dành cho Giáo viên bộ môn, không dùng để nâng lên GVCN.',
+        };
+      }
+      return { ok: true, role: res.role };
     },
     [],
   );
@@ -1156,7 +1170,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             const isFresh =
               Number.isFinite(createdMs) && Date.now() - createdMs <= PENDING_OAUTH_LINK_TTL_MS;
 
-            if (isFresh && pendingLink?.kind === 'student' && pendingLink.accountId) {
+            // Anti-takeover guard: ONLY allow linking to the account the caller is ALREADY
+            // actively signed into (never allow arbitrary `localStorage` accountId takeover).
+            const isOwnStudentLink =
+              unlockedRef.current &&
+              activeSessionRef.current.accountRole === 'student' &&
+              activeSessionRef.current.studentId === pendingLink?.accountId;
+            const isOwnTeacherLink =
+              unlockedRef.current &&
+              (activeSessionRef.current.accountRole === 'teacher' ||
+                activeSessionRef.current.accountRole === 'subject_teacher') &&
+              activeSessionRef.current.teacherId === pendingLink?.accountId;
+
+            if (isFresh && pendingLink?.kind === 'student' && pendingLink.accountId && isOwnStudentLink) {
               const linked = await linkAuthIdentityToStudent({
                 studentId: pendingLink.accountId,
                 authUserId: info.authUserId,
@@ -1189,7 +1215,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               }
               return 'error';
             }
-            if (isFresh && pendingLink?.kind === 'teacher' && pendingLink.accountId) {
+            if (isFresh && pendingLink?.kind === 'teacher' && pendingLink.accountId && isOwnTeacherLink) {
               const linked = await linkAuthIdentityToTeacher({
                 teacherId: pendingLink.accountId,
                 authUserId: info.authUserId,
@@ -1259,7 +1285,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return 'entered';
         }
 
-        // 3. Auto-finalize pending email registration metadata (when registered on another device with autoconfirm OFF).
+        // 3. Auto-finalize pending email registration metadata (STUDENTS ONLY — NEVER trust
+        //    user-writable `user_metadata.pending_registration` to self-promote to `teacher`!).
         const metaRaw = (user.user_metadata as Record<string, unknown> | undefined)
           ?.pending_registration;
         if (metaRaw && typeof metaRaw === 'object') {
@@ -1267,28 +1294,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           const cleanName = typeof meta.name === 'string' ? normalizeName(meta.name) : '';
           if (cleanName.length >= 2 && info.email) {
             if (meta.kind === 'teacher' || meta.kind === 'subject_teacher') {
-              const created = await registerOAuthTeacherAccount({
-                name: cleanName,
-                role: meta.kind,
-                subject: meta.kind === 'subject_teacher' ? (meta.subject ?? 'Toán học') : null,
-                loginId: meta.loginId,
-                authUserId: info.authUserId,
-                email: info.email,
-                authProviders: mergeAuthProviders(info.authProviders, ['email']),
-                avatarUrl: info.avatarUrl,
-                writeAuditLog: true,
-              });
-              if (created.ok) {
-                void supabase.auth
-                  .updateUser({ data: { pending_registration: null } })
-                  .catch(() => {});
-                await enterMatchedTeacher(created.account, {
-                  oauthInfo: info,
-                  isFreshSignIn: true,
-                  forceNewAccountWelcome: true,
-                });
-                return 'entered';
-              }
+              // Strip tampered or legacy pending teacher metadata so onboarding requires verified invite code.
+              clearStalePendingRegistrationMeta(user);
             } else {
               const created = await registerOAuthStudentAccount({
                 name: cleanName,
@@ -1668,13 +1675,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           const savedTeacherId = parsed.teacherId?.trim() || null;
           const savedLoginId = parsed.loginId?.trim() || null;
 
-          // P0-B Server Security Mode: verify role & block status directly against authoritative
-          // `public.profiles` (NEVER trust tampered `localStorage` `accountRole` on reload!).
-          if (
-            isServerSecurityEnabled() &&
-            parsed.authUserId &&
-            activeSupaUser?.id === parsed.authUserId
-          ) {
+          // P0-B Server Security Mode: FAIL-CLOSED — NEVER trust `localStorage` without a valid
+          // matching Supabase Auth JWT + authoritative `public.profiles` check!
+          if (isServerSecurityEnabled()) {
+            if (!parsed.authUserId || !activeSupaUser || activeSupaUser.id !== parsed.authUserId) {
+              await AsyncStorage.removeItem(PASS_AUTH_KEY).catch(() => {});
+              lockProVault();
+              if (savedRole === 'teacher' || savedRole === 'subject_teacher') {
+                activateShieldLock({
+                  category: 'privilege_escalation',
+                  reason:
+                    'Phát hiện giả mạo phiên Giáo viên trong bộ nhớ trình duyệt mà không có mã JWT hợp lệ. Thiết bị đã bị khóa bảo vệ.',
+                  signals: ['forged_unauthenticated_teacher_session'],
+                });
+                void reportSecurityTrapRemote({
+                  trapType: 'privilege_escalation',
+                  path: '/auth-boot',
+                  signals: ['forged_unauthenticated_teacher_session'],
+                });
+              }
+              return;
+            }
+
             let serverProfile: {
               role?: string | null;
               status?: string | null;
@@ -1704,6 +1726,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
             if (serverProfile?.status === 'blocked' || serverProfile?.status === 'rejected') {
               signingOutRef.current = true;
+              lockProVault();
               try {
                 await Promise.all([
                   AsyncStorage.removeItem(PASS_AUTH_KEY).catch(() => {}),
@@ -1715,6 +1738,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               } finally {
                 signingOutRef.current = false;
               }
+              activateShieldLock({
+                category: 'intrusion_ban',
+                reason: 'Tài khoản này đã bị khóa trên máy chủ bảo mật Lớp 10T4.',
+                permanent: true,
+                signals: ['server_profile_blocked'],
+              });
               return;
             }
 
@@ -1722,22 +1751,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               typeof activeSupaUser.app_metadata?.role === 'string'
                 ? activeSupaUser.app_metadata.role
                 : null;
-            const authoritativeBaseRole =
-              serverProfile?.role === 'teacher' ||
-              serverProfile?.role === 'editor' ||
-              serverProfile?.role === 'student'
-                ? serverProfile.role
-                : jwtAppRole === 'teacher' || jwtAppRole === 'subject_teacher'
-                  ? 'teacher'
-                  : 'student';
-
-            // Preserve `subject_teacher` sub-label ONLY when authoritative server role is `teacher`.
+            // Strict server-authoritative role resolution: NEVER allow `localStorage` to
+            // self-promote `subject_teacher` or `student` into GVCN `teacher`!
             const authoritativeRole: AccountRole =
-              authoritativeBaseRole === 'teacher'
-                ? savedRole === 'subject_teacher'
+              serverProfile?.role === 'teacher'
+                ? jwtAppRole === 'subject_teacher'
                   ? 'subject_teacher'
                   : 'teacher'
-                : 'student';
+                : serverProfile?.role === 'subject_teacher' || jwtAppRole === 'subject_teacher'
+                  ? 'subject_teacher'
+                  : jwtAppRole === 'teacher' && !serverProfile?.role
+                    ? 'teacher'
+                    : 'student';
+
+            // Detect DevTools role-forgery tampering (`student` modified `accountRole` -> `teacher`)
+            if (
+              authoritativeRole === 'student' &&
+              (savedRole === 'teacher' || savedRole === 'subject_teacher')
+            ) {
+              activateShieldLock({
+                category: 'privilege_escalation',
+                reason:
+                  'Phát hiện sửa đổi trái phép quyền Giáo viên trong bộ nhớ trình duyệt. Tài khoản và thiết bị đã bị khóa.',
+                signals: ['devtools_role_escalation_teacher'],
+              });
+              void reportSecurityTrapRemote({
+                trapType: 'privilege_escalation',
+                path: '/auth-boot',
+                signals: ['devtools_role_escalation_teacher'],
+              });
+              return;
+            }
+
             const authoritativeStudentId =
               authoritativeRole === 'student'
                 ? (serverProfile?.student_id?.trim() || savedStudentId)
@@ -1874,25 +1919,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             return;
           }
 
-          // Teacher session without personal teacherId (legacy restore).
-          setIsNewAccountWelcomePending(false);
+          // Security Hardening: NEVER restore an unlinked/unverified teacher session from raw
+          // `localStorage` (prevents trivial `{unlocked: true, accountRole: 'teacher'}` DevTools bypass).
+          await AsyncStorage.removeItem(PASS_AUTH_KEY).catch(() => {});
           if (pendingWelcomeAccount) {
             void AsyncStorage.removeItem(NEW_ACCOUNT_WELCOME_PENDING_KEY).catch(() => {});
           }
-          await persistSession({
-            displayName: parsed.displayName?.trim() ?? '',
-            accountRole: savedRole,
-            subjectName: savedSubject,
-            studentId: null,
-            teacherId: null,
-            loginId: null,
-            email: parsed.email ?? null,
-            avatarUrl: parsed.avatarUrl ?? null,
-            authProviders: parsed.authProviders ?? ['local'],
-            authUserId: parsed.authUserId ?? null,
-            hasAccountPassword: false,
-            signedInAt: ts,
-          });
+          if (savedRole === 'teacher' || savedRole === 'subject_teacher') {
+            activateShieldLock({
+              category: 'privilege_escalation',
+              reason:
+                'Phát hiện phiên Giáo viên không hợp lệ trong bộ nhớ trình duyệt. Thiết bị đã bị khóa bảo vệ.',
+              signals: ['forged_unauthenticated_teacher_session'],
+            });
+            void reportSecurityTrapRemote({
+              trapType: 'privilege_escalation',
+              path: '/auth-boot',
+              signals: ['forged_unauthenticated_teacher_session'],
+            });
+          }
         }
       } catch {
         // Ignore corrupt storage and ask for authentication.
@@ -1937,6 +1982,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
 
           if (event === 'SIGNED_OUT') {
+            lockProVault();
+            void AsyncStorage.removeItem(PASS_AUTH_KEY).catch(() => {});
+            unlockedRef.current = false;
+            setUnlocked(false);
+            setAccountRole('student');
+            setSubjectName(null);
+            setStudentId(null);
+            setTeacherId(null);
+            setLoginId(null);
+            setEmail(null);
+            setAvatarUrl(null);
+            setAuthProviders([]);
+            setSupabaseUserId(null);
+            setHasAccountPassword(false);
+            setProfile(null);
             setNeedsProfileCompletion(false);
             setPendingOAuthUser(null);
             if (!passwordRecoveryRef.current) {
@@ -1960,10 +2020,60 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           })
         : null;
 
+    // Cross-tab logout sync & DevTools `localStorage` privilege-escalation tamper watch (Web)
+    const onWebStorage = (ev: StorageEvent) => {
+      if (!active || ev.key !== PASS_AUTH_KEY) return;
+      if (!ev.newValue) {
+        // Signed out in another tab -> sign out & lock Pro Vault in this tab instantaneously.
+        lockProVault();
+        unlockedRef.current = false;
+        setUnlocked(false);
+        setAccountRole('student');
+        setSubjectName(null);
+        setStudentId(null);
+        setTeacherId(null);
+        setLoginId(null);
+        setEmail(null);
+        setAvatarUrl(null);
+        setAuthProviders([]);
+        setSupabaseUserId(null);
+        setHasAccountPassword(false);
+        setProfile(null);
+        return;
+      }
+
+      const tamperSignals = detectSessionStorageTamper({
+        rawStorageValue: ev.newValue,
+        expectedRole: activeSessionRef.current.accountRole,
+        expectedAuthUserId: activeSessionRef.current.authUserId ?? null,
+        isSignedIn: unlockedRef.current,
+        serverSecurityEnabled: isServerSecurityEnabled(),
+      });
+      if (tamperSignals.length > 0) {
+        activateShieldLock({
+          category: 'storage_tamper',
+          reason:
+            'Phát hiện sửa đổi trái phép dữ liệu phiên đăng nhập (localStorage Tamper). Thiết bị đã bị khóa bảo vệ.',
+          signals: tamperSignals,
+        });
+        void reportSecurityTrapRemote({
+          trapType: 'storage_tamper',
+          path: '/auth-storage',
+          signals: tamperSignals,
+        });
+      }
+    };
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      window.addEventListener('storage', onWebStorage);
+    }
+
     return () => {
       active = false;
       authSub?.data.subscription.unsubscribe();
       linkingSub?.remove();
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        window.removeEventListener('storage', onWebStorage);
+      }
     };
   }, [applyAccountsResetInternal, persistSession, resolveSupabaseUser]);
 
@@ -3683,6 +3793,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setBusy(true);
     setError(null);
     signingOutRef.current = true;
+    lockProVault();
     try {
       await Promise.all([
         AsyncStorage.removeItem(PASS_AUTH_KEY),
@@ -3844,7 +3955,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!cleanPass) {
           return { ok: false, error: 'Vui lòng nhập Mã mời giáo viên.' };
         }
-        const inviteCheck = await verifyTeacherInviteServerMode(cleanPass);
+        const inviteCheck = await verifyTeacherInviteServerMode(cleanPass, {
+          consume: true,
+          expectedRole: targetRole === 'teacher' ? 'teacher' : 'subject_teacher',
+        });
         if (!inviteCheck.ok) {
           return { ok: false, error: inviteCheck.error };
         }
@@ -3892,6 +4006,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const updateSubjectProfile = useCallback(
     async (nextSubject: string, nextDisplayName?: string) => {
+      // Strictly reject role mutation from non-teacher sessions!
+      if (accountRole !== 'teacher' && accountRole !== 'subject_teacher') {
+        return;
+      }
       const cleanSub = nextSubject.trim() || 'Toán học';
       const cleanName =
         nextDisplayName !== undefined ? nextDisplayName.trim() : (profile?.displayName ?? '');

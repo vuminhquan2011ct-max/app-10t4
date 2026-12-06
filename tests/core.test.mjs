@@ -189,11 +189,21 @@ const {
 const {
   activateShieldLock,
   clearShieldLock,
+  computeSessionIntegrityTag,
   detectClientAutomationSignals,
+  detectSessionStorageTamper,
   getShieldLockState,
   isHoneypotDecoyPath,
   isShieldLocked,
+  registerShieldShredHook,
 } = await import('@/lib/client-shield');
+const {
+  __resetDeviceIdentityCacheForTests,
+  computeDeterministicFingerprint,
+  formatShortDeviceTag,
+  getDeviceIdentity,
+  getDeviceSecurityHeaders,
+} = await import('@/lib/device-identity');
 const { isAccountTombstoned, isBeforeResetEpoch } = await import('@/lib/account-core');
 const { buildWeeklyZaloReport } = await import('@/lib/weekly-zalo-report');
 const edgeCrypto = await import(
@@ -1537,5 +1547,470 @@ describe('Accounts-reset spoofing defense & private Realtime channel authorizati
       false,
       'migration must NOT run ALTER TABLE realtime.messages (table ownership error)',
     );
+  });
+});
+
+/* ---------- 13. Shield v3 FORTRESS — 4D Device Quarantine, Anti-Tamper, WAF & Kernel RLS ---------- */
+
+describe('Shield v3 FORTRESS (12-Layer Active Defense & Device Quarantine)', () => {
+  it('generates deterministic hardware/browser fingerprints & CSPRNG persistent device identity', async () => {
+    __resetDeviceIdentityCacheForTests();
+    memoryStorage.clear();
+
+    const fp1 = computeDeterministicFingerprint({
+      platform: 'web:Win32',
+      userAgentFamily: 'chrome',
+      language: 'vi-VN',
+      timezone: 'Asia/Ho_Chi_Minh',
+      hardwareConcurrency: 8,
+      deviceMemory: 16,
+      screenSpec: '1920x1080x24@100',
+      webglVendor: 'NVIDIA',
+      webglRenderer: 'RTX 4070',
+      canvasHash: 'abc123',
+    });
+    const fp2 = computeDeterministicFingerprint({
+      platform: 'web:Win32',
+      userAgentFamily: 'chrome',
+      language: 'vi-VN',
+      timezone: 'Asia/Ho_Chi_Minh',
+      hardwareConcurrency: 8,
+      deviceMemory: 16,
+      screenSpec: '1920x1080x24@100',
+      webglVendor: 'NVIDIA',
+      webglRenderer: 'RTX 4070',
+      canvasHash: 'abc123',
+    });
+    const fpDifferentMachine = computeDeterministicFingerprint({
+      platform: 'web:MacIntel',
+      userAgentFamily: 'safari',
+      language: 'vi-VN',
+      timezone: 'Asia/Ho_Chi_Minh',
+      hardwareConcurrency: 10,
+      deviceMemory: 16,
+      screenSpec: '2560x1600x24@200',
+      webglVendor: 'Apple',
+      webglRenderer: 'Apple M3',
+      canvasHash: 'xyz789',
+    });
+
+    assert.equal(fp1, fp2);
+    assert.match(fp1, /^[0-9a-f]{64}$/);
+    assert.notEqual(fp1, fpDifferentMachine);
+
+    const id1 = await getDeviceIdentity();
+    assert.match(id1.deviceId, /^dev_[0-9a-f]{32}$/);
+    assert.match(id1.deviceFp, /^[0-9a-f]{64}$/);
+    assert.match(id1.shortTag, /^DEV-[0-9A-F]{8}$/);
+    assert.equal(formatShortDeviceTag(id1.deviceId), id1.shortTag);
+
+    // Second call returns identical cached/persisted identity
+    const id2 = await getDeviceIdentity();
+    assert.equal(id2.deviceId, id1.deviceId);
+
+    const headers = await getDeviceSecurityHeaders(['dom_tamper']);
+    assert.equal(headers['X-10T4-Device-Id'], id1.deviceId);
+    assert.equal(headers['X-10T4-Device-Fp'], id1.deviceFp);
+    assert.equal(headers['X-10T4-Integrity'], 'dom_tamper');
+  });
+
+  it('detects stealth WebDriver spoofing, DevTools role forgery & executes zero-trace local shred', async () => {
+    // Stealth webdriver own-property override + headless GPU zero-viewport combo
+    const stealthSignals = detectClientAutomationSignals({
+      userAgent: 'Mozilla/5.0 Chrome/131.0',
+      webdriver: false,
+      webdriverOwnProp: true,
+      webglRenderer: 'Google SwiftShader',
+      pluginsLength: 0,
+      outerWidth: 0,
+      outerHeight: 0,
+    });
+    assert.ok(stealthSignals.includes('stealth_webdriver_override'));
+    assert.ok(stealthSignals.includes('stealth_headless_gpu_viewport'));
+
+    // DevTools localStorage teacher escalation detection
+    const forgedStudent = detectSessionStorageTamper({
+      rawStorageValue: JSON.stringify({ unlocked: true, accountRole: 'teacher' }),
+      expectedRole: 'student',
+      expectedAuthUserId: 'uid-stu-1',
+      isSignedIn: true,
+      serverSecurityEnabled: true,
+    });
+    assert.ok(forgedStudent.includes('devtools_role_escalation_teacher'));
+
+    const forgedAnon = detectSessionStorageTamper({
+      rawStorageValue: JSON.stringify({ unlocked: true, accountRole: 'teacher' }),
+      expectedRole: null,
+      expectedAuthUserId: null,
+      isSignedIn: false,
+      serverSecurityEnabled: false,
+    });
+    assert.ok(forgedAnon.includes('forged_unauthenticated_teacher_session'));
+
+    // Integrity tag changes if role is tampered
+    const tagStu = computeSessionIntegrityTag({
+      accountRole: 'student',
+      authUserId: 'uid-1',
+      signedInAt: '2026-12-06T00:00:00Z',
+      deviceId: 'dev_1111222233334444',
+    });
+    const tagTch = computeSessionIntegrityTag({
+      accountRole: 'teacher',
+      authUserId: 'uid-1',
+      signedInAt: '2026-12-06T00:00:00Z',
+      deviceId: 'dev_1111222233334444',
+    });
+    assert.notEqual(tagStu, tagTch);
+
+    // Zero-trace shredder wipes sensitive storage & calls registered hooks on activateShieldLock
+    memoryStorage.set('class10t4:pass-auth:v1', '{"unlocked":true}');
+    memoryStorage.set('class10t4:state:v1', '{"students":[]}');
+    let shredCalled = false;
+    const unreg = registerShieldShredHook(() => {
+      shredCalled = true;
+    });
+    try {
+      clearShieldLock();
+      activateShieldLock({
+        category: 'device_quarantine',
+        reason: 'Unit test 4D quarantine',
+        permanent: true,
+      });
+      // Give microtask shredder a tick to clear async storage keys
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(shredCalled, true);
+      assert.equal(memoryStorage.has('class10t4:pass-auth:v1'), false);
+      assert.equal(memoryStorage.has('class10t4:state:v1'), false);
+      assert.equal(getShieldLockState()?.permanent, true);
+      assert.equal(getShieldLockState()?.bannedUntilMs, null);
+    } finally {
+      unreg();
+      clearShieldLock();
+    }
+  });
+
+  it('enforces 4D quarantine, permanent strike-4 escalation, WAF v3, magic-byte check & HMAC Vault tokens', async () => {
+    const bansTable = new Map();
+    const devicesTable = new Map();
+    const auditLogs = [];
+    const profileUpdates = [];
+    const signOuts = [];
+
+    const mockPrivate = {
+      from(table) {
+        if (table === 'security_bans') {
+          return {
+            select() {
+              return {
+                in: async (_c, keys) => ({ data: keys.map((k) => bansTable.get(k)).filter(Boolean), error: null }),
+                eq: (_c, key) => ({ maybeSingle: async () => ({ data: bansTable.get(key) ?? null, error: null }) }),
+              };
+            },
+            upsert: async (row) => {
+              bansTable.set(row.ban_key, { ...row });
+              return { error: null };
+            },
+          };
+        }
+        if (table === 'security_devices') {
+          return {
+            upsert: async (row) => {
+              devicesTable.set(row.device_hash, { ...row });
+              return { error: null };
+            },
+          };
+        }
+        if (table === 'security_audit_logs') {
+          return {
+            insert: async (row) => {
+              auditLogs.push(row);
+              return { error: null };
+            },
+          };
+        }
+        if (table === 'security_system_state') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: { lockdown_active: true, lockdown_reason: 'Panic Drill', activated_at: '2026-12-06T00:00:00Z' },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        throw new Error(`Unexpected mock private table: ${table}`);
+      },
+    };
+    const mockAdmin = {
+      from: () => ({
+        update: (patch) => ({
+          eq: async (_c, val) => {
+            profileUpdates.push({ val, patch });
+            return { error: null };
+          },
+        }),
+      }),
+      auth: {
+        admin: {
+          updateUserById: async () => ({ data: null, error: null }),
+          signOut: async (jwt, scope) => {
+            signOuts.push({ jwt, scope });
+            return { data: null, error: null };
+          },
+        },
+      },
+    };
+
+    // 1. 4D Client Identity extraction & simultaneous quarantine across IP + Device + FP + User
+    const req = new Request('https://fn.local/security-trap', {
+      method: 'POST',
+      headers: {
+        'cf-connecting-ip': '198.51.100.77',
+        'x-10t4-device-id': 'dev_aabbccdd11223344556677889900aabb',
+        'x-10t4-device-fp': '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        'x-10t4-platform': 'web',
+        'User-Agent': 'Mozilla/5.0 Chrome/131.0',
+      },
+    });
+    const identity = await edgeDefense.extractClientIdentity(req);
+    assert.equal(identity.banKeys.length, 3);
+    assert.ok(identity.deviceBanKey?.startsWith('device:'));
+    assert.ok(identity.fpBanKey?.startsWith('fp:'));
+
+    const q = await edgeDefense.quarantineAttacker(mockAdmin, mockPrivate, {
+      identity,
+      userId: 'uid-hacker-4d',
+      userJwt: 'jwt-stolen-123',
+      endpoint: 'security-trap',
+      eventType: 'trap_storage_tamper',
+      reason: '4D quarantine test',
+    });
+    assert.equal(bansTable.has(identity.ipBanKey), true);
+    assert.equal(bansTable.has(identity.deviceBanKey), true);
+    assert.equal(bansTable.has(identity.fpBanKey), true);
+    assert.equal(bansTable.has('user:uid-hacker-4d'), true);
+    assert.equal(devicesTable.get(identity.deviceHash)?.quarantined, true);
+    assert.equal(profileUpdates[0]?.patch.status, 'blocked');
+    assert.equal(signOuts[0]?.scope, 'global');
+    assert.equal(q.strikeCount, 1);
+
+    // 2. Strike-4 auto-escalation to PERMANENT lock
+    const escKey = `device:esc-perm-${Date.now()}`;
+    await edgeDefense.banEntity(mockPrivate, { banKey: escKey, banType: 'device', reason: 's1', durationMs: 1000 });
+    await edgeDefense.banEntity(mockPrivate, { banKey: escKey, banType: 'device', reason: 's2', durationMs: 1000 });
+    await edgeDefense.banEntity(mockPrivate, { banKey: escKey, banType: 'device', reason: 's3', durationMs: 1000 });
+    const s4 = await edgeDefense.banEntity(mockPrivate, { banKey: escKey, banType: 'device', reason: 's4', durationMs: 1000 });
+    assert.equal(s4.strikeCount, 4);
+    assert.equal(s4.permanent, true);
+    assert.equal(s4.bannedUntilMs, null);
+
+    // 3. Global Panic Lockdown check
+    const ld = await edgeDefense.checkGlobalLockdown(mockPrivate, { bypassCache: true });
+    assert.equal(ld.active, true);
+    assert.equal(ld.reason, 'Panic Drill');
+
+    // 4. Expanded WAF v3 catches Sec-CH-UA headless, Command Injection, SSRF, JNDI, and Client Tamper
+    const secChHeadless = edgeDefense.inspectRequestThreat(
+      new Request('https://fn.local/auth-gateway', {
+        headers: { 'User-Agent': 'Mozilla/5.0 Chrome/131.0', 'Sec-CH-UA': '"HeadlessChrome";v="131"' },
+      }),
+    );
+    assert.equal(secChHeadless.shouldBan, true);
+    assert.equal(secChHeadless.category, 'headless_automation');
+
+    const cmdInj = edgeDefense.inspectRequestThreat(
+      new Request('https://fn.local/auth-gateway', { headers: { 'User-Agent': 'Mozilla/5.0' } }),
+      { fullName: 'test; whoami' },
+    );
+    assert.equal(cmdInj.shouldBan, true);
+    assert.equal(cmdInj.category, 'command_injection');
+
+    const ssrf = edgeDefense.inspectRequestThreat(
+      new Request('https://fn.local/auth-gateway', { headers: { 'User-Agent': 'Mozilla/5.0' } }),
+      { url: 'http://169.254.169.254/latest/meta-data/' },
+    );
+    assert.equal(ssrf.shouldBan, true);
+    assert.equal(ssrf.category, 'ssrf_probe');
+
+    const tamperHdr = edgeDefense.inspectRequestThreat(
+      new Request('https://fn.local/security-trap', {
+        headers: { 'User-Agent': 'Mozilla/5.0', 'X-10T4-Integrity': 'devtools_role_escalation_teacher' },
+      }),
+    );
+    assert.equal(tamperHdr.shouldBan, true);
+    assert.equal(tamperHdr.category, 'client_tamper');
+
+    // 5. Magic-byte upload inspection blocks disguised EXE/ELF/HTML/SVG while allowing real JPEG/PNG
+    assert.equal(edgeDefense.verifyUploadMagicBytes(Buffer.from('MZ\x90\x00fake-exe').toString('base64')).safe, false);
+    assert.equal(edgeDefense.verifyUploadMagicBytes(Buffer.from('\x7fELF\x02\x01').toString('base64')).safe, false);
+    assert.equal(edgeDefense.verifyUploadMagicBytes(Buffer.from('<!DOCTYPE html><script>alert(1)</script>').toString('base64')).safe, false);
+    assert.equal(edgeDefense.verifyUploadMagicBytes(Buffer.from('<svg onload=alert(1)>').toString('base64')).safe, false);
+    assert.equal(edgeDefense.verifyUploadMagicBytes(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64')).safe, true);
+    assert.equal(edgeDefense.verifyUploadMagicBytes(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')).safe, true);
+
+    // 6. HMAC-SHA256 Pro Vault session tokens bind strictly to deviceHash + userId
+    const signed = await edgeDefense.signProVaultToken({
+      mode: 'pin',
+      deviceHash: identity.deviceHash,
+      userId: 'uid-gvcn',
+      ttlMs: 60_000,
+    });
+    assert.equal(
+      await edgeDefense.verifyProVaultToken(signed.token, { deviceHash: identity.deviceHash, userId: 'uid-gvcn' }),
+      true,
+    );
+    assert.equal(
+      await edgeDefense.verifyProVaultToken(signed.token, { deviceHash: 'other-device-hash-000000000', userId: 'uid-gvcn' }),
+      false,
+    );
+    assert.equal(
+      await edgeDefense.verifyProVaultToken(`${signed.token.slice(0, -2)}ff`, { deviceHash: identity.deviceHash }),
+      false,
+    );
+  });
+
+  it('closes legacy auth bypasses, URL query token fixation, and enforces strict CSP across all deploy configs', () => {
+    const authSrc = fs.readFileSync(path.join(SRC_DIR, 'store', 'auth-store.tsx'), 'utf8');
+    const supaAuthSrc = fs.readFileSync(path.join(SRC_DIR, 'lib', 'supabase-auth.ts'), 'utf8');
+    const sqlPath = path.join(ROOT_DIR, 'supabase', 'migrations', '20261206_shield_v3_fortress.sql');
+    assert.ok(fs.existsSync(sqlPath), '20261206_shield_v3_fortress.sql must exist');
+    const sql = fs.readFileSync(sqlPath, 'utf8');
+
+    // No legacy unverified teacher localStorage restore fallback
+    assert.equal(/Teacher session without personal teacherId/i.test(authSrc), false);
+    assert.match(authSrc, /lockProVault\(\)/);
+    assert.match(authSrc, /detectSessionStorageTamper/);
+
+    // No URL query-string session fixation (`query.access_token` / `query.refresh_token`)
+    assert.equal(/query\.access_token/.test(supaAuthSrc), false);
+    assert.equal(/query\.refresh_token/.test(supaAuthSrc), false);
+
+    // Shield v3 Fortress SQL kernel tables & RPCs present
+    assert.match(sql, /create table if not exists private\.security_system_state/i);
+    assert.match(sql, /create table if not exists private\.security_devices/i);
+    assert.match(sql, /create or replace function private\.increment_rate_limit/i);
+    assert.match(sql, /create or replace function public\.app_security_quarantine_device/i);
+    assert.match(sql, /create or replace function public\.app_security_toggle_lockdown/i);
+
+    // Strict CSP without `script-src 'unsafe-inline'` synchronized across all 4 deploy configs
+    for (const rel of ['vercel.json', 'public/vercel.json', 'netlify.toml', 'public/_headers']) {
+      const content = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
+      assert.match(content, /Content-Security-Policy/i, `${rel} must define Content-Security-Policy`);
+      assert.match(content, /Cross-Origin-Resource-Policy/i, `${rel} must define Cross-Origin-Resource-Policy`);
+      assert.equal(
+        /script-src[^;]*'unsafe-inline'/i.test(content),
+        false,
+        `${rel} must NOT allow 'unsafe-inline' in script-src`,
+      );
+      assert.equal(
+        /script\.google\.com/i.test(content),
+        false,
+        `${rel} must NOT expose script.google.com in browser CSP connect-src`,
+      );
+    }
+  });
+
+  it('guarantees ZERO client Drive API key/URL leaks & verifies server-to-server HMAC-SHA256 Apps Script signing', async () => {
+    const driveSrc = fs.readFileSync(path.join(SRC_DIR, 'lib', 'drive.ts'), 'utf8');
+    const legacyStub = fs.readFileSync(path.join(ROOT_DIR, 'driveUpload.js'), 'utf8');
+    const envExample = fs.readFileSync(path.join(ROOT_DIR, '.env.example'), 'utf8');
+    const gasSrc = fs.readFileSync(
+      path.join(ROOT_DIR, 'scripts', 'google-apps-script-k8t4-drive.gs'),
+      'utf8',
+    );
+    const proxySrc = fs.readFileSync(
+      path.join(ROOT_DIR, 'supabase', 'functions', 'drive-proxy', 'index.ts'),
+      'utf8',
+    );
+
+    // 1. Client code & .env.example must NEVER read or declare EXPO_PUBLIC_DRIVE_API_KEY / URL
+    for (const [label, src] of [
+      ['src/lib/drive.ts', driveSrc],
+      ['driveUpload.js', legacyStub],
+      ['.env.example', envExample],
+    ]) {
+      assert.equal(
+        /EXPO_PUBLIC_DRIVE_API_KEY|EXPO_PUBLIC_DRIVE_API_URL/.test(src),
+        false,
+        `${label} must NEVER reference EXPO_PUBLIC_DRIVE_API_KEY or EXPO_PUBLIC_DRIVE_API_URL`,
+      );
+    }
+    assert.match(envExample, /EXPO_PUBLIC_SERVER_SECURITY_MODE=1/);
+
+    // 2. Compromised legacy key rejected at both drive-proxy & Apps Script
+    assert.equal(edgeDefense.isCompromisedDriveKey('K8T4_SUPER_SECRET_KEY_2026'), true);
+    assert.equal(edgeDefense.isCompromisedDriveKey('short'), true);
+    assert.equal(
+      edgeDefense.isCompromisedDriveKey('a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4'),
+      false,
+    );
+
+    // 3. HMAC-SHA256 signing helper binds action, actorUid, actorRole, category, target & contentSeal
+    const secret = 'f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a59687';
+    const contentSeal = await edgeDefense.computeDriveContentSeal('AAAA_TEST_BASE64_PAYLOAD');
+    const sig1 = await edgeDefense.signDriveProxyEnvelope({
+      hmacSecret: secret,
+      action: 'delete',
+      actorUid: 'uid-gvcn-1',
+      actorRole: 'teacher',
+      category: 'timetable',
+      target: '1AbCdEfGhIjKlMnOpQrStUvWx',
+      timestampMs: 1796570000000,
+      nonce: '0123456789abcdef0123456789abcdef',
+    });
+    const sigTamperedRole = await edgeDefense.signDriveProxyEnvelope({
+      hmacSecret: secret,
+      action: 'delete',
+      actorUid: 'uid-gvcn-1',
+      actorRole: 'student',
+      category: 'timetable',
+      target: '1AbCdEfGhIjKlMnOpQrStUvWx',
+      timestampMs: 1796570000000,
+      nonce: '0123456789abcdef0123456789abcdef',
+    });
+    assert.match(sig1.proxySignature, /^[0-9a-f]{64}$/);
+    assert.notEqual(sig1.proxySignature, sigTamperedRole.proxySignature);
+    assert.match(contentSeal, /^\d+:[0-9a-f]{64}$/);
+
+    // 4. Apps Script enforces Script Properties, HMAC-SHA256, anti-replay CacheService & magic bytes
+    assert.match(gasSrc, /PropertiesService\.getScriptProperties\(\)/);
+    assert.match(gasSrc, /Utilities\.computeHmacSha256Signature/);
+    assert.match(gasSrc, /CacheService\.getScriptCache\(\)/);
+    assert.match(gasSrc, /K8T4_SUPER_SECRET_KEY_2026/);
+    assert.match(gasSrc, /verifyUploadedMagicBytes/);
+    assert.match(proxySrc, /signDriveProxyEnvelope/);
+    assert.match(proxySrc, /isCompromisedDriveKey/);
+
+    // 5. Built `dist/` (deployed by wrangler.json / Netlify / Vercel) must have ZERO leaks & full CSP
+    const distDir = path.join(ROOT_DIR, 'dist');
+    if (fs.existsSync(distDir)) {
+      const distHeadersPath = path.join(distDir, '_headers');
+      assert.ok(fs.existsSync(distHeadersPath), 'dist/_headers must exist for Cloudflare/Netlify');
+      const distHeaders = fs.readFileSync(distHeadersPath, 'utf8');
+      assert.match(distHeaders, /Content-Security-Policy/i);
+      assert.equal(/script\.google\.com/i.test(distHeaders), false);
+
+      const walk = (dir) => {
+        const out = [];
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) out.push(...walk(full));
+          else if (/\.(js|html|json|txt)$/i.test(entry.name) || entry.name === '_headers') {
+            out.push(full);
+          }
+        }
+        return out;
+      };
+      for (const file of walk(distDir)) {
+        const text = fs.readFileSync(file, 'utf8');
+        assert.equal(
+          /K8T4_SUPER_SECRET|script\.google\.com\/macros\/s\//i.test(text),
+          false,
+          `Built artifact ${path.relative(ROOT_DIR, file)} must NOT leak Drive key or Apps Script URL`,
+        );
+      }
+    }
   });
 });

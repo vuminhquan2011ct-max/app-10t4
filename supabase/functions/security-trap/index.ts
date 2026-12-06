@@ -1,19 +1,21 @@
 /**
- * Supabase Edge Function: `security-trap` (Shield v2 Active Honeypot, Canary & AI-Bot Trap).
+ * Supabase Edge Function: `security-trap` (Shield v3 Fortress — Device Heartbeat,
+ * Active Honeypot, Anti-Tamper Quarantine & Global Lockdown Gate).
  *
  * Security model:
- * - Captures AI scrapers, headless browser automation (`navigator.webdriver` / Playwright /
- *   Puppeteer / Selenium), exploit scanners, invisible honeypot form submissions, and decoy
- *   admin/secret route probes (`/wp-admin`, `/.env`, `/admin`, `/phpmyadmin`, `/api/secret`).
- * - Records full forensic telemetry (`ip_hash`, `user_agent`, `country`, `path`, `trap_type`,
- *   `signals`, `incident_id`) into `private.security_audit_logs` (`severity: 'critical'`).
- * - Persists an escalating ban (`24h -> 72h -> 7d`) in `private.security_bans` across ALL
- *   Class 10T4 Edge Functions (`auth-gateway`, `pro-vault-verify`, `drive-proxy`, `security-trap`).
- * - If the caller also carries a Supabase Bearer JWT, verifies the user and triggers
- *   `blockAndRevokeUser` (marks `profiles.status = 'blocked'` & revokes JWTs globally —
- *   NEVER bans GVCN `teacher` accounts on client decoy signals to guarantee zero self-lockout).
- * - Applies a safe, bounded server-side tarpit delay (`2.2s`) before responding `403 banned`,
- *   stalling automated bots without harming legitimate users or server concurrency.
+ * - `action: 'check_status'`: Authoritative status check across ALL 4 dimensions
+ *   (`ip`, `device`, `fp`, `user`) + `public.profiles.status` + `global_lockdown`
+ *   state (`private.security_system_state`), plus silent device registration into
+ *   `private.security_devices` so GVCN can inspect and 1-tap lock any active machine.
+ * - `action: 'trap'`: Captures AI scrapers, headless/stealth browser automation,
+ *   DevTools role forgery (`storage_tamper` / `privilege_escalation`), DOM tamper,
+ *   quarantine storage evasion, exploit scanners, invisible honeypot form submissions,
+ *   and decoy route probes (`/wp-admin`, `/.env`, `/phpmyadmin`, etc.).
+ * - Invokes 4-dimensional `quarantineAttacker` banning IP + Device ID + Hardware/Browser
+ *   Fingerprint + authenticated User Account (globally revoking JWTs & blocking profile),
+ *   escalating `24h -> 72h -> 7d -> PERMANENT`.
+ * - NEVER auto-bans verified GVCN `teacher` accounts on client decoy signals (zero self-lockout).
+ * - Applies a safe, bounded server-side tarpit delay (`2.2s`) before responding `403 banned`.
  */
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
@@ -25,14 +27,16 @@ import {
 } from '../_shared/cors.ts';
 import {
   applyTarpitDelay,
-  banEntity,
-  blockAndRevokeUser,
   checkActiveBan,
-  extractTrustedClientIp,
+  checkGlobalLockdown,
+  checkRateLimit,
+  extractClientIdentity,
   generateIncidentId,
-  hashClientIp,
   inspectRequestThreat,
+  quarantineAttacker,
   recordSecurityEvent,
+  safeReadJsonBody,
+  upsertSecurityDevice,
 } from '../_shared/security-defense.ts';
 
 const TRAP_TARPIT_MS = 2_200;
@@ -69,43 +73,155 @@ Deno.serve(async (req: Request) => {
         })
       : null;
 
-  const clientIp = extractTrustedClientIp(req);
-  const ipHash = await hashClientIp(clientIp);
-  const ipBanKey = `ip:${ipHash}`;
-  const country = (req.headers.get('cf-ipcountry') ?? '').trim().slice(0, 8) || null;
-  const userAgent = (req.headers.get('user-agent') ?? '').trim().slice(0, 300);
-
   let body: Record<string, unknown> = {};
   if (req.method === 'POST') {
+    const parsed = await safeReadJsonBody(req, 32_768);
+    if (!parsed.ok) {
+      return jsonCorsResponse(req, parsed.status, { ok: false, error: parsed.error });
+    }
+    body = parsed.body;
+  }
+
+  const identity = await extractClientIdentity(req, body);
+  const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'trap';
+
+  // Resolve optional authenticated Supabase JWT (needed for both `check_status` & GVCN safeguard)
+  let callerUserId: string | null = null;
+  let callerRole: string | null = null;
+  let callerStatus: string | null = null;
+  let callerDisplayName: string | null = null;
+  let callerIsTeacher = false;
+  const token = extractBearerToken(req);
+  if (token && supabaseUrl && supabaseAnonKey && token !== supabaseAnonKey) {
     try {
-      const parsed = await req.json();
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        body = parsed as Record<string, unknown>;
+      const authClient = createClient(supabaseUrl, supabaseAnonKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: userData } = await authClient.auth.getUser(token);
+      if (userData?.user) {
+        callerUserId = userData.user.id;
+        if (adminClient) {
+          const { data: prof } = await adminClient
+            .from('profiles')
+            .select('role, status, display_name')
+            .eq('id', callerUserId)
+            .maybeSingle<{
+              role?: string | null;
+              status?: string | null;
+              display_name?: string | null;
+            }>();
+          callerRole = prof?.role ?? null;
+          callerStatus = prof?.status ?? null;
+          callerDisplayName = prof?.display_name ?? null;
+          callerIsTeacher = prof?.role === 'teacher' && prof?.status === 'approved';
+        }
       }
     } catch {
-      body = {};
+      // Ignore invalid bearer token on anonymous probes.
     }
   }
 
-  const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'trap';
+  const allBanKeys = callerUserId
+    ? [...identity.banKeys, `user:${callerUserId}`]
+    : identity.banKeys;
 
-  // Lightweight read-only ban check so the client Security Lockdown screen stays synced
+  /* ---------- Action 1: Authoritative 4D Status Check & Device Heartbeat ---------- */
   if (action === 'check_status') {
-    const activeBan = await checkActiveBan(privateClient, [ipBanKey]);
+    // Lightweight rate limit on status polls (60 / min per IP)
+    const rl = await checkRateLimit(privateClient, `rl:status:${identity.ipHash}`, 60, 60_000);
+    if (!rl.allowed) {
+      return jsonCorsResponse(
+        req,
+        429,
+        { ok: false, error: 'rate_limited' },
+        { 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
+
+    // Verified GVCN homeroom teacher is never locked out by automated quarantine/lockdown
+    if (callerIsTeacher) {
+      await upsertSecurityDevice(privateClient, {
+        identity,
+        userId: callerUserId,
+        displayName: callerDisplayName,
+      });
+      const lockdown = await checkGlobalLockdown(privateClient, { bypassCache: true });
+      return jsonCorsResponse(req, 200, {
+        ok: true,
+        banned: false,
+        teacherBypass: true,
+        globalLockdown: lockdown.active,
+        globalLockdownReason: lockdown.reason,
+      });
+    }
+
+    const [activeBan, lockdown] = await Promise.all([
+      checkActiveBan(privateClient, allBanKeys),
+      checkGlobalLockdown(privateClient, { bypassCache: true }),
+    ]);
+
     if (activeBan.banned) {
       await applyTarpitDelay(1_200);
       return jsonCorsResponse(req, 403, {
         ok: false,
         banned: true,
         error: 'banned',
+        category: activeBan.banKey.startsWith('device:') || activeBan.banKey.startsWith('fp:')
+          ? 'device_quarantine'
+          : 'intrusion_ban',
         reason: activeBan.reason,
+        permanent: activeBan.permanent,
         bannedUntilMs: activeBan.bannedUntilMs,
+        message: activeBan.permanent
+          ? 'Thiết bị này đã bị khóa vĩnh viễn khỏi hệ thống Lớp 10T4 do vi phạm bảo mật nghiêm trọng.'
+          : 'Thiết bị hoặc tài khoản này đang bị khóa bảo vệ bởi Pháo đài Bảo mật 10T4.',
       });
     }
-    return jsonCorsResponse(req, 200, { ok: true, banned: false });
+
+    if (callerStatus === 'blocked' || callerStatus === 'rejected') {
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        banned: true,
+        error: 'account_blocked',
+        category: 'intrusion_ban',
+        permanent: true,
+        bannedUntilMs: null,
+        message: 'Tài khoản của bạn đã bị khóa bởi quản trị bảo mật Lớp 10T4.',
+      });
+    }
+
+    if (lockdown.active) {
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        banned: true,
+        globalLockdown: true,
+        error: 'global_lockdown',
+        category: 'global_lockdown',
+        permanent: false,
+        bannedUntilMs: null,
+        message:
+          lockdown.reason ||
+          'GVCN đã kích hoạt chế độ Phong tỏa Khẩn cấp toàn hệ thống Lớp 10T4. Vui lòng chờ thông báo mở lại.',
+      });
+    }
+
+    // Register / heartbeat clean device so GVCN Radar sees connected devices live
+    const loginIdHint = typeof body.loginId === 'string' ? body.loginId.trim().slice(0, 32) : null;
+    await upsertSecurityDevice(privateClient, {
+      identity,
+      userId: callerUserId,
+      loginId: loginIdHint,
+      displayName: callerDisplayName,
+    });
+
+    return jsonCorsResponse(req, 200, {
+      ok: true,
+      banned: false,
+      globalLockdown: false,
+    });
   }
 
-  // Extract trap metadata (sanitized & strictly bounded)
+  /* ---------- Action 2: Active Trap / Intrusion / Tamper Quarantine ---------- */
   const trapType =
     typeof body.trapType === 'string' && body.trapType.trim()
       ? body.trapType.trim().slice(0, 64)
@@ -134,51 +250,26 @@ Deno.serve(async (req: Request) => {
   );
   const incidentId = generateIncidentId();
 
-  // Check if caller carries a valid Supabase JWT (never self-ban GVCN homeroom teacher)
-  let callerUserId: string | null = null;
-  let callerIsTeacher = false;
-  const token = extractBearerToken(req);
-  if (token && supabaseUrl && supabaseAnonKey && token !== supabaseAnonKey) {
-    try {
-      const authClient = createClient(supabaseUrl, supabaseAnonKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      });
-      const { data: userData } = await authClient.auth.getUser(token);
-      if (userData?.user) {
-        callerUserId = userData.user.id;
-        if (adminClient) {
-          const { data: prof } = await adminClient
-            .from('profiles')
-            .select('role')
-            .eq('id', callerUserId)
-            .maybeSingle<{ role?: string | null }>();
-          callerIsTeacher = prof?.role === 'teacher';
-        }
-      }
-    } catch {
-      // Ignore invalid bearer token on trap probes
-    }
-  }
-
-  const banReason = `Shield v2 Trap (${trapType}): ${allSignals.join(', ') || decoyPath}`.slice(
+  const banReason = `Shield v3 Fortress (${trapType}): ${allSignals.join(', ') || decoyPath}`.slice(
     0,
     240,
   );
 
-  // Safeguard: never auto-ban GVCN homeroom teacher if they accidentally click a decoy test link
+  // Safeguard: never auto-ban verified GVCN homeroom teacher if they test a decoy link
   if (callerIsTeacher) {
     await recordSecurityEvent(privateClient, {
       severity: 'info',
       eventType: 'teacher_trap_test',
       endpoint: 'security-trap',
-      ipHash,
+      ipHash: identity.ipHash,
       userId: callerUserId,
       detail: {
         incidentId,
         trapType,
         decoyPath,
         signals: allSignals,
-        country,
+        country: identity.country,
+        deviceHashPrefix: identity.deviceHash?.slice(0, 12) ?? null,
       },
     });
     return jsonCorsResponse(req, 200, {
@@ -189,51 +280,33 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  let bannedUntilMs: number | null = null;
-  if (callerUserId && adminClient) {
-    const res = await blockAndRevokeUser(adminClient, privateClient, {
-      userId: callerUserId,
-      userJwt: token,
-      ipHash,
-      endpoint: 'security-trap',
-      eventType: `trap_${trapType}`,
-      reason: banReason,
-      detail: {
-        incidentId,
-        trapType,
-        decoyPath,
-        signals: allSignals,
-        userAgent,
-        country,
-      },
-    });
-    bannedUntilMs = res.bannedUntilMs;
-  } else {
-    const ban = await banEntity(privateClient, {
-      banKey: ipBanKey,
-      banType: 'ip',
-      reason: banReason,
-    });
-    bannedUntilMs = ban.bannedUntilMs;
-    await recordSecurityEvent(privateClient, {
-      severity: 'critical',
-      eventType: `trap_${trapType}`,
-      endpoint: 'security-trap',
-      ipHash,
-      detail: {
-        incidentId,
-        trapType,
-        decoyPath,
-        signals: allSignals,
-        userAgent,
-        country,
-        strikeCount: ban.strikeCount,
-        bannedUntilMs: ban.bannedUntilMs,
-      },
-    });
-  }
+  // Confirmed severe tamper / privilege escalation / repeated DOM tamper escalates straight to 7d+
+  const isSevereTamper =
+    trapType === 'storage_tamper' ||
+    trapType === 'privilege_escalation' ||
+    trapType === 'dom_tamper' ||
+    trapType === 'quarantine_evasion';
 
-  // Server-side tarpit stalls bots cleanly without crashing any hardware
+  const quarantineRes = await quarantineAttacker(adminClient, privateClient, {
+    identity,
+    userId: callerUserId,
+    userJwt: token,
+    endpoint: 'security-trap',
+    eventType: `trap_${trapType}`,
+    reason: banReason,
+    durationMs: isSevereTamper ? 7 * 24 * 60 * 60 * 1000 : undefined,
+    detail: {
+      incidentId,
+      trapType,
+      decoyPath,
+      signals: allSignals,
+      callerRole,
+      userAgent: identity.userAgent,
+      country: identity.country,
+    },
+  });
+
+  // Server-side tarpit stalls bots cleanly without harming hardware
   await applyTarpitDelay(TRAP_TARPIT_MS);
 
   return jsonCorsResponse(req, 403, {
@@ -242,8 +315,10 @@ Deno.serve(async (req: Request) => {
     error: 'banned',
     incidentId,
     category: serverInspection.category !== 'none' ? serverInspection.category : trapType,
-    bannedUntilMs,
-    message:
-      'Hệ thống phòng thủ 10T4 đã phát hiện hành vi truy cập bất thường / tự động hóa và tạm khóa phiên truy cập.',
+    permanent: quarantineRes.permanent,
+    bannedUntilMs: quarantineRes.bannedUntilMs,
+    message: quarantineRes.permanent
+      ? 'Phát hiện tấn công / can thiệp hệ thống nghiêm trọng. Thiết bị và tài khoản đã bị khóa vĩnh viễn.'
+      : 'Pháo đài Bảo mật 10T4 đã phát hiện hành vi xâm nhập / tự động hóa và khóa toàn bộ thiết bị này.',
   });
 });

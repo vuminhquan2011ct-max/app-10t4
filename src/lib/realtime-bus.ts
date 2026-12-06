@@ -37,14 +37,16 @@ export type LiveBroadcastEvent =
     }
   | { type: 'photo-added'; item: Record<string, unknown>; senderId: string }
   | { type: 'photo-deleted'; id: string; driveFileId?: string; senderId: string }
-  | { type: 'accounts-reset'; resetAt?: string; senderId: string };
+  | { type: 'accounts-reset'; resetAt?: string; senderId: string }
+  | { type: 'security-lockdown'; scope: 'global' | 'device'; targetHint?: string; senderId: string };
 
 export type LiveBroadcastPayload =
   | { type: 'state-updated'; updatedAt: string; reason?: string }
   | { type: 'member-registered'; kind: 'student' | 'teacher'; id: string; name: string }
   | { type: 'photo-added'; item: Record<string, unknown> }
   | { type: 'photo-deleted'; id: string; driveFileId?: string }
-  | { type: 'accounts-reset'; resetAt?: string };
+  | { type: 'accounts-reset'; resetAt?: string }
+  | { type: 'security-lockdown'; scope: 'global' | 'device'; targetHint?: string };
 
 export type SubscribeLiveBroadcastOptions = {
   /**
@@ -182,6 +184,11 @@ function isValidLiveEvent(value: unknown): value is LiveBroadcastEvent {
       );
     case 'accounts-reset':
       return candidate.resetAt === undefined || typeof candidate.resetAt === 'string';
+    case 'security-lockdown':
+      return (
+        (candidate.scope === 'global' || candidate.scope === 'device') &&
+        (candidate.targetHint === undefined || typeof candidate.targetHint === 'string')
+      );
     default:
       return false;
   }

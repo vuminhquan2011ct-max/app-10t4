@@ -16,7 +16,7 @@ export const PBKDF2_PREFIX = 'pbkdf2_sha256';
 export const PBKDF2_SUBTLE_ITERATIONS = 100_000;
 export const PBKDF2_FALLBACK_ITERATIONS = 15_000;
 const MIN_PBKDF2_ITERATIONS = 1_000;
-const MAX_PBKDF2_ITERATIONS = 1_000_000;
+const MAX_PBKDF2_ITERATIONS = 600_000;
 
 /* ---------- UTF-8 & Pure-TS SHA-256 Core (zero platform dependencies) ---------- */
 

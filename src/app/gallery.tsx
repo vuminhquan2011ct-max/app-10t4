@@ -48,6 +48,7 @@ import { TextField } from '@/components/ui/text-field';
 import { useToast } from '@/components/ui/toast';
 import { MaxContentWidth, Radius, Shadow, Spacing, type ThemeColor } from '@/constants/theme';
 import { useBrandGradient, useIsDark, useTheme } from '@/hooks/use-theme';
+import { sanitizeHttpUrl } from '@/lib/url-safety';
 import {
   DRIVE_CONFIG,
   DRIVE_FOLDER_URL,
@@ -474,8 +475,12 @@ export default function GalleryScreen() {
   };
 
   const openLink = (url: string) => {
-    if (!url) return;
-    Linking.openURL(url).catch(() => showToast('Không thể mở liên kết tệp', 'warning'));
+    const safe = sanitizeHttpUrl(url);
+    if (!safe) {
+      showToast('Liên kết tệp không hợp lệ hoặc không an toàn', 'warning');
+      return;
+    }
+    Linking.openURL(safe).catch(() => showToast('Không thể mở liên kết tệp', 'warning'));
   };
 
   const filterKey = `${query}|${roleFilter}|${typeFilter}`;

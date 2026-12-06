@@ -1,21 +1,50 @@
 /**
- * Feature-flagged P0-B Server Security Edge Function adapter (`EXPO_PUBLIC_SERVER_SECURITY_MODE`).
+ * Shield v3 Fortress Server Security Edge Function & GVCN Command Center Adapter.
  *
- * - Default (`0` / unset): returns `isServerSecurityEnabled() === false` so the
- *   current live app runs with 100% Zero Regression.
+ * - Default (`EXPO_PUBLIC_SERVER_SECURITY_MODE` unset/`0`): keeps legacy app flow 100%
+ *   compatible (`isServerSecurityEnabled() === false`).
  * - Enabled (`1` / `true`): routes Pro Vault verification, Google Drive proxy
  *   upload/delete, and Auth Gateway calls to the hardened Supabase Edge Functions
- *   (`pro-vault-verify`, `drive-proxy`, `auth-gateway`) using `AbortController`
- *   timeouts, Supabase Bearer JWTs when signed in, and non-fatal diagnostics.
+ *   (`pro-vault-verify`, `drive-proxy`, `auth-gateway`, `security-trap`) with:
+ *   - Cryptographic Device ID (`X-10T4-Device-Id`) & Hardware/Browser Fingerprint
+ *     (`X-10T4-Device-Fp`) headers attached automatically to every request.
+ *   - Automatic in-app Fortress Quarantine & Zero-Trace Shredding whenever the server
+ *     confirms an active 4D ban, blocked account, or Global Emergency Lockdown.
+ *   - GVCN-only Fortress Command Center RPCs (`app_security_overview`,
+ *     `app_security_quarantine_device`, `app_security_toggle_lockdown`,
+ *     `app_security_unban`, `app_security_ban_manual`).
  */
 
 import { activateShieldLock, type ShieldLockCategory } from '@/lib/client-shield';
+import { getDeviceSecurityHeaders } from '@/lib/device-identity';
 import { reportNonFatal } from '@/lib/logger';
 import { isSupabaseConfigured, supabase, supabaseAnonKey, supabaseUrl } from '@/lib/supabase';
 
 const DEFAULT_EDGE_TIMEOUT_MS = 15_000;
 const DRIVE_UPLOAD_EDGE_TIMEOUT_MS = 45_000;
 const DRIVE_DELETE_EDGE_TIMEOUT_MS = 20_000;
+
+const VALID_SHIELD_CATEGORIES: readonly ShieldLockCategory[] = [
+  'ai_bot',
+  'headless_automation',
+  'exploit_scanner',
+  'honeypot_trap',
+  'injection_payload',
+  'intrusion_ban',
+  'storage_tamper',
+  'dom_tamper',
+  'device_quarantine',
+  'global_lockdown',
+  'session_hijack',
+  'privilege_escalation',
+];
+
+function normalizeShieldCategory(raw: unknown, fallback: ShieldLockCategory = 'intrusion_ban'): ShieldLockCategory {
+  if (typeof raw === 'string' && VALID_SHIELD_CATEGORIES.includes(raw as ShieldLockCategory)) {
+    return raw as ShieldLockCategory;
+  }
+  return fallback;
+}
 
 /**
  * Returns `true` ONLY when `EXPO_PUBLIC_SERVER_SECURITY_MODE` is explicitly
@@ -70,6 +99,8 @@ async function invokeEdgeFunction<T extends Record<string, unknown>>(
     timeoutMs?: number;
     requireAuth?: boolean;
     context: string;
+    integrityFlags?: readonly string[];
+    suppressAutoLock?: boolean;
   },
 ): Promise<EdgeInvokeResult<T>> {
   const endpoint = resolveEdgeFunctionUrl(functionName);
@@ -80,7 +111,11 @@ async function invokeEdgeFunction<T extends Record<string, unknown>>(
     return { ok: false, status: 0, data: null, networkError: true, error: msg };
   }
 
-  const sessionToken = await resolveSessionAccessToken();
+  const [sessionToken, deviceHeaders] = await Promise.all([
+    resolveSessionAccessToken(),
+    getDeviceSecurityHeaders(options.integrityFlags).catch(() => ({})),
+  ]);
+
   if (options.requireAuth && !sessionToken) {
     return {
       ok: false,
@@ -102,6 +137,7 @@ async function invokeEdgeFunction<T extends Record<string, unknown>>(
         'Content-Type': 'application/json',
         apikey: anonKey,
         Authorization: `Bearer ${sessionToken ?? anonKey}`,
+        ...deviceHeaders,
       },
       body: JSON.stringify(body),
       signal: controller?.signal,
@@ -127,34 +163,34 @@ async function invokeEdgeFunction<T extends Record<string, unknown>>(
           ? parsed.message.trim()
           : undefined;
 
-    // Automatically trigger in-app Security Lockdown Overlay if server confirms an active ban.
+    // Automatically trigger full-screen Fortress Quarantine & local shred on server 403 bans
     if (
+      !options.suppressAutoLock &&
       response.status === 403 &&
       parsed &&
-      (parsed.error === 'banned' || parsed.error === 'forbidden_delete' || parsed.error === 'account_blocked')
+      (parsed.error === 'banned' ||
+        parsed.error === 'forbidden_delete' ||
+        parsed.error === 'account_blocked' ||
+        parsed.error === 'global_lockdown')
     ) {
-      const rawCat = typeof parsed.category === 'string' ? parsed.category : 'intrusion_ban';
-      const validCategories: ShieldLockCategory[] = [
-        'ai_bot',
-        'headless_automation',
-        'exploit_scanner',
-        'honeypot_trap',
-        'injection_payload',
-        'intrusion_ban',
-      ];
-      const category: ShieldLockCategory = validCategories.includes(rawCat as ShieldLockCategory)
-        ? (rawCat as ShieldLockCategory)
-        : 'intrusion_ban';
+      const fallbackCat: ShieldLockCategory =
+        parsed.error === 'global_lockdown' ? 'global_lockdown' : 'device_quarantine';
+      const category = normalizeShieldCategory(parsed.category, fallbackCat);
+      const isPermanent = Boolean(parsed.permanent);
       activateShieldLock({
         category,
         reason:
           (typeof parsed.message === 'string' && parsed.message.trim()) ||
-          'Địa chỉ hoặc tài khoản của bạn đã bị khóa bởi hệ thống phòng thủ 10T4.',
+          'Thiết bị hoặc tài khoản của bạn đã bị khóa bởi Pháo đài Bảo mật 10T4.',
         incidentId: typeof parsed.incidentId === 'string' ? parsed.incidentId : undefined,
-        bannedUntilMs:
-          typeof parsed.bannedUntilMs === 'number' && Number.isFinite(parsed.bannedUntilMs)
+        permanent: isPermanent,
+        bannedUntilMs: isPermanent
+          ? null
+          : typeof parsed.bannedUntilMs === 'number' && Number.isFinite(parsed.bannedUntilMs)
             ? parsed.bannedUntilMs
-            : undefined,
+            : parsed.error === 'global_lockdown'
+              ? null
+              : undefined,
       });
     }
 
@@ -163,7 +199,9 @@ async function invokeEdgeFunction<T extends Record<string, unknown>>(
       status: response.status,
       data: parsed,
       networkError: false,
-      ...(response.ok ? {} : { error: serverMsg ?? `Máy chủ phản hồi lỗi (HTTP ${response.status}).` }),
+      ...(response.ok
+        ? {}
+        : { error: serverMsg ?? `Máy chủ phản hồi lỗi (HTTP ${response.status}).` }),
     };
   } catch (err) {
     reportNonFatal('server-security', err, options.context);
@@ -199,6 +237,8 @@ export type ProVaultRemoteResponse = {
   error?: string;
   lockedUntilMs?: number;
   attemptsRemaining?: number;
+  vaultToken?: string;
+  vaultTokenExpiresAtMs?: number;
 };
 
 export async function verifyProVaultRemote(
@@ -210,6 +250,8 @@ export async function verifyProVaultRemote(
     message?: string;
     lockedUntilMs?: number;
     attemptsRemaining?: number;
+    vaultToken?: string;
+    vaultTokenExpiresAtMs?: number;
   }>(
     'pro-vault-verify',
     {
@@ -253,6 +295,11 @@ export async function verifyProVaultRemote(
     code,
     lockedUntilMs,
     attemptsRemaining,
+    vaultToken: typeof data?.vaultToken === 'string' ? data.vaultToken : undefined,
+    vaultTokenExpiresAtMs:
+      typeof data?.vaultTokenExpiresAtMs === 'number' && Number.isFinite(data.vaultTokenExpiresAtMs)
+        ? data.vaultTokenExpiresAtMs
+        : undefined,
     error: ok
       ? undefined
       : typeof data?.message === 'string' && data.message.trim()
@@ -322,6 +369,7 @@ export type AuthGatewayInviteResponse = {
   ok: boolean;
   status: number;
   networkError: boolean;
+  role?: 'teacher' | 'subject_teacher';
   reason?: string;
   error?: string;
 };
@@ -329,6 +377,7 @@ export type AuthGatewayInviteResponse = {
 export async function callAuthGatewayLogin(input: {
   loginId: string;
   password: string;
+  _hp_field?: string;
 }): Promise<AuthGatewaySessionResponse> {
   const res = await invokeEdgeFunction<{
     ok?: boolean;
@@ -345,6 +394,7 @@ export async function callAuthGatewayLogin(input: {
       action: 'login_by_id',
       loginId: input.loginId,
       password: input.password,
+      ...(input._hp_field ? { _hp_field: input._hp_field } : {}),
     },
     {
       timeoutMs: DEFAULT_EDGE_TIMEOUT_MS,
@@ -378,6 +428,7 @@ export async function callAuthGatewayRegister(input: {
   fullName: string;
   email?: string;
   teacherInviteCode?: string;
+  _hp_field?: string;
 }): Promise<AuthGatewaySessionResponse> {
   const res = await invokeEdgeFunction<{
     ok?: boolean;
@@ -397,6 +448,7 @@ export async function callAuthGatewayRegister(input: {
       fullName: input.fullName,
       ...(input.email ? { email: input.email } : {}),
       ...(input.teacherInviteCode ? { teacherInviteCode: input.teacherInviteCode } : {}),
+      ...(input._hp_field ? { _hp_field: input._hp_field } : {}),
     },
     {
       timeoutMs: DEFAULT_EDGE_TIMEOUT_MS,
@@ -421,9 +473,11 @@ export async function callAuthGatewayRegister(input: {
 
 export async function callAuthGatewayVerifyTeacherInvite(
   code: string,
+  options?: { consume?: boolean },
 ): Promise<AuthGatewayInviteResponse> {
   const res = await invokeEdgeFunction<{
     ok?: boolean;
+    role?: 'teacher' | 'subject_teacher';
     reason?: string;
     error?: string;
     message?: string;
@@ -432,6 +486,7 @@ export async function callAuthGatewayVerifyTeacherInvite(
     {
       action: 'verify_teacher_invite',
       code,
+      ...(options?.consume ? { consume: true } : {}),
     },
     {
       timeoutMs: DEFAULT_EDGE_TIMEOUT_MS,
@@ -446,15 +501,25 @@ export async function callAuthGatewayVerifyTeacherInvite(
     ok,
     status: res.status,
     networkError: res.networkError,
+    role: data?.role === 'teacher' || data?.role === 'subject_teacher' ? data.role : undefined,
     reason: data?.reason,
     error: ok ? undefined : (data?.reason ?? data?.message ?? data?.error ?? res.error),
   };
 }
 
-/* ---------- 4. Shield v2 Security Trap & GVCN Live Security Radar ---------- */
+/* ---------- 4. Shield v3 Fortress Trap, Live Status Check & GVCN Command Center ---------- */
+
+export type SecurityTrapType =
+  | 'decoy_route'
+  | 'honeypot_form'
+  | 'headless_bot'
+  | 'storage_tamper'
+  | 'privilege_escalation'
+  | 'dom_tamper'
+  | 'quarantine_evasion';
 
 export interface SecurityTrapReportInput {
-  trapType: 'decoy_route' | 'honeypot_form' | 'headless_bot';
+  trapType: SecurityTrapType;
   path?: string;
   signals?: string[];
 }
@@ -464,12 +529,13 @@ export interface SecurityTrapReportResponse {
   trapped: boolean;
   teacherBypass?: boolean;
   incidentId?: string;
+  permanent?: boolean;
   bannedUntilMs?: number | null;
 }
 
 /**
- * Reports confirmed honeypot/decoy route probes or high-confidence headless AI browser
- * automation to the `security-trap` Edge Function so the IP/account is logged and banned.
+ * Reports confirmed honeypot/decoy route probes, stealth headless AI browsers,
+ * or DevTools role/DOM tampering to `security-trap` for 4D device + IP + account quarantine.
  */
 export async function reportSecurityTrapRemote(
   input: SecurityTrapReportInput,
@@ -483,6 +549,7 @@ export async function reportSecurityTrapRemote(
     trapped?: boolean;
     teacherBypass?: boolean;
     incidentId?: string;
+    permanent?: boolean;
     bannedUntilMs?: number | null;
   }>(
     'security-trap',
@@ -496,6 +563,7 @@ export async function reportSecurityTrapRemote(
       timeoutMs: 10_000,
       requireAuth: false,
       context: `security-trap:${input.trapType}`,
+      integrityFlags: input.signals,
     },
   );
 
@@ -504,19 +572,139 @@ export async function reportSecurityTrapRemote(
     trapped: Boolean(res.data?.trapped || res.status === 403),
     teacherBypass: Boolean(res.data?.teacherBypass),
     incidentId: typeof res.data?.incidentId === 'string' ? res.data.incidentId : undefined,
+    permanent: Boolean(res.data?.permanent),
     bannedUntilMs:
       typeof res.data?.bannedUntilMs === 'number' ? res.data.bannedUntilMs : null,
   };
 }
 
+export interface SecurityStatusCheckResponse {
+  ok: boolean;
+  reachable: boolean;
+  banned: boolean;
+  globalLockdown: boolean;
+  teacherBypass: boolean;
+  category?: ShieldLockCategory;
+  permanent?: boolean;
+  bannedUntilMs?: number | null;
+  reason?: string;
+}
+
+/**
+ * Authoritative 4D ban + Global Lockdown heartbeat against `security-trap` (`action: 'check_status'`).
+ * Ensures wiping `localStorage` NEVER unlocks a banned machine or evades Global Panic Mode.
+ */
+export async function checkSecurityStatusRemote(options?: {
+  loginId?: string | null;
+}): Promise<SecurityStatusCheckResponse> {
+  if (!isSupabaseConfigured) {
+    return {
+      ok: true,
+      reachable: false,
+      banned: false,
+      globalLockdown: false,
+      teacherBypass: false,
+    };
+  }
+
+  const res = await invokeEdgeFunction<{
+    ok?: boolean;
+    banned?: boolean;
+    globalLockdown?: boolean;
+    teacherBypass?: boolean;
+    category?: string;
+    permanent?: boolean;
+    bannedUntilMs?: number | null;
+    reason?: string;
+    message?: string;
+    error?: string;
+  }>(
+    'security-trap',
+    {
+      action: 'check_status',
+      ...(options?.loginId ? { loginId: options.loginId } : {}),
+    },
+    {
+      timeoutMs: 8_000,
+      requireAuth: false,
+      context: 'security-trap:check_status',
+      suppressAutoLock: true,
+    },
+  );
+
+  if (res.networkError || res.status === 0 || res.status >= 500 || res.status === 404) {
+    return {
+      ok: false,
+      reachable: false,
+      banned: false,
+      globalLockdown: false,
+      teacherBypass: false,
+    };
+  }
+
+  const data = res.data;
+  const isLocked =
+    res.status === 403 &&
+    Boolean(
+      data?.banned ||
+        data?.globalLockdown ||
+        data?.error === 'banned' ||
+        data?.error === 'account_blocked' ||
+        data?.error === 'global_lockdown',
+    );
+
+  return {
+    ok: !isLocked,
+    reachable: true,
+    banned: isLocked,
+    globalLockdown: Boolean(data?.globalLockdown || data?.error === 'global_lockdown'),
+    teacherBypass: Boolean(data?.teacherBypass),
+    category: normalizeShieldCategory(
+      data?.category,
+      data?.error === 'global_lockdown' ? 'global_lockdown' : 'device_quarantine',
+    ),
+    permanent: Boolean(data?.permanent),
+    bannedUntilMs: typeof data?.bannedUntilMs === 'number' ? data.bannedUntilMs : null,
+    reason:
+      (typeof data?.message === 'string' && data.message.trim()) ||
+      (typeof data?.reason === 'string' && data.reason.trim()) ||
+      undefined,
+  };
+}
+
+export type SecurityBanType = 'ip' | 'user' | 'device' | 'fp';
+
 export interface SecurityBanItem {
   banKey: string;
-  banType: 'ip' | 'user' | 'device';
+  banType: SecurityBanType;
   reason: string;
   strikeCount: number;
   bannedUntil: string | null;
   permanent: boolean;
   updatedAt: string;
+}
+
+export interface SecurityDeviceItem {
+  deviceHash: string;
+  fpHash: string | null;
+  ipHash: string | null;
+  userId: string | null;
+  loginId: string | null;
+  displayName: string | null;
+  platform: string;
+  userAgent: string | null;
+  country: string | null;
+  riskScore: number;
+  quarantined: boolean;
+  quarantineReason: string | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
+}
+
+export interface SecuritySystemLockdownState {
+  active: boolean;
+  reason: string | null;
+  activatedAt: string | null;
 }
 
 export interface SecurityAuditLogItem {
@@ -533,18 +721,22 @@ export interface SecurityAuditLogItem {
 
 export interface SecurityOverviewSnapshot {
   generatedAt: string;
+  lockdown?: SecuritySystemLockdownState;
   summary: {
     totalActiveBans: number;
+    devicesQuarantined?: number;
+    totalDevices?: number;
     critical24h: number;
     botsCaught24h: number;
     trapsTriggered24h: number;
     totalLogs24h: number;
   };
   activeBans: SecurityBanItem[];
+  devices?: SecurityDeviceItem[];
   recentLogs: SecurityAuditLogItem[];
 }
 
-/** GVCN-only RPC: fetches live active bans and forensic bot/intrusion logs. */
+/** GVCN-only RPC: fetches live active bans, connected/quarantined devices, lockdown state & forensic logs. */
 export async function fetchSecurityOverviewRemote(
   maxLogs = 40,
 ): Promise<{ ok: boolean; data: SecurityOverviewSnapshot | null; error?: string }> {
@@ -568,7 +760,7 @@ export async function fetchSecurityOverviewRemote(
   }
 }
 
-/** GVCN-only RPC: removes an active ban (and restores blocked profile if `user:<uuid>`). */
+/** GVCN-only RPC: removes an active ban (and restores blocked profile / device quarantine status). */
 export async function unbanSecurityKeyRemote(
   banKey: string,
 ): Promise<{ ok: boolean; removed?: boolean; restoredProfile?: boolean; error?: string }> {
@@ -596,10 +788,10 @@ export async function unbanSecurityKeyRemote(
   }
 }
 
-/** GVCN-only RPC: manually bans an IP hash or user key for `durationHours` (<=0 = permanent). */
+/** GVCN-only RPC: manually bans an IP, Device, Fingerprint, or User key (`<=0` hours = permanent). */
 export async function banSecurityKeyManualRemote(params: {
   banKey: string;
-  banType?: 'ip' | 'user' | 'device';
+  banType?: SecurityBanType;
   reason?: string;
   durationHours?: number;
 }): Promise<{ ok: boolean; error?: string }> {
@@ -609,7 +801,7 @@ export async function banSecurityKeyManualRemote(params: {
   try {
     const { error } = await supabase.rpc('app_security_ban_manual', {
       target_ban_key: params.banKey,
-      target_ban_type: params.banType ?? 'ip',
+      target_ban_type: params.banType ?? 'device',
       ban_reason: params.reason ?? 'GVCN khóa thủ công',
       duration_hours: params.durationHours ?? 24,
     });
@@ -619,6 +811,71 @@ export async function banSecurityKeyManualRemote(params: {
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Không thể áp dụng lệnh khóa.',
+    };
+  }
+}
+
+/**
+ * GVCN-only 1-Tap Full Machine Quarantine RPC:
+ * Simultaneously bans Device ID + Hardware Fingerprint + IP + User Account and blocks profile!
+ */
+export async function quarantineDeviceRemote(params: {
+  deviceHash: string;
+  fpHash?: string | null;
+  ipHash?: string | null;
+  userId?: string | null;
+  reason?: string;
+  durationHours?: number;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!isSupabaseConfigured) {
+    return { ok: false, error: 'Chưa cấu hình kết nối máy chủ Supabase.' };
+  }
+  try {
+    const { error } = await supabase.rpc('app_security_quarantine_device', {
+      target_device_hash: params.deviceHash,
+      target_fp_hash: params.fpHash ?? null,
+      target_ip_hash: params.ipHash ?? null,
+      target_user_id: params.userId ?? null,
+      ban_reason: params.reason ?? 'GVCN kích hoạt Khóa máy từ Trung tâm Pháo đài 10T4',
+      duration_hours: params.durationHours ?? 0,
+    });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Không thể kích hoạt lệnh Khóa máy.',
+    };
+  }
+}
+
+/**
+ * GVCN-only Global Emergency Panic Mode Toggle RPC:
+ * Instantly freezes or resumes all non-GVCN database, Edge Function, and live client access.
+ */
+export async function toggleGlobalLockdownRemote(
+  enable: boolean,
+  reason?: string,
+): Promise<{ ok: boolean; active?: boolean; error?: string }> {
+  if (!isSupabaseConfigured) {
+    return { ok: false, error: 'Chưa cấu hình kết nối máy chủ Supabase.' };
+  }
+  try {
+    const { data, error } = await supabase.rpc('app_security_toggle_lockdown', {
+      enable_lockdown: enable,
+      lockdown_reason:
+        reason?.trim() ||
+        (enable
+          ? 'GVCN đã bật Phong tỏa Khẩn cấp toàn hệ thống Lớp 10T4 để ngăn chặn xâm nhập.'
+          : ''),
+    });
+    if (error) return { ok: false, error: error.message };
+    const parsed = (data ?? {}) as { active?: boolean };
+    return { ok: true, active: Boolean(parsed.active ?? enable) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Không thể thay đổi trạng thái Phong tỏa Khẩn cấp.',
     };
   }
 }

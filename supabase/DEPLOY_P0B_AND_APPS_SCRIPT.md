@@ -4,14 +4,21 @@
 
 ---
 
-## Phần A — Cập nhật Google Apps Script Drive `K8T4_app` (1 phút)
+## Phần A — Xoay khóa mới & Cập nhật Google Apps Script Drive `K8T4_app` (Bắt buộc — 1 phút)
 
-Phiên bản mới của [`scripts/google-apps-script-k8t4-drive.gs`](../scripts/google-apps-script-k8t4-drive.gs) đã khoá cứng `CONFIG.FOLDER_ID`, kiểm tra thư mục cha đệ quy khi xoá (chống xoá tệp ngoài `K8T4_app`), chặn xoá hàng loạt Google Sheets bằng chuỗi URL ngắn, giới hạn 25 MB + chặn tệp nguy hiểm (`html/svg/js/exe`), và chống Formula Injection (`=`, `+`, `-`, `@`).
+Phiên bản Shield v3 FORTRESS của [`scripts/google-apps-script-k8t4-drive.gs`](../scripts/google-apps-script-k8t4-drive.gs) **đã khóa tuyệt đối mọi truy cập trực tiếp từ trình duyệt**:
+- Đọc khóa từ **Script Properties** (`DRIVE_API_KEY`, `DRIVE_HMAC_SECRET`), từ chối ngay khóa cũ đã lộ (`K8T4_SUPER_SECRET_KEY_2026`).
+- Bắt buộc chữ ký **HMAC-SHA256** (`proxySignature`) + `proxyTimestampMs` (±90s) + `proxyNonce` chống phát lại (`CacheService`) do Supabase Edge Function `drive-proxy` ký; **không bao giờ tin `actorRole` từ người gọi trực tiếp**.
+- Kiểm tra Magic-Byte nhị phân (chặn EXE/ELF/HTML/SVG/PHP giả dạng ảnh), khoá cứng `CONFIG.FOLDER_ID`, kiểm tra thư mục cha đệ quy khi xoá và chống Formula Injection (`=`, `+`, `-`, `@`).
 
-1. Mở [https://script.google.com](https://script.google.com) → chọn dự án Apps Script đang gắn với thư mục `K8T4_app`.
-2. Dán toàn bộ nội dung file `scripts/google-apps-script-k8t4-drive.gs`.
-3. Điền đúng `CONFIG.API_SECRET_KEY` (khớp với khóa hiện tại của bạn) và `CONFIG.SPREADSHEET_ID` (nếu dự án độc lập).
-4. Bấm **Deploy** → **Manage deployments** → biểu tượng bút chì (**Edit**) → **Version: New version** → **Deploy** *(Execute as: Me | Who has access: Anyone)*.
+1. Sinh 2 khóa ngẫu nhiên mới (32 bytes = 64 ký tự hex):
+   ```bash
+   node -e "const c=require('crypto'); console.log('DRIVE_API_KEY=' + c.randomBytes(32).toString('hex')); console.log('DRIVE_HMAC_SECRET=' + c.randomBytes(32).toString('hex'));"
+   ```
+2. Mở [https://script.google.com](https://script.google.com) → chọn dự án Apps Script đang gắn với thư mục `K8T4_app`.
+3. Vào **Project Settings → Script Properties → Add script property**, nạp 2 khóa mới vừa sinh: `DRIVE_API_KEY` và `DRIVE_HMAC_SECRET`.
+4. Dán toàn bộ nội dung file `scripts/google-apps-script-k8t4-drive.gs` (KHÔNG dán khóa vào code).
+5. Bấm **Deploy** → **New deployment** *(khuyến nghị tạo deployment mới và Archive bản cũ để vô hiệu hóa hoàn toàn URL cũ đã lộ!)* — *(Execute as: Me | Who has access: Anyone)* — sao chép URL mới vào Supabase Secret `DRIVE_SCRIPT_URL`.
 
 ---
 
@@ -65,10 +72,13 @@ node -e "const c=require('crypto'),h=(s)=>{const salt=c.randomBytes(16).toString
 npx supabase secrets set \
   PRO_VAULT_PASSWORD_HASH="pbkdf2_sha256$100000$..." \
   PRO_VAULT_PIN_HASH="pbkdf2_sha256$100000$..." \
-  DRIVE_SCRIPT_URL="https://script.google.com/macros/s/.../exec" \
-  DRIVE_API_KEY="KHOA_BI_MAT_APPS_SCRIPT" \
+  DRIVE_SCRIPT_URL="https://script.google.com/macros/s/<URL_DEPLOYMENT_MOI>/exec" \
+  DRIVE_API_KEY="<KHOA_64_HEX_MOI_KHOP_SCRIPT_PROPERTIES>" \
+  DRIVE_HMAC_SECRET="<KHOA_HMAC_64_HEX_MOI_KHOP_SCRIPT_PROPERTIES>" \
   DRIVE_FOLDER_ID="1mjTLnW1ztWKD2PvKJ0aW8uowiLD5eR_D" \
   DRIVE_FOLDER_NAME="K8T4_app" \
+  SECURITY_HASH_PEPPER="<CHUOI_64_HEX_NGAU_NHIEN>" \
+  PRO_VAULT_SIGNING_SECRET="<CHUOI_64_HEX_NGAU_NHIEN>" \
   ALLOWED_ORIGINS="https://app-10t4.vercel.app"
 ```
 *(Ghi chú: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, và `SUPABASE_SERVICE_ROLE_KEY` được Supabase tự động cấp sẵn cho Edge Functions.)*
