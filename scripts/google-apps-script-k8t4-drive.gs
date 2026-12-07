@@ -19,7 +19,10 @@
  * 2. Vào **Project Settings -> Script Properties -> Add script property**:
  *    - `DRIVE_API_KEY`     = <chuỗi ngẫu nhiên >= 32 ký tự mới, khớp Supabase Secret `DRIVE_API_KEY`>
  *    - `DRIVE_HMAC_SECRET` = <chuỗi ngẫu nhiên >= 32 ký tự mới, khớp Supabase Secret `DRIVE_HMAC_SECRET`>
- * 3. Dán toàn bộ nội dung file này -> bấm **Deploy -> Manage deployments -> Edit -> New version -> Deploy**
+ * 3. (Khuyên dùng để xoá vĩnh viễn không qua Thùng rác Google Drive):
+ *    Trong thanh bên trái Apps Script chọn **Services (+)** -> thêm **Drive API** (v2 hoặc v3).
+ *    Nếu chưa bật, script vẫn tự động đưa vào Thùng rác hoặc gỡ hẳn khỏi thư mục chia sẻ `K8T4_app`.
+ * 4. Dán toàn bộ nội dung file này -> bấm **Deploy -> Manage deployments -> Edit -> New version -> Deploy**
  *    *(Execute as: Me | Who has access: Anyone)* — đồng thời có thể tạo Deployment mới để đổi URL mới hoàn toàn!
  */
 
@@ -27,7 +30,7 @@ const CONFIG = {
   // ID thư mục K8T4_app trên Google Drive (khoá cứng phía server — bỏ qua mọi folderId từ request)
   FOLDER_ID: '1mjTLnW1ztWKD2PvKJ0aW8uowiLD5eR_D',
   FOLDER_NAME: 'K8T4_app',
-  // Thư mục con riêng cho ảnh Thời khóa biểu chính thức (chỉ Ban cán sự / GVCN được ghi & xoá; cả lớp chỉ xem)
+  // Thư mục con riêng cho ảnh Thời khóa biểu lớp (mọi thành viên đã xác thực của lớp đều được đăng/cập nhật)
   TIMETABLE_SUBFOLDER_NAME: 'ThoiKhoaBieu_Lop',
   // Tuỳ chọn: ID Google Sheet ("Excel online"). Để trống '' nếu Apps Script đã gắn trực tiếp trong Google Sheet.
   SPREADSHEET_ID: '',
@@ -248,7 +251,12 @@ function isAllowedTimetableImage(fileName, mimeType) {
 
 function isAuthorizedTimetableRole(rawRole) {
   const normalized = String(rawRole || '').trim().toLowerCase();
-  return normalized === 'teacher' || normalized === 'editor';
+  return (
+    normalized === 'teacher' ||
+    normalized === 'subject_teacher' ||
+    normalized === 'editor' ||
+    normalized === 'student'
+  );
 }
 
 function timingSafeEqualStrings(a, b) {
@@ -425,28 +433,228 @@ function lockDriveFolderPermissions() {
   };
 }
 
+function isFolderInsideRoot(folder, rootFolderId, maxDepth) {
+  if (!folder || !rootFolderId) return false;
+  if (folder.getId() === rootFolderId) return true;
+  const limit = typeof maxDepth === 'number' && maxDepth > 0 ? maxDepth : 6;
+  const visited = {};
+  const queue = [{ folder: folder, depth: 0 }];
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    const folderId = current.folder.getId();
+    if (folderId === rootFolderId) return true;
+    if (visited[folderId]) continue;
+    visited[folderId] = true;
+
+    if (current.depth >= limit) continue;
+
+    const parents = current.folder.getParents();
+    while (parents.hasNext()) {
+      const parentFolder = parents.next();
+      const parentId = parentFolder.getId();
+      if (parentId === rootFolderId) return true;
+      if (!visited[parentId]) {
+        queue.push({ folder: parentFolder, depth: current.depth + 1 });
+      }
+    }
+  }
+
+  return false;
+}
+
+function tryHardDeleteWithDriveApi(fileId) {
+  if (typeof Drive === 'undefined' || !Drive || !Drive.Files) {
+    return { ok: false, error: 'advanced_drive_api_not_enabled' };
+  }
+
+  // Advanced Drive API v2 exposes `Drive.Files.remove(fileId)`; v3 exposes `Drive.Files.delete(fileId)`.
+  if (typeof Drive.Files.remove === 'function') {
+    try {
+      Drive.Files.remove(fileId, { supportsAllDrives: true });
+      return { ok: true, method: 'Drive.Files.remove' };
+    } catch (err1) {
+      try {
+        Drive.Files.remove(fileId);
+        return { ok: true, method: 'Drive.Files.remove' };
+      } catch (err2) {
+        // Fall through to v3 delete or DriveApp fallback
+      }
+    }
+  }
+
+  if (typeof Drive.Files.delete === 'function') {
+    try {
+      Drive.Files.delete(fileId, { supportsAllDrives: true });
+      return { ok: true, method: 'Drive.Files.delete' };
+    } catch (err3) {
+      try {
+        Drive.Files.delete(fileId);
+        return { ok: true, method: 'Drive.Files.delete' };
+      } catch (err4) {
+        return {
+          ok: false,
+          error: err4 && err4.message ? String(err4.message) : String(err4),
+        };
+      }
+    }
+  }
+
+  return { ok: false, error: 'drive_files_delete_method_unavailable' };
+}
+
+/**
+ * Cleanly wipes a file from Google Drive `K8T4_app` using 3 escalating strategies:
+ * 1. Permanent hard-delete via Advanced Drive API (`Drive.Files.remove` v2 / `Drive.Files.delete` v3).
+ * 2. Standard Drive Trash (`file.setTrashed(true)`).
+ * 3. Shared-folder detach (`parent.removeFile(file)` for every parent folder inside `K8T4_app` +
+ *    private sharing lockdown) when `K8T4_app` is shared from another owner so `setTrashed(true)`
+ *    throws Access Denied on legacy files owned by another Google account.
+ */
+function purgeDriveFileCleanly(file, rootFolderId) {
+  const fileId = file.getId();
+  let permanentlyDeleted = false;
+  let trashed = false;
+  let removedFromFolder = false;
+  const errors = [];
+
+  // Snapshot all parent folders inside `K8T4_app` BEFORE mutating the file
+  const rootScopedParents = [];
+  try {
+    const parentsIter = file.getParents();
+    while (parentsIter.hasNext()) {
+      const parent = parentsIter.next();
+      if (isFolderInsideRoot(parent, rootFolderId, CONFIG.MAX_PARENT_WALK_DEPTH)) {
+        rootScopedParents.push(parent);
+      }
+    }
+  } catch (err) {
+    errors.push('getParents: ' + (err && err.message ? err.message : String(err)));
+  }
+
+  // Step 1: Permanent hard-delete via Advanced Drive API (bypasses Google Drive Trash)
+  const hardRes = tryHardDeleteWithDriveApi(fileId);
+  if (hardRes.ok) {
+    permanentlyDeleted = true;
+    return {
+      deleted: true,
+      permanentlyDeleted: true,
+      trashed: false,
+      removedFromFolder: false,
+      errors: errors,
+    };
+  }
+  if (hardRes.error && hardRes.error !== 'advanced_drive_api_not_enabled') {
+    errors.push('hardDelete: ' + hardRes.error);
+  }
+
+  // Step 2: Standard Drive Trash (`file.setTrashed(true)`)
+  try {
+    if (file.isTrashed()) {
+      trashed = true;
+    } else {
+      file.setTrashed(true);
+      trashed = file.isTrashed();
+    }
+  } catch (err) {
+    errors.push('setTrashed: ' + (err && err.message ? err.message : String(err)));
+  }
+
+  // Step 3: Shared-folder fallback (`parent.removeFile(file)` + revoke link sharing where permitted)
+  if (!trashed) {
+    for (let i = 0; i < rootScopedParents.length; i += 1) {
+      const parentFolder = rootScopedParents[i];
+      try {
+        parentFolder.removeFile(file);
+        removedFromFolder = true;
+      } catch (err) {
+        errors.push(
+          'removeFile(' +
+            parentFolder.getName() +
+            '): ' +
+            (err && err.message ? err.message : String(err)),
+        );
+        if (
+          typeof Drive !== 'undefined' &&
+          Drive &&
+          Drive.Files &&
+          typeof Drive.Files.update === 'function'
+        ) {
+          try {
+            Drive.Files.update({}, fileId, null, {
+              removeParents: parentFolder.getId(),
+              supportsAllDrives: true,
+            });
+            removedFromFolder = true;
+          } catch (apiErr) {
+            errors.push(
+              'driveUpdateRemoveParent: ' +
+                (apiErr && apiErr.message ? apiErr.message : String(apiErr)),
+            );
+          }
+        }
+      }
+    }
+
+    try {
+      file.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.NONE);
+    } catch (err) {
+      // Non-fatal: non-owners may not have permission to change sharing settings
+    }
+  }
+
+  return {
+    deleted: permanentlyDeleted || trashed || removedFromFolder,
+    permanentlyDeleted: permanentlyDeleted,
+    trashed: trashed,
+    removedFromFolder: removedFromFolder,
+    errors: errors,
+  };
+}
+
 function trashOlderTimetableFiles(timetableFolder, keepFileId) {
-  let trashedCount = 0;
+  let cleanedCount = 0;
   try {
     const files = timetableFolder.getFiles();
     while (files.hasNext()) {
       const existing = files.next();
-      const existingId = existing.getId();
-      if (existingId === keepFileId) continue;
-      if (!existing.isTrashed()) {
-        existing.setTrashed(true);
-        trashedCount += 1;
-      }
       try {
-        removeMatchingRowsFromSheets(existingId, existing.getUrl());
-      } catch (err) {
-        // Non-fatal
+        const existingId = existing.getId();
+        if (existingId === keepFileId) continue;
+
+        let existingUrl = '';
+        try {
+          existingUrl = existing.getUrl();
+        } catch (urlErr) {
+          existingUrl = '';
+        }
+
+        const purgeRes = purgeDriveFileCleanly(existing, CONFIG.FOLDER_ID);
+        if (purgeRes.deleted) {
+          cleanedCount += 1;
+        } else {
+          // Direct shared-folder fallback so replacing an older TKB owned by another account never fails
+          try {
+            timetableFolder.removeFile(existing);
+            cleanedCount += 1;
+          } catch (removeErr) {
+            // Non-fatal
+          }
+        }
+
+        try {
+          removeMatchingRowsFromSheets(existingId, existingUrl);
+        } catch (sheetErr) {
+          // Non-fatal
+        }
+      } catch (fileErr) {
+        // Isolate per-file errors so one locked file never blocks cleaning others
       }
     }
   } catch (err) {
     // Non-fatal
   }
-  return trashedCount;
+  return cleanedCount;
 }
 
 function jsonResponse(obj) {
@@ -596,7 +804,7 @@ function removeMatchingRowsFromSheets(fileId, fileUrl) {
   return removedCount;
 }
 
-function handleDelete(data, verified) {
+function handleDeleteFile(data, verified) {
   const fileUrl = data.fileUrl ? String(data.fileUrl).trim() : '';
   const fileId = verified.verifiedTarget;
   const deleteCategory = verified.verifiedCategory;
@@ -607,12 +815,12 @@ function handleDelete(data, verified) {
     return jsonResponse({
       ok: false,
       status: 'error',
-      error: 'Forbidden: only Ban can su or GVCN can delete timetable photo',
-      message: 'Từ chối xoá: chỉ Ban cán sự lớp hoặc GVCN mới được xoá ảnh Thời khóa biểu.',
+      deleted: false,
+      error: 'Forbidden: invalid signed actor role for timetable delete',
+      message: 'Từ chối xoá: vai trò xác thực khi xoá ảnh Thời khóa biểu không hợp lệ.',
     });
   }
 
-  let trashedDrive = false;
   let file = null;
   try {
     file = DriveApp.getFileById(fileId);
@@ -620,50 +828,132 @@ function handleDelete(data, verified) {
     file = null;
   }
 
-  if (file) {
-    if (!isFileInsideRootFolder(file, CONFIG.FOLDER_ID, CONFIG.MAX_PARENT_WALK_DEPTH)) {
-      return jsonResponse({
-        ok: false,
-        status: 'error',
-        error: 'Forbidden: file is outside K8T4_app folder',
-        message: 'Từ chối xoá: tệp không nằm trong thư mục K8T4_app.',
-      });
-    }
-    if (
-      isFileInsideTimetableSubfolder(file, CONFIG.FOLDER_ID, CONFIG.TIMETABLE_SUBFOLDER_NAME) &&
-      !isAuthorizedTimetableRole(deleteActorRole)
-    ) {
-      return jsonResponse({
-        ok: false,
-        status: 'error',
-        error: 'Forbidden: timetable file is protected for Ban can su and GVCN only',
-        message: 'Từ chối xoá: chỉ Ban cán sự lớp hoặc GVCN mới được xoá ảnh Thời khóa biểu trên Drive.',
-      });
-    }
+  // File already permanently deleted / not found in Google Drive -> clean Sheet logs & report alreadyGone
+  if (!file) {
+    let removedSheetRows = 0;
     try {
-      if (!file.isTrashed()) {
-        file.setTrashed(true);
-      }
-      trashedDrive = true;
+      removedSheetRows = removeMatchingRowsFromSheets(fileId, fileUrl);
     } catch (err) {
-      trashedDrive = false;
+      removedSheetRows = 0;
     }
+
+    return jsonResponse({
+      ok: true,
+      status: 'success',
+      deleted: true,
+      alreadyGone: true,
+      permanentlyDeleted: false,
+      trashed: false,
+      removedFromFolder: false,
+      trashedDrive: true,
+      removedSheetRows: removedSheetRows,
+      fileId: fileId,
+    });
+  }
+
+  let wasAlreadyTrashed = false;
+  try {
+    wasAlreadyTrashed = file.isTrashed();
+  } catch (err) {
+    wasAlreadyTrashed = false;
+  }
+
+  let resolvedFileUrl = fileUrl;
+  try {
+    if (!resolvedFileUrl) resolvedFileUrl = file.getUrl();
+  } catch (err) {
+    // Non-fatal
+  }
+
+  const insideRoot = isFileInsideRootFolder(file, CONFIG.FOLDER_ID, CONFIG.MAX_PARENT_WALK_DEPTH);
+  if (!insideRoot) {
+    // If file was already trashed and detached from `K8T4_app`, treat cleanly as alreadyGone
+    // without touching any file outside `K8T4_app`.
+    if (wasAlreadyTrashed) {
+      let removedSheetRows = 0;
+      try {
+        removedSheetRows = removeMatchingRowsFromSheets(fileId, resolvedFileUrl);
+      } catch (err) {
+        removedSheetRows = 0;
+      }
+      return jsonResponse({
+        ok: true,
+        status: 'success',
+        deleted: true,
+        alreadyGone: true,
+        permanentlyDeleted: false,
+        trashed: true,
+        removedFromFolder: false,
+        trashedDrive: true,
+        removedSheetRows: removedSheetRows,
+        fileId: fileId,
+      });
+    }
+
+    return jsonResponse({
+      ok: false,
+      status: 'error',
+      deleted: false,
+      error: 'Forbidden: file is outside K8T4_app folder',
+      message: 'Từ chối xoá: tệp không nằm trong thư mục K8T4_app.',
+    });
+  }
+
+  if (
+    isFileInsideTimetableSubfolder(file, CONFIG.FOLDER_ID, CONFIG.TIMETABLE_SUBFOLDER_NAME) &&
+    !isAuthorizedTimetableRole(deleteActorRole)
+  ) {
+    return jsonResponse({
+      ok: false,
+      status: 'error',
+      deleted: false,
+      error: 'Forbidden: invalid signed actor role for timetable file',
+      message: 'Từ chối xoá: vai trò xác thực khi xoá ảnh Thời khóa biểu trên Drive không hợp lệ.',
+    });
+  }
+
+  const purgeRes = purgeDriveFileCleanly(file, CONFIG.FOLDER_ID);
+  if (!purgeRes.deleted) {
+    return jsonResponse({
+      ok: false,
+      status: 'error',
+      deleted: false,
+      alreadyGone: false,
+      permanentlyDeleted: false,
+      trashed: false,
+      removedFromFolder: false,
+      trashedDrive: false,
+      fileId: fileId,
+      error: 'drive_delete_failed',
+      message:
+        'Không thể xoá tệp khỏi Google Drive K8T4_app (hãy kiểm tra quyền chỉnh sửa thư mục hoặc bật Drive API nâng cao trong Apps Script).' +
+        (purgeRes.errors.length > 0 ? ' Chi tiết: ' + purgeRes.errors.join(' | ') : ''),
+    });
   }
 
   let removedSheetRows = 0;
   try {
-    removedSheetRows = removeMatchingRowsFromSheets(fileId, fileUrl);
+    removedSheetRows = removeMatchingRowsFromSheets(fileId, resolvedFileUrl);
   } catch (err) {
     removedSheetRows = 0;
   }
 
   return jsonResponse({
     ok: true,
-    status: 'deleted',
-    fileId: fileId,
-    trashedDrive: trashedDrive,
+    status: 'success',
+    deleted: true,
+    alreadyGone: Boolean(wasAlreadyTrashed && !purgeRes.permanentlyDeleted),
+    permanentlyDeleted: purgeRes.permanentlyDeleted,
+    trashed: purgeRes.trashed,
+    removedFromFolder: purgeRes.removedFromFolder,
+    trashedDrive: true,
     removedSheetRows: removedSheetRows,
+    fileId: fileId,
   });
+}
+
+function handleDelete(data, verified) {
+  return handleDeleteFile(data, verified);
 }
 
 function handleUpload(data, verified) {
@@ -720,13 +1010,15 @@ function handleUpload(data, verified) {
   if (isTimetableUpload) {
     if (!isAuthorizedTimetableRole(normalizedRole)) {
       return jsonResponse({
+        ok: false,
         status: 'error',
         error: 'Forbidden timetable upload',
-        message: 'Chỉ Ban cán sự lớp hoặc GVCN mới được đăng ảnh Thời khóa biểu.',
+        message: 'Vai trò xác thực khi đăng ảnh Thời khóa biểu không hợp lệ.',
       });
     }
     if (!isAllowedTimetableImage(safeFileName, mimeType)) {
       return jsonResponse({
+        ok: false,
         status: 'error',
         error: 'Invalid timetable file type',
         message: 'Ảnh Thời khóa biểu chỉ chấp nhận định dạng hình ảnh (JPG, PNG, WEBP, HEIC...).',

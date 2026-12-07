@@ -11,7 +11,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useFocusEffect } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -33,6 +33,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Chip } from '@/components/ui/chip';
+import { ConfirmActionButton } from '@/components/ui/confirm-action-button';
 import { DriveImage } from '@/components/ui/drive-attachment-list';
 import {
   DriveUploadButton,
@@ -63,9 +64,10 @@ import {
   DRIVE_MEDIA_CATEGORIES,
   DRIVE_MEDIA_CATEGORY_LIST,
   buildOptimisticDriveMediaItem,
+  canDeleteDriveMediaItem,
   computeDriveStorageStats,
-  isSessionUploadedDriveFile,
   isTimetablePhotoItem,
+  pruneOlderTimetableItemsLocally,
   saveExternalDriveLinkToGallery,
   saveUploadedFilesToGallery,
   stripTimetableTag,
@@ -116,7 +118,7 @@ export default function GalleryScreen() {
     memberRole,
     isTeacher,
     isSubjectTeacher,
-    canEditClass,
+    isOfficer,
     canManageTimetablePhoto,
     subjectName,
     currentStudent,
@@ -180,22 +182,11 @@ export default function GalleryScreen() {
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
   const [previewItem, setPreviewItem] = useState<DriveMediaItem | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [exportingExcel, setExportingExcel] = useState(false);
 
   // Snapshot metadata per tempId so concurrent uploads keep exact caption/category.
   const pendingMetaRef = useRef<Map<string, SaveDriveMediaMeta>>(new Map());
-  const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (confirmTimerRef.current) {
-        clearTimeout(confirmTimerRef.current);
-        confirmTimerRef.current = null;
-      }
-    };
-  }, []);
 
   // Refresh silently whenever the screen regains navigation focus.
   useFocusEffect(
@@ -245,6 +236,7 @@ export default function GalleryScreen() {
       setActionError('');
       const safeCaption = canManageTimetablePhoto ? caption : stripTimetableTag(caption);
       const meta: SaveDriveMediaMeta = {
+        uploaderUid: auth.userId,
         uploaderName: uploaderName.trim() || defaultUploaderName,
         uploaderRole: memberRole,
         uploaderSubject: isSubjectTeacher ? subjectName : null,
@@ -271,6 +263,7 @@ export default function GalleryScreen() {
     },
     [
       canManageTimetablePhoto,
+      auth.userId,
       uploaderName,
       defaultUploaderName,
       memberRole,
@@ -287,6 +280,7 @@ export default function GalleryScreen() {
       linkOptimisticDriveId(tempId, file.id);
       const safeCaption = canManageTimetablePhoto ? caption : stripTimetableTag(caption);
       const meta = pendingMetaRef.current.get(tempId) ?? {
+        uploaderUid: auth.userId,
         uploaderName: uploaderName.trim() || defaultUploaderName,
         uploaderRole: memberRole,
         uploaderSubject: isSubjectTeacher ? subjectName : null,
@@ -303,6 +297,9 @@ export default function GalleryScreen() {
         const saved = result.items[0];
         if (saved) {
           resolveOptimistic(tempId, saved);
+          if (isTimetablePhotoItem(saved)) {
+            void pruneOlderTimetableItemsLocally(file.id, saved.id);
+          }
         } else {
           failOptimistic(tempId);
         }
@@ -314,6 +311,7 @@ export default function GalleryScreen() {
     },
     [
       canManageTimetablePhoto,
+      auth.userId,
       linkOptimisticDriveId,
       uploaderName,
       defaultUploaderName,
@@ -363,6 +361,7 @@ export default function GalleryScreen() {
         sizeMb: Number.isFinite(parsedMb) && parsedMb > 0 ? parsedMb : undefined,
         mediaKind: largeKind,
         meta: {
+          uploaderUid: auth.userId,
           uploaderName: uploaderName.trim() || defaultUploaderName,
           uploaderRole: memberRole,
           uploaderSubject: isSubjectTeacher ? subjectName : null,
@@ -371,6 +370,10 @@ export default function GalleryScreen() {
         },
       });
       if (res.warning) setActionError(res.warning);
+      const saved = res.items[0];
+      if (saved && isTimetablePhotoItem(saved)) {
+        void pruneOlderTimetableItemsLocally(saved.driveFileId, saved.id);
+      }
       setLargeUrl('');
       setLargeName('');
       setLargeSizeMb('');
@@ -385,48 +388,51 @@ export default function GalleryScreen() {
     }
   };
 
-  const canDeleteItem = (item: DriveMediaItem): boolean => {
-    if (item.pending) return false;
-    if (isTimetablePhotoItem(item)) return canManageTimetablePhoto;
-    if (canEditClass) return true;
-    if (isSessionUploadedDriveFile(item.driveFileId)) return true;
-    return (
-      item.uploaderName.trim().toLowerCase() === defaultUploaderName.trim().toLowerCase()
-    );
-  };
+  const canDeleteItem = (item: DriveMediaItem): boolean =>
+    canDeleteDriveMediaItem(item, {
+      isTeacher,
+      isOfficer,
+      memberRole,
+      authUserId: auth.userId,
+    });
 
-  const handleDelete = async (item: DriveMediaItem) => {
+  const handleDeleteConfirmed = async (item: DriveMediaItem) => {
     if (deletingId) return;
-    if (confirmDeleteId !== item.id) {
-      if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
-      setConfirmDeleteId(item.id);
-      confirmTimerRef.current = setTimeout(() => {
-        confirmTimerRef.current = null;
-        setConfirmDeleteId(null);
-      }, 3_500);
-      showToast('Bấm lại lần nữa để xoá khỏi App, Google Drive & Excel', 'warning');
-      return;
-    }
-    if (confirmTimerRef.current) {
-      clearTimeout(confirmTimerRef.current);
-      confirmTimerRef.current = null;
-    }
-    setConfirmDeleteId(null);
+    setActionError('');
     setDeletingId(item.id);
     try {
+      const isTkb = isTimetablePhotoItem(item);
       const res = await deleteUploadedFileEverywhere({
         id: item.id,
         driveFileId: item.driveFileId,
         fileUrl: item.driveUrl || item.imageUrl,
         fileName: item.fileName,
+        category: isTkb ? 'timetable' : item.category,
+        caption: item.caption,
+        isTimetable: isTkb,
+        localOnly: item.localOnly,
       });
+      if (!res.ok) {
+        const errMsg =
+          res.error || 'Không thể xoá ảnh khỏi Google Drive. Vui lòng thử lại sau.';
+        setActionError(errMsg);
+        showToast(errMsg, 'danger');
+        return;
+      }
       if (previewItem?.id === item.id) setPreviewItem(null);
       showToast(
-        res.trashedDrive || res.removedSheetRows > 0
-          ? 'Đã xoá khỏi App, Google Drive & Excel!'
-          : 'Đã gỡ khỏi Kho lớp & đồng bộ mọi thiết bị!',
-        'info',
+        res.permanentlyDeleted
+          ? 'Đã xoá sạch vĩnh viễn ảnh khỏi thư viện và Google Drive!'
+          : res.driveDeleted || res.trashedDrive || res.removedSheetRows > 0
+            ? 'Đã xoá sạch ảnh khỏi thư viện và Google Drive!'
+            : 'Đã xoá ảnh khỏi kho lớp và đồng bộ mọi thiết bị!',
+        'success',
       );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Lỗi khi xoá ảnh trên Google Drive.';
+      setActionError(msg);
+      showToast(msg, 'danger');
     } finally {
       setDeletingId(null);
     }
@@ -637,7 +643,7 @@ export default function GalleryScreen() {
             accept="*/*"
             uploaderName={uploaderName.trim() || defaultUploaderName}
             uploaderRole={memberRole}
-            category={category}
+            category={/\[tkb\]/i.test(caption) ? 'timetable' : category}
             onSelectionStart={handleSelectionStart}
             onItemUploaded={handleItemUploaded}
             onItemFailed={handleItemFailed}
@@ -1033,32 +1039,20 @@ export default function GalleryScreen() {
             </Pressable>
 
             {deletable ? (
-              <Pressable
-                disabled={deletingId === item.id}
-                onPress={() => void handleDelete(item)}
-                accessibilityRole="button"
-                accessibilityLabel={
-                  confirmDeleteId === item.id
-                    ? `Xác nhận xoá ${item.fileName}`
-                    : `Xoá ${item.fileName}`
-                }
-                style={[
-                  styles.footerIconBtn,
-                  {
-                    backgroundColor:
-                      confirmDeleteId === item.id ? theme.danger : theme.dangerSoft,
-                  },
-                ]}>
-                {deletingId === item.id ? (
+              deletingId === item.id ? (
+                <View style={[styles.deletingPill, { backgroundColor: theme.dangerSoft }]}>
                   <ActivityIndicator size="small" color={theme.danger} />
-                ) : (
-                  <Ionicons
-                    name="trash-outline"
-                    size={15}
-                    color={confirmDeleteId === item.id ? '#FFFFFF' : theme.danger}
-                  />
-                )}
-              </Pressable>
+                  <Text style={[styles.deletingText, { color: theme.danger }]}>Đang xoá...</Text>
+                </View>
+              ) : (
+                <ConfirmActionButton
+                  onConfirm={() => void handleDeleteConfirmed(item)}
+                  confirmLabel={'Xoá sạch?'}
+                  accessibilityLabel={`Xoá ${item.fileName} khỏi thư viện và Google Drive`}
+                  confirmAccessibilityLabel={`Nhấn lại để xoá sạch ${item.fileName} khỏi thư viện và Google Drive`}
+                  disabled={Boolean(deletingId)}
+                />
+              )
             ) : null}
           </View>
         ) : null}
@@ -1077,7 +1071,7 @@ export default function GalleryScreen() {
         ListEmptyComponent={listEmpty}
         ListFooterComponent={listFooter}
         ItemSeparatorComponent={ListItemGap}
-        extraData={`${confirmDeleteId ?? ''}|${deletingId ?? ''}`}
+        extraData={deletingId ?? ''}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -1163,20 +1157,22 @@ export default function GalleryScreen() {
                   onPress={() => openLink(previewItem.downloadUrl)}
                 />
                 {canDeleteItem(previewItem) ? (
-                  <Button
-                    label={
-                      deletingId === previewItem.id
-                        ? 'Đang xoá...'
-                        : confirmDeleteId === previewItem.id
-                          ? 'Xác nhận xoá?'
-                          : 'Xoá'
-                    }
-                    variant={'danger'}
-                    icon={'trash-outline'}
-                    size={'sm'}
-                    disabled={deletingId === previewItem.id}
-                    onPress={() => void handleDelete(previewItem)}
-                  />
+                  deletingId === previewItem.id ? (
+                    <View style={[styles.deletingPill, { backgroundColor: theme.dangerSoft }]}>
+                      <ActivityIndicator size="small" color={theme.danger} />
+                      <Text style={[styles.deletingText, { color: theme.danger }]}>Đang xoá...</Text>
+                    </View>
+                  ) : (
+                    <ConfirmActionButton
+                      label={'Xoá sạch'}
+                      confirmLabel={'Xác nhận xoá?'}
+                      size={'md'}
+                      onConfirm={() => void handleDeleteConfirmed(previewItem)}
+                      accessibilityLabel={`Xoá sạch ${previewItem.fileName} khỏi thư viện và Google Drive`}
+                      confirmAccessibilityLabel={`Nhấn lại để xoá sạch ${previewItem.fileName}`}
+                      disabled={Boolean(deletingId)}
+                    />
+                  )
                 ) : null}
               </View>
             </View>
@@ -1405,6 +1401,19 @@ const styles = StyleSheet.create({
     borderRadius: 18,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  deletingPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    minHeight: 32,
+    borderRadius: Radius.pill,
+  },
+  deletingText: {
+    fontSize: 11.5,
+    fontWeight: '800',
   },
   modalBackdrop: {
     flex: 1,

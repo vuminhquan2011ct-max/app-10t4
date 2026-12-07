@@ -1,14 +1,22 @@
 /**
  * Supabase Edge Function: `drive-proxy` (`P0-3` Active-Defense Google Drive Proxy).
  *
- * Security model:
- * - Enforces IP & User active bans (`private.security_bans`) and `public.profiles.status !== 'blocked'`.
+ * Security & Ownership model:
+ * - Enforces 4D active bans (`private.security_bans`), Global Panic Lockdown, and `profiles.status`.
  * - Requires a valid Supabase user JWT (`Authorization: Bearer <jwt>`) verified via `supabase.auth.getUser(token)`.
- * - Fixes IDOR Delete: `action === 'delete'` strictly verifies caller is `role === 'teacher'` OR
- *   `public.class_photos.uploader_uid === user.id`. Any unauthorized delete triggers `blockAndRevokeUser`
- *   (bans user + IP, marks `profiles.status = 'blocked'`, revokes all JWTs globally, logs `critical` alert!).
- * - Keeps `DRIVE_SCRIPT_URL`, `DRIVE_API_KEY`, and `DRIVE_FOLDER_ID` strictly server-side in `Deno.env`.
- * - Enforces <= 25 MB cap, blocks dangerous HTML/SVG/executable uploads, and uses a 20s `AbortController` timeout.
+ * - Timetable (`category === 'timetable'` / `[TKB]`) upload is open to ALL authenticated, non-blocked
+ *   class members (`student`, `editor`, `subject_teacher`, `teacher`), while still strictly enforcing
+ *   image-only extension/MIME, 25 MB cap, and Magic-Byte malware inspection. Replacing a timetable image
+ *   atomically purges older files in `ThoiKhoaBieu_Lop` (Apps Script) and older `[TKB]` rows in `class_photos`.
+ * - Delete RBAC (`action === 'delete'`): allows GVCN (`teacher`), Ban cán sự / officers (`editor` or
+ *   officer position), OR the verified uploader (`class_photos.uploader_uid === user.id` or
+ *   `private.drive_file_owners`). Never bans on missing/already-deleted rows or legacy rows; strictly
+ *   triggers `blockAndRevokeUser` ONLY when a regular non-officer user attempts IDOR deletion of another
+ *   user's existing non-timetable photo.
+ * - Atomic Drive + Supabase wipe: deletes `public.class_photos` row(s) server-side via `adminClient`
+ *   ONLY AFTER Google Apps Script confirms the Drive file is deleted (or `alreadyGone`).
+ * - Keeps `DRIVE_SCRIPT_URL`, `DRIVE_API_KEY`, `DRIVE_HMAC_SECRET`, and `DRIVE_FOLDER_ID` strictly
+ *   server-side in `Deno.env`, and signs every upstream call with HMAC-SHA256 + anti-replay nonce.
  */
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
@@ -155,6 +163,318 @@ function isTimetablePhotoMeta(caption?: string | null, category?: string | null)
   if (category && category.trim().toLowerCase() === 'timetable') return true;
   if (caption && /\[tkb\]/i.test(caption)) return true;
   return false;
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const NUMERIC_ID_REGEX = /^\d+$/;
+
+function isPersistableDbRowId(raw: string): boolean {
+  const clean = raw.trim();
+  if (!clean || /^(local_|tmp_|opt_|drv_|bcast_)/i.test(clean)) return false;
+  return UUID_REGEX.test(clean) || NUMERIC_ID_REGEX.test(clean);
+}
+
+function isMissingColumnError(err: { message?: string; code?: string } | null | undefined): boolean {
+  if (!err) return false;
+  if (err.code === '42703' || err.code === 'PGRST204') return true;
+  return /column|schema cache|does not exist/i.test(err.message ?? '');
+}
+
+function isInvalidInputSyntaxError(
+  err: { message?: string; code?: string } | null | undefined,
+): boolean {
+  if (!err) return false;
+  return err.code === '22P02' || /invalid input syntax/i.test(err.message ?? '');
+}
+
+type ClassPhotoLookupRow = {
+  id: string | number;
+  uploader_uid?: string | null;
+  caption?: string | null;
+  category?: string | null;
+  drive_file_id?: string | null;
+  drive_url?: string | null;
+  image_url?: string | null;
+};
+
+type DriveOwnerRecord = {
+  drive_file_id: string;
+  uploader_uid?: string | null;
+  category?: string | null;
+};
+
+const PHOTO_SELECT_PROJECTIONS = [
+  'id, uploader_uid, caption, category, drive_file_id, drive_url, image_url',
+  'id, uploader_uid, caption, drive_file_id, drive_url, image_url',
+  'id, caption, drive_file_id, drive_url, image_url',
+] as const;
+
+async function selectClassPhotosWithFallback(
+  adminClient: ReturnType<typeof createClient>,
+  applyFilter: (
+    // deno-lint-ignore no-explicit-any
+    query: any,
+  ) => Promise<{ data: unknown; error: { message?: string; code?: string } | null }>,
+): Promise<ClassPhotoLookupRow[]> {
+  for (const projection of PHOTO_SELECT_PROJECTIONS) {
+    try {
+      // deno-lint-ignore no-explicit-any
+      const query = (adminClient.from('class_photos') as any).select(projection);
+      const res = await applyFilter(query);
+      if (!res.error) {
+        return Array.isArray(res.data) ? (res.data as ClassPhotoLookupRow[]) : [];
+      }
+      if (isInvalidInputSyntaxError(res.error)) {
+        return [];
+      }
+      if (!isMissingColumnError(res.error)) {
+        return [];
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+async function lookupClassPhotoRows(
+  adminClient: ReturnType<typeof createClient>,
+  params: { validPhotoId: string; candidateId: string },
+): Promise<ClassPhotoLookupRow[]> {
+  const byId = new Map<string, ClassPhotoLookupRow>();
+  const addRows = (rows: ClassPhotoLookupRow[]) => {
+    for (const row of rows) {
+      if (row && row.id !== undefined && row.id !== null) {
+        byId.set(String(row.id), row);
+      }
+    }
+  };
+
+  if (params.validPhotoId) {
+    const byPhotoId = await selectClassPhotosWithFallback(adminClient, (q) =>
+      // deno-lint-ignore no-explicit-any
+      (q as any).eq('id', params.validPhotoId).limit(5),
+    );
+    addRows(byPhotoId);
+  }
+
+  let effectiveDriveId = params.candidateId;
+  if (!effectiveDriveId && byId.size > 0) {
+    const first = Array.from(byId.values())[0];
+    effectiveDriveId =
+      first.drive_file_id?.trim() ||
+      extractDriveFileIdFromUrl(first.drive_url ?? '') ||
+      extractDriveFileIdFromUrl(first.image_url ?? '');
+  }
+
+  if (VALID_DRIVE_FILE_ID_REGEX.test(effectiveDriveId)) {
+    const byDriveId = await selectClassPhotosWithFallback(adminClient, (q) =>
+      // deno-lint-ignore no-explicit-any
+      (q as any).eq('drive_file_id', effectiveDriveId).limit(20),
+    );
+    addRows(byDriveId);
+
+    if (byId.size === 0) {
+      const byUrl = await selectClassPhotosWithFallback(adminClient, (q) =>
+        // deno-lint-ignore no-explicit-any
+        (q as any)
+          .or(`drive_url.ilike.%${effectiveDriveId}%,image_url.ilike.%${effectiveDriveId}%`)
+          .limit(20),
+      );
+      addRows(byUrl);
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+async function lookupDriveFileOwner(
+  privateClient: ReturnType<typeof createClient>,
+  driveFileId: string,
+): Promise<DriveOwnerRecord | null> {
+  if (!VALID_DRIVE_FILE_ID_REGEX.test(driveFileId)) return null;
+  try {
+    const { data, error } = await privateClient
+      .from('drive_file_owners')
+      .select('drive_file_id, uploader_uid, category')
+      .eq('drive_file_id', driveFileId)
+      .maybeSingle<DriveOwnerRecord>();
+    if (!error && data) return data;
+  } catch {
+    // Non-fatal if `private.drive_file_owners` migration has not been applied yet.
+  }
+  return null;
+}
+
+async function recordDriveFileOwner(
+  privateClient: ReturnType<typeof createClient>,
+  params: { driveFileId: string; uploaderUid: string; category: string; fileName: string },
+): Promise<void> {
+  if (!VALID_DRIVE_FILE_ID_REGEX.test(params.driveFileId)) return;
+  try {
+    await privateClient.from('drive_file_owners').upsert(
+      {
+        drive_file_id: params.driveFileId,
+        uploader_uid: params.uploaderUid,
+        category: params.category.slice(0, 40),
+        file_name: params.fileName.slice(0, 200),
+        created_at: new Date().toISOString(),
+      },
+      { onConflict: 'drive_file_id' },
+    );
+  } catch {
+    // Non-fatal if `private.drive_file_owners` migration has not been applied yet.
+  }
+}
+
+async function deleteDriveFileOwners(
+  privateClient: ReturnType<typeof createClient>,
+  driveFileIds: string[],
+): Promise<void> {
+  const uniqueIds = Array.from(
+    new Set(driveFileIds.map((id) => id.trim()).filter((id) => VALID_DRIVE_FILE_ID_REGEX.test(id))),
+  );
+  if (uniqueIds.length === 0) return;
+  try {
+    await privateClient.from('drive_file_owners').delete().in('drive_file_id', uniqueIds);
+  } catch {
+    // Non-fatal if `private.drive_file_owners` migration has not been applied yet.
+  }
+}
+
+async function deleteClassPhotoRows(
+  adminClient: ReturnType<typeof createClient>,
+  params: {
+    candidateId: string;
+    validPhotoId: string;
+    matchedRows: ClassPhotoLookupRow[];
+  },
+): Promise<{ ok: boolean; deletedCount: number; error?: string }> {
+  const deletedIds = new Set<string>();
+  let hadError = false;
+  let lastError = '';
+
+  if (VALID_DRIVE_FILE_ID_REGEX.test(params.candidateId)) {
+    try {
+      const { data, error } = await adminClient
+        .from('class_photos')
+        .delete()
+        .eq('drive_file_id', params.candidateId)
+        .select('id');
+      if (error) {
+        hadError = true;
+        lastError = error.message;
+      } else if (Array.isArray(data)) {
+        for (const row of data as { id?: string | number }[]) {
+          if (row?.id !== undefined && row?.id !== null) deletedIds.add(String(row.id));
+        }
+      }
+    } catch (err) {
+      hadError = true;
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const remainingMatchedIds = params.matchedRows
+    .map((r) => r.id)
+    .filter((id) => id !== undefined && id !== null && !deletedIds.has(String(id)));
+
+  if (remainingMatchedIds.length > 0) {
+    try {
+      const { data, error } = await adminClient
+        .from('class_photos')
+        .delete()
+        .in('id', remainingMatchedIds)
+        .select('id');
+      if (error) {
+        hadError = true;
+        lastError = error.message;
+      } else if (Array.isArray(data)) {
+        for (const row of data as { id?: string | number }[]) {
+          if (row?.id !== undefined && row?.id !== null) deletedIds.add(String(row.id));
+        }
+      }
+    } catch (err) {
+      hadError = true;
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  if (
+    params.validPhotoId &&
+    !deletedIds.has(params.validPhotoId) &&
+    !params.matchedRows.some((r) => String(r.id) === params.validPhotoId)
+  ) {
+    try {
+      const { data, error } = await adminClient
+        .from('class_photos')
+        .delete()
+        .eq('id', params.validPhotoId)
+        .select('id');
+      if (error && !isInvalidInputSyntaxError(error)) {
+        hadError = true;
+        lastError = error.message;
+      } else if (Array.isArray(data)) {
+        for (const row of data as { id?: string | number }[]) {
+          if (row?.id !== undefined && row?.id !== null) deletedIds.add(String(row.id));
+        }
+      }
+    } catch (err) {
+      hadError = true;
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return {
+    ok: !hadError,
+    deletedCount: deletedIds.size,
+    ...(lastError ? { error: lastError } : {}),
+  };
+}
+
+async function cleanupOlderTimetableRows(
+  adminClient: ReturnType<typeof createClient>,
+  privateClient: ReturnType<typeof createClient>,
+  keepDriveFileId: string,
+): Promise<{ replacedCount: number; replacedFileIds: string[] }> {
+  try {
+    let rows: { id: string | number; drive_file_id?: string | null }[] = [];
+    const primaryRes = await adminClient
+      .from('class_photos')
+      .select('id, drive_file_id')
+      .or('category.eq.timetable,caption.ilike.%[tkb]%')
+      .limit(50);
+
+    if (!primaryRes.error && Array.isArray(primaryRes.data)) {
+      rows = primaryRes.data as { id: string | number; drive_file_id?: string | null }[];
+    } else if (primaryRes.error && isMissingColumnError(primaryRes.error)) {
+      const fallbackRes = await adminClient
+        .from('class_photos')
+        .select('id, drive_file_id')
+        .ilike('caption', '%[tkb]%')
+        .limit(50);
+      if (!fallbackRes.error && Array.isArray(fallbackRes.data)) {
+        rows = fallbackRes.data as { id: string | number; drive_file_id?: string | null }[];
+      }
+    }
+
+    const olderRows = rows.filter((r) => (r.drive_file_id?.trim() ?? '') !== keepDriveFileId);
+    if (olderRows.length === 0) {
+      return { replacedCount: 0, replacedFileIds: [] };
+    }
+
+    const oldRowIds = olderRows.map((r) => r.id);
+    const oldDriveIds = olderRows
+      .map((r) => r.drive_file_id?.trim() ?? '')
+      .filter((id) => VALID_DRIVE_FILE_ID_REGEX.test(id));
+
+    await adminClient.from('class_photos').delete().in('id', oldRowIds);
+    await deleteDriveFileOwners(privateClient, oldDriveIds);
+
+    return { replacedCount: oldRowIds.length, replacedFileIds: oldDriveIds };
+  } catch {
+    return { replacedCount: 0, replacedFileIds: [] };
+  }
 }
 
 /**
@@ -455,6 +775,16 @@ Deno.serve(async (req: Request) => {
   }
 
   let upstreamBody: Record<string, unknown>;
+  let uploadContext: {
+    isTimetableUpload: boolean;
+    effectiveCategory: string;
+    safeName: string;
+  } | null = null;
+  let deleteContext: {
+    candidateId: string;
+    validPhotoId: string;
+    matchedRows: ClassPhotoLookupRow[];
+  } | null = null;
 
   if (action === 'upload') {
     const rawFileName = typeof payload.fileName === 'string' ? payload.fileName : '';
@@ -529,7 +859,7 @@ Deno.serve(async (req: Request) => {
       category.toLowerCase() === 'timetable' || /\[tkb\]/i.test(safeName);
 
     // Strictly derive uploaderRole server-side (never trust client-spoofed role metadata).
-    let effectiveUploaderRole =
+    const effectiveUploaderRole =
       callerProfile?.role === 'teacher'
         ? 'teacher'
         : callerProfile?.role === 'subject_teacher'
@@ -538,42 +868,18 @@ Deno.serve(async (req: Request) => {
             ? 'editor'
             : 'student';
 
-    if (isTimetableUpload) {
-      const canManageTimetable = await isCallerTimetableManager(
-        adminClient,
-        privateClient,
-        callerUser.id,
-        callerProfile,
-      );
-      if (!canManageTimetable) {
-        await recordSecurityEvent(privateClient, {
-          severity: 'warn',
-          eventType: 'unauthorized_timetable_upload',
-          endpoint: 'drive-proxy',
-          ipHash,
-          userId: callerUser.id,
-          detail: {
-            callerRole: callerProfile?.role ?? null,
-            category,
-          },
-        });
-        return jsonCorsResponse(req, 403, {
-          ok: false,
-          error: 'forbidden_timetable_upload',
-          message: 'Chỉ Ban cán sự lớp hoặc GVCN mới được đăng ảnh Thời khóa biểu.',
-        });
-      }
-      if (!isAllowedTimetableImage(safeName, mimeType)) {
-        return jsonCorsResponse(req, 400, {
-          ok: false,
-          error: 'invalid_timetable_file_type',
-          message: 'Ảnh Thời khóa biểu chỉ chấp nhận định dạng hình ảnh (JPG, PNG, WEBP, HEIC...).',
-        });
-      }
-      effectiveUploaderRole = callerProfile?.role === 'teacher' ? 'teacher' : 'editor';
+    // Open Timetable (`ThoiKhoaBieu_Lop`) uploads to ALL authenticated non-blocked class members
+    // while strictly enforcing image-only file extensions/MIMEs, 25 MB cap, and Magic-Byte WAF!
+    if (isTimetableUpload && !isAllowedTimetableImage(safeName, mimeType)) {
+      return jsonCorsResponse(req, 400, {
+        ok: false,
+        error: 'invalid_timetable_file_type',
+        message: 'Ảnh Thời khóa biểu chỉ chấp nhận định dạng hình ảnh (JPG, PNG, WEBP, HEIC...).',
+      });
     }
 
     const effectiveCategory = isTimetableUpload ? 'timetable' : category;
+    uploadContext = { isTimetableUpload, effectiveCategory, safeName };
     const contentSeal = await computeDriveContentSeal(rawBase64);
     const signed = await signDriveProxyEnvelope({
       hmacSecret,
@@ -608,11 +914,20 @@ Deno.serve(async (req: Request) => {
       proxySignature: signed.proxySignature,
     };
   } else {
+    const rawPhotoId =
+      typeof payload.photoId === 'string'
+        ? payload.photoId.trim()
+        : typeof payload.photoId === 'number' && Number.isFinite(payload.photoId)
+          ? String(payload.photoId)
+          : '';
+    const validPhotoId = isPersistableDbRowId(rawPhotoId) ? rawPhotoId : '';
     const rawFileId = typeof payload.fileId === 'string' ? payload.fileId.trim() : '';
     const rawFileUrl = typeof payload.fileUrl === 'string' ? payload.fileUrl.trim() : '';
-    const candidateId = rawFileId || extractDriveFileIdFromUrl(rawFileUrl);
+    const rawCategory =
+      typeof payload.category === 'string' ? payload.category.trim().toLowerCase() : '';
+    let candidateId = rawFileId || extractDriveFileIdFromUrl(rawFileUrl);
 
-    if (!VALID_DRIVE_FILE_ID_REGEX.test(candidateId)) {
+    if (!VALID_DRIVE_FILE_ID_REGEX.test(candidateId) && !validPhotoId) {
       return jsonCorsResponse(req, 400, {
         ok: false,
         error: 'invalid_file_id',
@@ -620,49 +935,124 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // 6. Strict Owner / GVCN / Timetable Officer Delete RBAC (IDOR Kill-Switch!)
-    let photoRow: {
-      id?: string | number;
-      uploader_uid?: string | null;
-      caption?: string | null;
-      category?: string | null;
-    } | null = null;
+    // 6. Clean Owner / Ban cán sự Officer / GVCN Delete RBAC (Zero False-Positive Bans!)
+    const matchedRows = await lookupClassPhotoRows(adminClient, { validPhotoId, candidateId });
 
-    const primaryPhotoRes = await adminClient
-      .from('class_photos')
-      .select('id, uploader_uid, caption, category')
-      .eq('drive_file_id', candidateId)
-      .maybeSingle<{
-        id?: string | number;
-        uploader_uid?: string | null;
-        caption?: string | null;
-        category?: string | null;
-      }>();
-
-    if (!primaryPhotoRes.error) {
-      photoRow = primaryPhotoRes.data ?? null;
-    } else {
-      const fallbackPhotoRes = await adminClient
-        .from('class_photos')
-        .select('id, uploader_uid, caption')
-        .eq('drive_file_id', candidateId)
-        .maybeSingle<{
-          id?: string | number;
-          uploader_uid?: string | null;
-          caption?: string | null;
-        }>();
-      photoRow = fallbackPhotoRes.data ?? null;
+    if (!VALID_DRIVE_FILE_ID_REGEX.test(candidateId) && matchedRows.length > 0) {
+      const first = matchedRows[0];
+      candidateId =
+        first.drive_file_id?.trim() ||
+        extractDriveFileIdFromUrl(first.drive_url ?? '') ||
+        extractDriveFileIdFromUrl(first.image_url ?? '');
     }
 
-    const isTimetableRow = isTimetablePhotoMeta(photoRow?.caption, photoRow?.category);
+    const ownerRow = VALID_DRIVE_FILE_ID_REGEX.test(candidateId)
+      ? await lookupDriveFileOwner(privateClient, candidateId)
+      : null;
+
     const isTeacher = callerProfile?.role === 'teacher';
-    const isOwner = Boolean(photoRow?.uploader_uid && photoRow.uploader_uid === callerUser.id);
-    const allowedDelete = isTimetableRow
-      ? await isCallerTimetableManager(adminClient, privateClient, callerUser.id, callerProfile)
-      : isTeacher || isOwner;
+    const isOfficerOrEditor = await isCallerTimetableManager(
+      adminClient,
+      privateClient,
+      callerUser.id,
+      callerProfile,
+    );
+    const isTimetableRow =
+      matchedRows.some((r) => isTimetablePhotoMeta(r.caption, r.category)) ||
+      (ownerRow?.category ? isTimetablePhotoMeta(null, ownerRow.category) : false) ||
+      isTimetablePhotoMeta(null, rawCategory);
+    const isOwner =
+      matchedRows.some((r) => Boolean(r.uploader_uid && r.uploader_uid === callerUser.id)) ||
+      Boolean(ownerRow?.uploader_uid && ownerRow.uploader_uid === callerUser.id);
+    const hasKnownOtherOwner =
+      matchedRows.some((r) => Boolean(r.uploader_uid && r.uploader_uid !== callerUser.id)) ||
+      Boolean(ownerRow?.uploader_uid && ownerRow.uploader_uid !== callerUser.id);
+    const hasAnyRecord = matchedRows.length > 0 || Boolean(ownerRow);
+
+    const allowedDelete = isTeacher || isOfficerOrEditor || isOwner;
 
     if (!allowedDelete) {
+      // NEVER ban a legitimate user when row wasn't found / already deleted, is a legacy unowned row,
+      // or is a timetable photo. Trigger `blockAndRevokeUser` ONLY on clear IDOR against another user's
+      // existing non-timetable photo!
+      if (!hasAnyRecord) {
+        await recordSecurityEvent(privateClient, {
+          severity: 'warn',
+          eventType: 'drive_delete_row_not_found',
+          endpoint: 'drive-proxy',
+          ipHash,
+          userId: callerUser.id,
+          detail: {
+            driveFileId: candidateId || null,
+            photoId: validPhotoId || null,
+            callerRole: callerProfile?.role ?? null,
+          },
+        });
+        return jsonCorsResponse(req, 404, {
+          ok: false,
+          status: 'error',
+          deleted: false,
+          driveDeleted: false,
+          dbDeleted: false,
+          error: 'photo_not_found',
+          message: 'Ảnh không còn tồn tại trong thư viện hoặc đã được xoá trước đó.',
+        });
+      }
+
+      if (!hasKnownOtherOwner) {
+        await recordSecurityEvent(privateClient, {
+          severity: 'warn',
+          eventType: 'drive_delete_legacy_denied',
+          endpoint: 'drive-proxy',
+          ipHash,
+          userId: callerUser.id,
+          detail: {
+            driveFileId: candidateId || null,
+            photoId: validPhotoId || null,
+            callerRole: callerProfile?.role ?? null,
+          },
+        });
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          status: 'error',
+          deleted: false,
+          driveDeleted: false,
+          dbDeleted: false,
+          error: 'delete_not_permitted',
+          message: 'Ảnh cũ chưa gắn chủ sở hữu chỉ có GVCN hoặc Ban cán sự lớp mới có quyền xoá.',
+        });
+      }
+
+      if (isTimetableRow) {
+        await recordSecurityEvent(privateClient, {
+          severity: 'warn',
+          eventType: 'drive_delete_timetable_not_owner',
+          endpoint: 'drive-proxy',
+          ipHash,
+          userId: callerUser.id,
+          detail: {
+            driveFileId: candidateId || null,
+            photoId: validPhotoId || null,
+            callerRole: callerProfile?.role ?? null,
+          },
+        });
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          status: 'error',
+          deleted: false,
+          driveDeleted: false,
+          dbDeleted: false,
+          error: 'delete_not_permitted',
+          message:
+            'Bạn chỉ có thể xoá ảnh Thời khóa biểu do chính mình đăng (hoặc nhờ Ban cán sự / GVCN). Để cập nhật TKB mới, bạn có thể bấm Đổi ảnh TKB để đăng trực tiếp.',
+        });
+      }
+
       const incidentId = generateIncidentId();
+      const firstOtherUid =
+        matchedRows.find((r) => r.uploader_uid && r.uploader_uid !== callerUser.id)?.uploader_uid ??
+        ownerRow?.uploader_uid ??
+        null;
       const q = await blockAndRevokeUser(adminClient, privateClient, {
         userId: callerUser.id,
         userJwt: token,
@@ -670,14 +1060,13 @@ Deno.serve(async (req: Request) => {
         identity,
         endpoint: 'drive-proxy',
         eventType: 'unauthorized_drive_delete',
-        reason: isTimetableRow
-          ? 'IDOR attempt: unauthorized delete of official class timetable photo'
-          : 'IDOR attempt: unauthorized delete of Drive file not owned by caller',
+        reason: 'IDOR attempt: unauthorized delete of Drive file owned by another class member',
         detail: {
           incidentId,
-          driveFileId: candidateId,
+          driveFileId: candidateId || null,
+          photoId: validPhotoId || null,
           isTimetableRow,
-          photoUploaderUid: photoRow?.uploader_uid ?? null,
+          photoUploaderUid: firstOtherUid,
           callerRole: callerProfile?.role ?? null,
         },
       });
@@ -692,12 +1081,46 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    // Authorized delete of a DB row that has no valid Google Drive file ID: wipe DB cleanly.
+    if (!VALID_DRIVE_FILE_ID_REGEX.test(candidateId)) {
+      if (matchedRows.length === 0) {
+        return jsonCorsResponse(req, 400, {
+          ok: false,
+          error: 'invalid_file_id',
+          message: 'Thiếu hoặc mã Drive fileId không hợp lệ.',
+        });
+      }
+      const dbRes = await deleteClassPhotoRows(adminClient, {
+        candidateId: '',
+        validPhotoId,
+        matchedRows,
+      });
+      return jsonCorsResponse(req, dbRes.ok ? 200 : 500, {
+        ok: dbRes.ok,
+        status: dbRes.ok ? 'success' : 'error',
+        deleted: dbRes.ok,
+        driveDeleted: false,
+        alreadyGone: true,
+        permanentlyDeleted: false,
+        trashed: false,
+        removedFromFolder: false,
+        trashedDrive: false,
+        dbDeleted: dbRes.ok,
+        dbDeletedCount: dbRes.deletedCount,
+        removedSheetRows: 0,
+        fileId: '',
+        ...(dbRes.error ? { error: 'db_delete_failed', message: dbRes.error } : {}),
+      });
+    }
+
+    deleteContext = { candidateId, validPhotoId, matchedRows };
+
     const serverActorRole = isTeacher
       ? 'teacher'
-      : isTimetableRow
+      : isOfficerOrEditor
         ? 'editor'
-        : callerProfile?.role === 'editor'
-          ? 'editor'
+        : callerProfile?.role === 'subject_teacher'
+          ? 'subject_teacher'
           : 'student';
 
     const deleteCategory = isTimetableRow ? 'timetable' : '';
@@ -716,6 +1139,7 @@ Deno.serve(async (req: Request) => {
       folderId,
       folderName,
       fileId: candidateId,
+      fileUrl: rawFileUrl,
       fileName: typeof payload.fileName === 'string' ? payload.fileName.trim().slice(0, 200) : '',
       actorRole: serverActorRole,
       actorUid: callerUser.id,
@@ -752,6 +1176,116 @@ Deno.serve(async (req: Request) => {
         ok: false,
         error: 'upstream_invalid_json',
         message: `Google Apps Script trả về phản hồi không hợp lệ (HTTP ${upstreamRes.status}).`,
+      });
+    }
+
+    if (action === 'delete' && deleteContext) {
+      const driveConfirmed =
+        upstreamRes.ok &&
+        parsed.ok !== false &&
+        parsed.status !== 'error' &&
+        (parsed.deleted === true ||
+          parsed.alreadyGone === true ||
+          parsed.trashedDrive === true ||
+          parsed.permanentlyDeleted === true ||
+          parsed.trashed === true ||
+          parsed.removedFromFolder === true ||
+          parsed.status === 'deleted' ||
+          (parsed.ok === true && parsed.status === 'success'));
+
+      if (!driveConfirmed) {
+        const failStatus = upstreamRes.status >= 400 ? upstreamRes.status : 502;
+        return jsonCorsResponse(req, failStatus, {
+          ok: false,
+          status: 'error',
+          deleted: false,
+          driveDeleted: false,
+          alreadyGone: false,
+          permanentlyDeleted: false,
+          trashed: false,
+          removedFromFolder: false,
+          trashedDrive: false,
+          dbDeleted: false,
+          dbDeletedCount: 0,
+          removedSheetRows: 0,
+          fileId: deleteContext.candidateId,
+          error:
+            typeof parsed.error === 'string' && parsed.error.trim()
+              ? parsed.error.trim()
+              : 'drive_delete_failed',
+          message:
+            typeof parsed.message === 'string' && parsed.message.trim()
+              ? parsed.message.trim()
+              : 'Google Drive chưa xác nhận xoá được tệp. Vui lòng thử lại.',
+        });
+      }
+
+      // Google Drive confirmed deletion (or alreadyGone): now wipe matching Supabase rows atomically!
+      const [dbRes] = await Promise.all([
+        deleteClassPhotoRows(adminClient, deleteContext),
+        deleteDriveFileOwners(privateClient, [deleteContext.candidateId]),
+      ]);
+
+      return jsonCorsResponse(req, 200, {
+        ok: true,
+        status: 'success',
+        deleted: true,
+        driveDeleted: true,
+        alreadyGone: Boolean(parsed.alreadyGone),
+        permanentlyDeleted: Boolean(parsed.permanentlyDeleted),
+        trashed: Boolean(parsed.trashed),
+        removedFromFolder: Boolean(parsed.removedFromFolder),
+        trashedDrive: true,
+        dbDeleted: dbRes.ok,
+        dbDeletedCount: dbRes.deletedCount,
+        removedSheetRows:
+          typeof parsed.removedSheetRows === 'number' && Number.isFinite(parsed.removedSheetRows)
+            ? parsed.removedSheetRows
+            : 0,
+        fileId: deleteContext.candidateId,
+      });
+    }
+
+    if (action === 'upload' && uploadContext) {
+      const fileInfo =
+        parsed.fileInfo && typeof parsed.fileInfo === 'object' && !Array.isArray(parsed.fileInfo)
+          ? (parsed.fileInfo as Record<string, unknown>)
+          : null;
+      const uploadedFileId = typeof fileInfo?.id === 'string' ? fileInfo.id.trim() : '';
+
+      if (upstreamRes.ok && parsed.status === 'success' && uploadedFileId) {
+        await recordDriveFileOwner(privateClient, {
+          driveFileId: uploadedFileId,
+          uploaderUid: callerUser.id,
+          category: uploadContext.effectiveCategory,
+          fileName: uploadContext.safeName,
+        });
+
+        if (uploadContext.isTimetableUpload) {
+          const cleaned = await cleanupOlderTimetableRows(
+            adminClient,
+            privateClient,
+            uploadedFileId,
+          );
+          return jsonCorsResponse(req, 200, {
+            ...parsed,
+            ok: true,
+            replacedTimetableCount: cleaned.replacedCount,
+            replacedTimetableFileIds: cleaned.replacedFileIds,
+          });
+        }
+
+        return jsonCorsResponse(req, 200, parsed);
+      }
+
+      const upstreamErr = typeof parsed.error === 'string' ? parsed.error : '';
+      const isClientValidationErr =
+        /Invalid timetable file type|File too large|Forbidden file/i.test(upstreamErr);
+      const errStatus =
+        upstreamRes.status >= 400 ? upstreamRes.status : isClientValidationErr ? 400 : 502;
+      return jsonCorsResponse(req, errStatus, {
+        ...parsed,
+        ok: false,
       });
     }
 

@@ -7,6 +7,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import fs from 'node:fs';
 import { registerHooks } from 'node:module';
 import path from 'node:path';
@@ -176,14 +177,20 @@ const { escapeCsvCell } = await import('@/lib/export');
 const { isSafeHttpUrl, sanitizeHttpUrl } = await import('@/lib/url-safety');
 const {
   cacheLocalPreviewUri,
+  deleteFileFromDrive,
   evictLocalPreviewUri,
+  extractDriveFileIdFromUrl,
   formatUploaderRoleLabel,
   getLocalPreviewUri,
   revokeAllLocalPreviewUris,
 } = await import('@/lib/drive');
 const {
   TIMETABLE_PHOTO_TAG,
+  canDeleteDriveMediaItem,
+  deleteDriveFileEverywhere,
+  getCachedDriveMediaItems,
   isTimetablePhotoItem,
+  saveUploadedFilesToGallery,
   stripTimetableTag,
 } = await import('@/lib/drive-gallery');
 const {
@@ -402,7 +409,7 @@ describe('computeOfficerPermissions (src/lib/officer-roles.ts)', () => {
     assert.equal(teacher.canManageTimetablePhoto, true);
   });
 
-  it('restricts Timetable photo management strictly to Ban cán sự (officers/editor) & GVCN', () => {
+  it('allows ALL authenticated class members to upload Timetable photos while keeping officer-only permissions gated', () => {
     const allowedCases = [
       {
         label: 'GVCN',
@@ -448,28 +455,57 @@ describe('computeOfficerPermissions (src/lib/officer-roles.ts)', () => {
           currentStudent: { id: 'stu-4', positions: ['Thủ quỹ lớp'], group: 'Tổ 4' },
         },
       },
+      {
+        label: 'Regular student',
+        params: {
+          isTeacher: false,
+          isSubjectTeacher: false,
+          memberRole: 'student',
+          currentStudent: { id: 'stu-9', positions: [], position: null, group: 'Tổ 1' },
+        },
+      },
+      {
+        label: 'Subject teacher (GV Bộ môn)',
+        params: {
+          isTeacher: false,
+          isSubjectTeacher: true,
+          memberRole: 'subject_teacher',
+          currentStudent: null,
+        },
+      },
     ];
 
     for (const c of allowedCases) {
       const perms = computeOfficerPermissions(c.params);
-      assert.equal(perms.canManageTimetablePhoto, true, `${c.label} must be allowed to upload/manage timetable photo`);
+      assert.equal(
+        perms.canManageTimetablePhoto,
+        true,
+        `${c.label} must be allowed to upload/update timetable photo`,
+      );
     }
 
+    // Regular students keep officer-only capabilities strictly locked
     const regularStudent = computeOfficerPermissions({
       isTeacher: false,
       isSubjectTeacher: false,
       memberRole: 'student',
       currentStudent: { id: 'stu-9', positions: [], position: null, group: 'Tổ 1' },
     });
-    assert.equal(regularStudent.canManageTimetablePhoto, false);
+    assert.equal(regularStudent.canManageTimetablePhoto, true);
+    assert.equal(regularStudent.canPostAnnouncements, false);
+    assert.equal(regularStudent.canRecordStudy, false);
+    assert.equal(regularStudent.canManageDuty, false);
+    assert.equal(regularStudent.canRecordViolation, false);
+    assert.equal(regularStudent.canAssignPositions, false);
 
-    const subjectTeacher = computeOfficerPermissions({
+    // Unauthenticated / empty role stays blocked
+    const unauthenticated = computeOfficerPermissions({
       isTeacher: false,
-      isSubjectTeacher: true,
-      memberRole: 'subject_teacher',
+      isSubjectTeacher: false,
+      memberRole: '',
       currentStudent: null,
     });
-    assert.equal(subjectTeacher.canManageTimetablePhoto, false);
+    assert.equal(unauthenticated.canManageTimetablePhoto, false);
 
     assert.equal(formatUploaderRoleLabel('editor', 'Lớp trưởng'), 'Ban cán sự · Lớp trưởng');
     assert.equal(formatUploaderRoleLabel('editor', null), 'Ban cán sự');
@@ -2012,5 +2048,424 @@ describe('Shield v3 FORTRESS (12-Layer Active Defense & Device Quarantine)', () 
         );
       }
     }
+  });
+});
+
+/* ---------- 14. Drive-First Photo Deletion & Open Timetable End-to-End Parity ---------- */
+
+describe('Drive-First Photo Deletion & Open Timetable (drive.ts, drive-gallery.ts, UI & Backend)', () => {
+  it('extracts Google Drive file IDs from URLs and validates deleteFileFromDrive responses strictly', async () => {
+    assert.equal(
+      extractDriveFileIdFromUrl('https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWx/view?usp=sharing'),
+      '1AbCdEfGhIjKlMnOpQrStUvWx',
+    );
+    assert.equal(
+      extractDriveFileIdFromUrl('https://lh3.googleusercontent.com/d/1XyZ9876543210AbCdEfGhIj=w800'),
+      '1XyZ9876543210AbCdEfGhIj',
+    );
+    assert.equal(
+      extractDriveFileIdFromUrl('https://drive.google.com/uc?export=download&id=1DownloadFileId1234567890'),
+      '1DownloadFileId1234567890',
+    );
+    assert.equal(
+      extractDriveFileIdFromUrl('1RawGoogleDriveId1234567890'),
+      '1RawGoogleDriveId1234567890',
+    );
+
+    // 1. Auto-extracts fileId from fileUrl, forwards photoId + category, and handles full Drive + DB wipe
+    let sentPayload = null;
+    const okRes = await deleteFileFromDrive(
+      {
+        photoId: '550e8400-e29b-41d4-a716-446655440000',
+        fileUrl: 'https://lh3.googleusercontent.com/d/1TimetableDriveId123456789=w1600',
+        fileName: 'tkb-tuan-12.jpg',
+        category: 'timetable',
+      },
+      {
+        isServerSecurityEnabled: () => true,
+        isSupabaseConfigured: true,
+        retryDelayMs: 0,
+        callDriveProxy: async (input) => {
+          sentPayload = input.payload;
+          return {
+            ok: true,
+            status: 200,
+            networkError: false,
+            data: {
+              ok: true,
+              status: 'success',
+              deleted: true,
+              driveDeleted: true,
+              permanentlyDeleted: true,
+              trashedDrive: true,
+              alreadyGone: false,
+              dbDeleted: true,
+              dbDeletedCount: 1,
+              removedSheetRows: 1,
+              fileId: '1TimetableDriveId123456789',
+            },
+          };
+        },
+      },
+    );
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.permanentlyDeleted, true);
+    assert.equal(okRes.driveDeleted, true);
+    assert.equal(okRes.dbDeleted, true);
+    assert.equal(okRes.removedSheetRows, 1);
+    assert.equal(sentPayload?.fileId, '1TimetableDriveId123456789');
+    assert.equal(sentPayload?.photoId, '550e8400-e29b-41d4-a716-446655440000');
+    assert.equal(sentPayload?.category, 'timetable');
+
+    // 2. Handles `alreadyGone: true` cleanly (including DB-only cleanup where driveDeleted=false)
+    const goneRes = await deleteFileFromDrive(
+      { fileId: '1AlreadyGoneDriveId1234567' },
+      {
+        isServerSecurityEnabled: () => true,
+        isSupabaseConfigured: true,
+        retryDelayMs: 0,
+        callDriveProxy: async () => ({
+          ok: true,
+          status: 200,
+          networkError: false,
+          data: {
+            ok: true,
+            status: 'success',
+            deleted: true,
+            driveDeleted: false,
+            alreadyGone: true,
+            dbDeleted: true,
+            removedSheetRows: 0,
+          },
+        }),
+      },
+    );
+    assert.equal(goneRes.ok, true);
+    assert.equal(goneRes.alreadyGone, true);
+    assert.equal(goneRes.dbDeleted, true);
+
+    // 3. Rejects Drive delete failure (HTTP 502 drive_delete_failed / ok:false) with clear error
+    const failRes = await deleteFileFromDrive(
+      { fileId: '1LockedDriveFileId12345678' },
+      {
+        isServerSecurityEnabled: () => true,
+        isSupabaseConfigured: true,
+        retryDelayMs: 0,
+        callDriveProxy: async () => ({
+          ok: false,
+          status: 502,
+          networkError: false,
+          data: {
+            ok: false,
+            status: 'error',
+            driveDeleted: false,
+            error: 'drive_delete_failed',
+            message: 'Không thể xoá tệp khỏi Google Drive K8T4_app.',
+          },
+        }),
+      },
+    );
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.driveDeleted, false);
+    assert.match(failRes.error ?? '', /Google Drive/);
+
+    // 4. Rejects 403 delete_not_permitted cleanly with Vietnamese error
+    const deniedRes = await deleteFileFromDrive(
+      { fileId: '1OtherOwnerFileId123456789' },
+      {
+        isServerSecurityEnabled: () => true,
+        isSupabaseConfigured: true,
+        retryDelayMs: 0,
+        callDriveProxy: async () => ({
+          ok: false,
+          status: 403,
+          networkError: false,
+          data: {
+            ok: false,
+            status: 'error',
+            error: 'delete_not_permitted',
+          },
+        }),
+      },
+    );
+    assert.equal(deniedRes.ok, false);
+    assert.match(deniedRes.error ?? '', /không có quyền/i);
+  });
+
+  it('executes Drive delete strictly BEFORE Supabase DB cleanup, aborts on Drive failure, and revokes blob URLs on success', async () => {
+    memoryStorage.clear();
+    revokedUrls.length = 0;
+
+    // Seed two real cached items (non-localOnly cloud items simulated via cache write)
+    const tkbId = '1DriveFirstTkbFileId123456';
+    const failId = '1DriveFailFileId1234567890';
+    await saveUploadedFilesToGallery(
+      [
+        {
+          id: tkbId,
+          name: 'tkb.jpg',
+          url: `https://drive.google.com/file/d/${tkbId}/view`,
+          thumbnailUrl: `https://lh3.googleusercontent.com/d/${tkbId}=w800`,
+          downloadUrl: `https://drive.google.com/uc?export=download&id=${tkbId}`,
+          mimeType: 'image/jpeg',
+          sizeBytes: 12345,
+          kind: 'photo',
+          folderId: '1mjTLnW1ztWKD2PvKJ0aW8uowiLD5eR_D',
+          folderName: 'K8T4_app',
+          createdAt: '2026-12-07T08:00:00.000Z',
+        },
+        {
+          id: failId,
+          name: 'keep-me.jpg',
+          url: `https://drive.google.com/file/d/${failId}/view`,
+          thumbnailUrl: `https://lh3.googleusercontent.com/d/${failId}=w800`,
+          downloadUrl: `https://drive.google.com/uc?export=download&id=${failId}`,
+          mimeType: 'image/jpeg',
+          sizeBytes: 54321,
+          kind: 'photo',
+          folderId: '1mjTLnW1ztWKD2PvKJ0aW8uowiLD5eR_D',
+          folderName: 'K8T4_app',
+          createdAt: '2026-12-07T08:05:00.000Z',
+        },
+      ],
+      {
+        uploaderUid: 'uid-stu-1',
+        uploaderName: 'Nguyễn An',
+        uploaderRole: 'student',
+        caption: `${TIMETABLE_PHOTO_TAG} Thời khóa biểu lớp 10T4`,
+        category: 'class_photo',
+      },
+    );
+    cacheLocalPreviewUri(tkbId, 'blob:https://app/tkb-preview');
+
+    // A. When Drive delete fails -> DB delete is NEVER called and cached item remains intact!
+    const failOrder = [];
+    const failed = await deleteDriveFileEverywhere(
+      {
+        id: '101',
+        driveFileId: failId,
+        fileUrl: `https://drive.google.com/file/d/${failId}/view`,
+        fileName: 'keep-me.jpg',
+        localOnly: false,
+      },
+      {
+        isSupabaseConfigured: true,
+        deleteFileFromDrive: async () => {
+          failOrder.push('drive');
+          return {
+            ok: false,
+            trashedDrive: false,
+            driveDeleted: false,
+            removedSheetRows: 0,
+            error: 'Drive từ chối xoá tệp.',
+          };
+        },
+        deleteSupabaseRows: async () => {
+          failOrder.push('db');
+          return { ok: true };
+        },
+      },
+    );
+    assert.equal(failed.ok, false);
+    assert.deepEqual(failOrder, ['drive'], 'DB delete must NEVER run when Drive delete fails');
+    assert.match(failed.error ?? '', /Drive từ chối/);
+    const afterFail = await getCachedDriveMediaItems();
+    assert.equal(
+      afterFail.some((x) => x.driveFileId === failId),
+      true,
+      'Failed Drive delete must NOT silently hide the photo from local cache',
+    );
+
+    // B. When Drive delete succeeds with dbDeleted=false -> calls Drive FIRST, then DB fallback, removes cache & revokes blob!
+    const okOrder = [];
+    let capturedDriveParams = null;
+    const succeeded = await deleteDriveFileEverywhere(
+      {
+        id: '202',
+        driveFileId: tkbId,
+        fileUrl: `https://drive.google.com/file/d/${tkbId}/view`,
+        fileName: 'tkb.jpg',
+        caption: `${TIMETABLE_PHOTO_TAG} Thời khóa biểu lớp 10T4`,
+        localOnly: false,
+      },
+      {
+        isSupabaseConfigured: true,
+        deleteFileFromDrive: async (p) => {
+          okOrder.push('drive');
+          capturedDriveParams = p;
+          return {
+            ok: true,
+            trashedDrive: true,
+            driveDeleted: true,
+            permanentlyDeleted: true,
+            dbDeleted: false,
+            removedSheetRows: 1,
+          };
+        },
+        deleteSupabaseRows: async () => {
+          okOrder.push('db');
+          return { ok: true };
+        },
+      },
+    );
+    assert.equal(succeeded.ok, true);
+    assert.equal(succeeded.permanentlyDeleted, true);
+    assert.equal(succeeded.dbDeleted, true);
+    assert.deepEqual(okOrder, ['drive', 'db'], 'Drive delete must strictly precede Supabase DB delete');
+    assert.equal(capturedDriveParams?.category, 'timetable');
+    assert.equal(capturedDriveParams?.photoId, '202');
+    assert.equal(getLocalPreviewUri(tkbId), null);
+    assert.ok(revokedUrls.includes('blob:https://app/tkb-preview'));
+    const afterOk = await getCachedDriveMediaItems();
+    assert.equal(afterOk.some((x) => x.driveFileId === tkbId), false);
+
+    // C. When drive-proxy already deleted DB atomically (dbDeleted=true) -> client skips redundant DB delete
+    const atomicOrder = [];
+    const atomicRes = await deleteDriveFileEverywhere(
+      {
+        id: '303',
+        driveFileId: failId,
+        fileUrl: `https://drive.google.com/file/d/${failId}/view`,
+        fileName: 'keep-me.jpg',
+        localOnly: false,
+      },
+      {
+        isSupabaseConfigured: true,
+        deleteFileFromDrive: async () => {
+          atomicOrder.push('drive');
+          return {
+            ok: true,
+            trashedDrive: true,
+            driveDeleted: true,
+            alreadyGone: true,
+            dbDeleted: true,
+            removedSheetRows: 0,
+          };
+        },
+        deleteSupabaseRows: async () => {
+          atomicOrder.push('db');
+          return { ok: true };
+        },
+      },
+    );
+    assert.equal(atomicRes.ok, true);
+    assert.equal(atomicRes.alreadyGone, true);
+    assert.equal(atomicRes.dbDeleted, true);
+    assert.deepEqual(atomicOrder, ['drive'], 'Must skip redundant client DB delete when proxy reports dbDeleted=true');
+    const afterAtomic = await getCachedDriveMediaItems();
+    assert.equal(afterAtomic.some((x) => x.driveFileId === failId), false);
+  });
+
+  it('verifies end-to-end Drive purge & open Timetable parity across UI, drive-proxy, Apps Script, and SQL RLS', () => {
+    // 0. Strict `canDeleteDriveMediaItem` RBAC — NEVER falls back to display-name matching for regular students
+    assert.equal(
+      canDeleteDriveMediaItem(
+        { pending: false, uploaderUid: null, driveFileId: '1LegacyNoUidFileId12345', localOnly: false },
+        { isTeacher: false, isOfficer: false, memberRole: 'student', authUserId: 'uid-stu-1' },
+      ),
+      false,
+      'Regular student must NOT see Delete on legacy uploader_uid=null photo',
+    );
+    assert.equal(
+      canDeleteDriveMediaItem(
+        { pending: false, uploaderUid: 'uid-stu-other', driveFileId: '1OtherStudentFileId1234', localOnly: false },
+        { isTeacher: false, isOfficer: false, memberRole: 'student', authUserId: 'uid-stu-1' },
+      ),
+      false,
+    );
+    assert.equal(
+      canDeleteDriveMediaItem(
+        { pending: false, uploaderUid: 'uid-stu-1', driveFileId: '1OwnPhotoFileId12345678', localOnly: false },
+        { isTeacher: false, isOfficer: false, memberRole: 'student', authUserId: 'uid-stu-1' },
+      ),
+      true,
+    );
+    assert.equal(
+      canDeleteDriveMediaItem(
+        { pending: false, uploaderUid: null, driveFileId: '1LegacyNoUidFileId12345', localOnly: false },
+        { isTeacher: false, isOfficer: true, memberRole: 'student', authUserId: 'uid-officer-1' },
+      ),
+      true,
+      'Ban cán sự officer must be able to moderate legacy photos',
+    );
+    assert.equal(
+      canDeleteDriveMediaItem(
+        { pending: false, uploaderUid: null, driveFileId: '', localOnly: true },
+        { isTeacher: false, isOfficer: false, memberRole: 'student', authUserId: 'uid-stu-1' },
+      ),
+      true,
+    );
+    assert.equal(
+      canDeleteDriveMediaItem(
+        { pending: true, uploaderUid: 'uid-stu-1', driveFileId: '1OwnPhotoFileId12345678', localOnly: false },
+        { isTeacher: true, isOfficer: false, memberRole: 'teacher', authUserId: 'uid-gvcn' },
+      ),
+      false,
+    );
+
+    const gallerySrc = fs.readFileSync(path.join(SRC_DIR, 'app', 'gallery.tsx'), 'utf8');
+    const stripSrc = fs.readFileSync(
+      path.join(SRC_DIR, 'components', 'live-recent-photos-strip.tsx'),
+      'utf8',
+    );
+    const driveGallerySrc = fs.readFileSync(
+      path.join(SRC_DIR, 'lib', 'drive-gallery.ts'),
+      'utf8',
+    );
+    const proxySrc = fs.readFileSync(
+      path.join(ROOT_DIR, 'supabase', 'functions', 'drive-proxy', 'index.ts'),
+      'utf8',
+    );
+    const gasSrc = fs.readFileSync(
+      path.join(ROOT_DIR, 'scripts', 'google-apps-script-k8t4-drive.gs'),
+      'utf8',
+    );
+    const sqlPath = path.join(
+      ROOT_DIR,
+      'supabase',
+      'migrations',
+      '20261207_photo_delete_and_open_timetable.sql',
+    );
+    assert.ok(fs.existsSync(sqlPath), '20261207_photo_delete_and_open_timetable.sql must exist');
+    const sql = fs.readFileSync(sqlPath, 'utf8');
+
+    // 1. UI uses cross-platform ConfirmActionButton (no broken Web Alert.alert), checks !res.ok, opens TKB upload,
+    //    prunes local TKB duplicates from /gallery too, and uses strict UID-based delete visibility + schema v2 legacy11
+    assert.match(driveGallerySrc, /class10t4:drive-gallery-schema:v2/);
+    assert.match(driveGallerySrc, /LEGACY11_SELECT_COLUMNS[\s\S]*uploader_uid/);
+    assert.match(gallerySrc, /ConfirmActionButton/);
+    assert.equal(/Alert\.alert/.test(gallerySrc), false);
+    assert.match(gallerySrc, /if\s*\(\s*!res\.ok\s*\)/);
+    assert.match(gallerySrc, /pruneOlderTimetableItemsLocally/);
+    assert.match(gallerySrc, /canDeleteDriveMediaItem/);
+    assert.equal(/uploaderName\.trim\(\)\.toLowerCase\(\)\s*===/.test(gallerySrc), false);
+    assert.match(stripSrc, /ConfirmActionButton/);
+    assert.equal(/Alert\.alert/.test(stripSrc), false);
+    assert.match(stripSrc, /if\s*\(\s*!res\.ok\s*\)/);
+    assert.equal(/Chỉ Ban cán sự & GVCN được đăng/.test(stripSrc), false);
+    assert.match(stripSrc, /pruneOlderTimetableItemsLocally/);
+    assert.match(stripSrc, /canDeleteDriveMediaItem/);
+    assert.equal(/uploaderName\.trim\(\)\.toLowerCase\(\)\s*===/.test(stripSrc), false);
+
+    // 2. drive-proxy: open timetable upload + Drive-first atomic DB delete + zero false-positive bans on missing rows
+    assert.equal(/forbidden_timetable_upload/.test(proxySrc), false);
+    assert.match(proxySrc, /deleteClassPhotoRows/);
+    assert.match(proxySrc, /cleanupOlderTimetableRows/);
+    assert.match(proxySrc, /photo_not_found/);
+    assert.match(proxySrc, /delete_not_permitted/);
+    assert.match(proxySrc, /drive_file_owners/);
+
+    // 3. Apps Script: open timetable roles + permanent/trash/shared-folder purge + truthful failure reporting
+    assert.match(gasSrc, /function\s+isAuthorizedTimetableRole[\s\S]*?'student'/);
+    assert.match(gasSrc, /function\s+purgeDriveFileCleanly/);
+    assert.match(gasSrc, /removeFile/);
+    assert.match(gasSrc, /alreadyGone/);
+    assert.match(gasSrc, /drive_delete_failed/);
+
+    // 4. SQL migration: private.drive_file_owners + open timetable insert + aligned owner/officer/teacher delete
+    assert.match(sql, /create table if not exists private\.drive_file_owners/i);
+    assert.match(sql, /create policy "class_photos member insert"/i);
+    assert.match(sql, /create policy "class_photos owner or teacher delete"/i);
+    assert.match(sql, /app_is_class_officer\(\)/i);
   });
 });

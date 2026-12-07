@@ -354,7 +354,7 @@ export type ClassStore = BaseActions & {
   subjectName: string | null;
   /** True when user can post & manage announcements (GVCN, GV Bộ môn, Ban cán sự). */
   canPostAnnouncements: boolean;
-  /** True when user can upload or replace the class Timetable photo (Ban cán sự & GVCN). */
+  /** True when any authenticated class member can upload or update the class Timetable photo. */
   canManageTimetablePhoto: boolean;
   /** Full role-based officer permissions derived from GVCN-assigned `currentStudent.position`. */
   officerPermissions: OfficerPermissions;
@@ -2400,14 +2400,19 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         target.driveFileId?.trim() || extractDriveFileIdFromUrl(target.fileUrl) || null;
       const actorRole =
         target.actorRole ??
-        (isTeacher ? 'teacher' : canManageTimetablePhoto ? 'editor' : memberRole);
-      if (driveFileId) {
+        (isTeacher
+          ? 'teacher'
+          : officerPermissions.isOfficer || memberRole === 'editor'
+            ? 'editor'
+            : memberRole);
+      const res = await deleteDriveFileEverywhere({ ...target, driveFileId, actorRole });
+      if (res.ok && driveFileId) {
         actions.purgeDriveFileReferences(driveFileId);
         flushCloud('delete-drive-file');
       }
-      return deleteDriveFileEverywhere({ ...target, driveFileId, actorRole });
+      return res;
     },
-    [actions, canManageTimetablePhoto, flushCloud, isTeacher, memberRole],
+    [actions, flushCloud, isTeacher, memberRole, officerPermissions.isOfficer],
   );
 
   const removeStudent = useCallback(

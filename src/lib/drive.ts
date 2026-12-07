@@ -309,15 +309,95 @@ export function getFileVisualMeta(fileName: string, mimeType?: string | null): {
 }
 
 const DRIVE_UPLOAD_MAX_ATTEMPTS = 2;
+const DRIVE_DELETE_MAX_ATTEMPTS = 2;
 const DRIVE_RETRY_BACKOFF_MS = 800;
 
 export type DeleteDriveFileResult = {
   ok: boolean;
   trashedDrive: boolean;
+  driveDeleted?: boolean;
+  permanentlyDeleted?: boolean;
+  removedFromFolder?: boolean;
+  alreadyGone?: boolean;
+  dbDeleted?: boolean;
+  dbDeletedCount?: number;
   removedSheetRows: number;
+  status?: number;
+  code?: string;
   skipped?: boolean;
   error?: string;
 };
+
+export type DeleteDriveFileParams = {
+  photoId?: string | number | null;
+  fileId?: string | null;
+  fileUrl?: string | null;
+  fileName?: string | null;
+  category?: string | null;
+  actorRole?: DriveUploaderRole | null;
+};
+
+export type DeleteDriveProxyResponseData = {
+  ok?: boolean;
+  status?: string;
+  deleted?: boolean;
+  driveDeleted?: boolean;
+  alreadyGone?: boolean;
+  permanentlyDeleted?: boolean;
+  trashed?: boolean;
+  trashedDrive?: boolean;
+  removedFromFolder?: boolean;
+  dbDeleted?: boolean;
+  dbDeletedCount?: number;
+  removedSheetRows?: number;
+  fileId?: string;
+  message?: string;
+  error?: string;
+};
+
+export type DeleteDriveFileDeps = {
+  isServerSecurityEnabled?: () => boolean;
+  isSupabaseConfigured?: boolean;
+  callDriveProxy?: (input: {
+    action: 'delete';
+    payload: Record<string, unknown>;
+  }) => Promise<{
+    ok: boolean;
+    status: number;
+    networkError: boolean;
+    data: DeleteDriveProxyResponseData | null;
+    error?: string;
+  }>;
+  retryDelayMs?: number;
+};
+
+function isRetryableDeleteStatus(status: number, errorCode?: string): boolean {
+  if (errorCode === 'drive_delete_failed') return false;
+  return status === 408 || status === 429 || status === 503 || status === 504;
+}
+
+function formatDeleteDriveErrorMessage(
+  status: number,
+  code?: string,
+  serverMessage?: string,
+  proxyError?: string,
+): string {
+  const cleanMsg = serverMessage?.trim();
+  if (cleanMsg) return cleanMsg;
+  if (code === 'delete_not_permitted') {
+    return 'Bạn không có quyền xoá ảnh này (chỉ người đăng, Ban cán sự hoặc GVCN mới được xoá).';
+  }
+  if (code === 'forbidden_delete') {
+    return 'Hành vi xoá ảnh bị từ chối vì không đúng quyền sở hữu.';
+  }
+  if (code === 'photo_not_found' || status === 404) {
+    return 'Không tìm thấy ảnh này trên máy chủ (có thể đã được xoá trước đó).';
+  }
+  if (code === 'drive_delete_failed') {
+    return 'Không thể xoá tệp khỏi Google Drive lúc này. Vui lòng thử lại sau.';
+  }
+  return proxyError?.trim() || 'Không thể xoá tệp khỏi Google Drive qua cổng bảo mật.';
+}
 
 function isTransientStatus(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
@@ -421,65 +501,171 @@ export async function uploadFileToDrive(params: UploadToDriveParams): Promise<Up
 
 /**
  * Request Drive deletion strictly through the authenticated Supabase Edge Function
- * `drive-proxy` (server verifies owner / GVCN / officer RBAC and signs the upstream
- * Apps Script request with HMAC-SHA256).
+ * `drive-proxy` (server verifies owner / GVCN / officer RBAC, signs the upstream
+ * Apps Script request with HMAC-SHA256, purges Google Drive + Sheets, and atomically
+ * cleans up `public.class_photos`).
+ *
+ * IMPORTANT: Callers MUST invoke this BEFORE any client-side `class_photos` delete so
+ * `drive-proxy` can verify `class_photos.uploader_uid` accurately!
  */
-export async function deleteFileFromDrive(params: {
-  fileId?: string | null;
-  fileUrl?: string | null;
-  fileName?: string | null;
-  actorRole?: DriveUploaderRole | null;
-}): Promise<DeleteDriveFileResult> {
-  const resolvedFileId = params.fileId?.trim() || extractDriveFileIdFromUrl(params.fileUrl);
+export async function deleteFileFromDrive(
+  params: DeleteDriveFileParams,
+  deps?: DeleteDriveFileDeps,
+): Promise<DeleteDriveFileResult> {
+  const resolvedFileId = params.fileId?.trim() || extractDriveFileIdFromUrl(params.fileUrl) || '';
+  const resolvedPhotoId =
+    params.photoId !== undefined && params.photoId !== null ? String(params.photoId).trim() : '';
+  const resolvedCategory = params.category?.trim().toLowerCase() ?? '';
 
-  if (!isServerSecurityEnabled() || !isSupabaseConfigured || !resolvedFileId) {
+  if (!resolvedFileId) {
     return {
       ok: false,
       trashedDrive: false,
+      driveDeleted: false,
       removedSheetRows: 0,
       skipped: true,
+      code: 'missing_file_id',
+      error: 'Không xác định được mã tệp Google Drive (fileId) để xoá.',
     };
   }
 
-  const proxyRes = await callDriveProxyRemote<{
-    ok?: boolean;
-    status?: string;
-    trashedDrive?: boolean;
-    removedSheetRows?: number;
-    message?: string;
-    error?: string;
-  }>({
-    action: 'delete',
-    payload: {
-      fileId: resolvedFileId,
-      fileUrl: params.fileUrl?.trim() ?? '',
-      fileName: params.fileName?.trim() ?? '',
-      folderId: DRIVE_CONFIG.folderId,
-      folderName: DRIVE_CONFIG.folderName,
-    },
-  });
+  const securityOn = deps?.isServerSecurityEnabled
+    ? deps.isServerSecurityEnabled()
+    : isServerSecurityEnabled();
+  const supaReady = deps?.isSupabaseConfigured ?? isSupabaseConfigured;
 
-  const payload = proxyRes.data;
-  const ok =
-    proxyRes.ok &&
-    (payload?.ok === true || payload?.status === 'deleted' || payload?.status === 'success');
-  const trashedDrive = Boolean(payload?.trashedDrive);
-  const removedSheetRows =
-    typeof payload?.removedSheetRows === 'number' && Number.isFinite(payload.removedSheetRows)
-      ? Math.max(0, Math.round(payload.removedSheetRows))
-      : 0;
+  if (!securityOn || !supaReady) {
+    return {
+      ok: false,
+      trashedDrive: false,
+      driveDeleted: false,
+      removedSheetRows: 0,
+      skipped: true,
+      code: 'server_security_disabled',
+      error:
+        'Xoá tệp trên Google Drive yêu cầu bật chế độ bảo mật máy chủ (EXPO_PUBLIC_SERVER_SECURITY_MODE=1) và cấu hình Supabase `drive-proxy`.',
+    };
+  }
 
-  return {
-    ok,
-    trashedDrive,
-    removedSheetRows,
-    error: ok
-      ? undefined
-      : payload?.message ||
-        payload?.error ||
-        proxyRes.error ||
-        'Không thể xoá tệp qua cổng bảo mật Google Drive.',
+  const proxyPayload: Record<string, unknown> = {
+    fileId: resolvedFileId,
+    fileUrl: params.fileUrl?.trim() ?? '',
+    fileName: params.fileName?.trim() ?? '',
+    folderId: DRIVE_CONFIG.folderId,
+    folderName: DRIVE_CONFIG.folderName,
   };
+  if (resolvedPhotoId) {
+    proxyPayload.photoId = resolvedPhotoId;
+  }
+  if (resolvedCategory) {
+    proxyPayload.category = resolvedCategory;
+  }
+
+  const invokeProxy =
+    deps?.callDriveProxy ??
+    ((input: { action: 'delete'; payload: Record<string, unknown> }) =>
+      callDriveProxyRemote<DeleteDriveProxyResponseData>(input));
+
+  let lastResult: DeleteDriveFileResult | null = null;
+
+  for (let attempt = 1; attempt <= DRIVE_DELETE_MAX_ATTEMPTS; attempt += 1) {
+    const proxyRes = await invokeProxy({
+      action: 'delete',
+      payload: proxyPayload,
+    });
+
+    const payload = proxyRes.data;
+    const errorCode = typeof payload?.error === 'string' ? payload.error.trim() : undefined;
+
+    if (
+      (proxyRes.networkError || isRetryableDeleteStatus(proxyRes.status, errorCode)) &&
+      attempt < DRIVE_DELETE_MAX_ATTEMPTS
+    ) {
+      const waitMs =
+        deps?.retryDelayMs ??
+        computeJitteredBackoffMs(attempt - 1, { baseMs: DRIVE_RETRY_BACKOFF_MS, maxMs: 5_000 });
+      if (waitMs > 0) {
+        await sleepMs(waitMs);
+      }
+      continue;
+    }
+
+    const statusText = typeof payload?.status === 'string' ? payload.status.trim().toLowerCase() : '';
+    const hasErrorFlag = payload?.ok === false || statusText === 'error';
+    const alreadyGone = Boolean(payload?.alreadyGone || statusText === 'already_deleted');
+    const permanentlyDeleted = Boolean(payload?.permanentlyDeleted);
+    const removedFromFolder = Boolean(payload?.removedFromFolder);
+    const trashedDrive = Boolean(
+      payload?.trashedDrive ||
+        payload?.trashed ||
+        permanentlyDeleted ||
+        removedFromFolder ||
+        alreadyGone,
+    );
+    const driveDeleted =
+      payload?.driveDeleted === false
+        ? false
+        : Boolean(
+            payload?.driveDeleted ||
+              payload?.deleted ||
+              trashedDrive ||
+              permanentlyDeleted ||
+              removedFromFolder ||
+              alreadyGone,
+          );
+    const dbDeleted = Boolean(payload?.dbDeleted);
+    const dbDeletedCount =
+      typeof payload?.dbDeletedCount === 'number' && Number.isFinite(payload.dbDeletedCount)
+        ? Math.max(0, Math.round(payload.dbDeletedCount))
+        : 0;
+    const removedSheetRows =
+      typeof payload?.removedSheetRows === 'number' && Number.isFinite(payload.removedSheetRows)
+        ? Math.max(0, Math.round(payload.removedSheetRows))
+        : 0;
+
+    const statusAccepted =
+      payload?.ok === true ||
+      payload?.deleted === true ||
+      statusText === 'deleted' ||
+      statusText === 'success' ||
+      statusText === 'already_deleted';
+
+    const confirmedPurge = driveDeleted || alreadyGone;
+    const ok = proxyRes.ok && !hasErrorFlag && statusAccepted && confirmedPurge;
+
+    lastResult = {
+      ok,
+      trashedDrive: ok ? trashedDrive : false,
+      driveDeleted: ok ? driveDeleted : false,
+      permanentlyDeleted: ok ? permanentlyDeleted : false,
+      removedFromFolder: ok ? removedFromFolder : false,
+      alreadyGone: ok ? alreadyGone : false,
+      dbDeleted: ok ? dbDeleted : false,
+      dbDeletedCount: ok ? dbDeletedCount : 0,
+      removedSheetRows,
+      status: proxyRes.status,
+      code: ok ? undefined : errorCode,
+      error: ok
+        ? undefined
+        : formatDeleteDriveErrorMessage(
+            proxyRes.status,
+            errorCode,
+            payload?.message,
+            proxyRes.error,
+          ),
+    };
+    return lastResult;
+  }
+
+  return (
+    lastResult ?? {
+      ok: false,
+      trashedDrive: false,
+      driveDeleted: false,
+      removedSheetRows: 0,
+      error: 'Không thể xoá tệp khỏi Google Drive qua cổng bảo mật.',
+    }
+  );
 }
 
 /** Upload UTF-8 text (e.g. JSON class backup) straight into Google Drive folder `K8T4_app`. */

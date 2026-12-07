@@ -95,7 +95,7 @@ export type OfficerPermissions = {
   canRecordViolationForStudent: (target: { id: string; group?: string | null } | null | undefined) => boolean;
   canManageTasksAndEvents: boolean;
   canPostAnnouncements: boolean;
-  /** True for GVCN & Ban cán sự (`isOfficer` / `editor`) who may upload or replace the class Timetable photo. */
+  /** True for any authenticated class member (student, Ban cán sự, GVBM, GVCN) who may upload or update the class Timetable photo. */
   canManageTimetablePhoto: boolean;
 };
 
@@ -840,12 +840,18 @@ export function computeOfficerPermissions(params: {
       hasFullCoordination,
   );
 
-  const canManageTimetablePhoto = Boolean(
+  const normalizedMemberRole = (params.memberRole ?? '').trim().toLowerCase();
+  const isAuthenticatedClassMember =
     params.isTeacher ||
-      params.memberRole === 'editor' ||
-      isOfficer ||
-      hasFullCoordination,
-  );
+    params.isSubjectTeacher ||
+    isOfficer ||
+    Boolean(params.currentStudent) ||
+    normalizedMemberRole === 'teacher' ||
+    normalizedMemberRole === 'subject_teacher' ||
+    normalizedMemberRole === 'editor' ||
+    normalizedMemberRole === 'student';
+
+  const canManageTimetablePhoto = Boolean(isAuthenticatedClassMember);
 
   return {
     officerRoles,

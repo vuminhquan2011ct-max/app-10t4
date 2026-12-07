@@ -28,6 +28,8 @@ import {
   getLocalPreviewUri,
   parseUploaderMetadata,
   revokeLocalPreviewUri,
+  type DeleteDriveFileParams,
+  type DeleteDriveFileResult,
   type DriveMediaKind,
   type DriveUploaderRole,
   type UploadedDriveFile,
@@ -53,16 +55,18 @@ import { createDebouncedStorageWriter } from '@/store/persist';
 
 const CACHE_KEY = 'class10t4:drive-gallery:v2';
 const META_MAP_KEY = 'class10t4:drive-file-meta:v1';
-const SCHEMA_MODE_KEY = 'class10t4:drive-gallery-schema:v1';
+const SCHEMA_MODE_KEY = 'class10t4:drive-gallery-schema:v2';
 
-/** Exact 10 columns of the live `public.class_photos` table (no wildcard `select('*')`). */
+/** Exact 10 columns of the legacy `public.class_photos` table (no wildcard `select('*')`). */
 const LEGACY10_SELECT_COLUMNS =
   'id, uploader_name, caption, drive_file_id, image_url, file_name, mime_type, item_type, drive_url, created_at';
-/** Extended 15-column projection when optional metadata columns exist in `public.class_photos`. */
+/** 11-column projection preserving `uploader_uid` on `20261127` DBs without extended metadata columns. */
+const LEGACY11_SELECT_COLUMNS = `${LEGACY10_SELECT_COLUMNS}, uploader_uid`;
+/** Extended 16-column projection when optional metadata columns exist in `public.class_photos`. */
 const EXTENDED_SELECT_COLUMNS =
-  `${LEGACY10_SELECT_COLUMNS}, uploader_role, uploader_subject, file_size, category, drive_folder_name`;
+  `${LEGACY11_SELECT_COLUMNS}, uploader_role, uploader_subject, file_size, category, drive_folder_name`;
 
-type ClassPhotosSchemaMode = 'extended' | 'legacy10';
+type ClassPhotosSchemaMode = 'extended' | 'legacy11' | 'legacy10';
 
 export type DriveMediaCategory = 'class_photo' | 'lecture' | 'homework' | 'media' | 'other';
 
@@ -139,6 +143,7 @@ export const DRIVE_MEDIA_CATEGORIES: Record<
 
 export interface DriveMediaItem {
   id: string;
+  uploaderUid?: string | null;
   uploaderName: string;
   uploaderRole: DriveUploaderRole;
   uploaderSubject: string | null;
@@ -165,6 +170,7 @@ export interface DriveMediaItem {
 
 type RawSupabaseRow = {
   id?: string | number;
+  uploader_uid?: string | null;
   uploader_name?: string | null;
   uploader_role?: string | null;
   uploader_subject?: string | null;
@@ -240,6 +246,36 @@ export function isSessionUploadedDriveFile(driveFileId?: string | null): boolean
   return sessionUploadedDriveIds.has(clean);
 }
 
+/**
+ * Single source of truth for UI Delete visibility aligned strictly with `drive-proxy`
+ * and `public.class_photos` RLS (`teacher`, Ban cán sự/`editor`, verified `uploaderUid`
+ * owner, current-session uploader, or unsynced local-only item without Drive ID).
+ *
+ * NEVER falls back to matching `uploaderName` display text for non-moderators — doing so
+ * risks hitting `403 delete_not_permitted` on legacy `uploader_uid IS NULL` rows or
+ * `403 forbidden_delete` Shield Lock if two classmates share the same display name.
+ */
+export function canDeleteDriveMediaItem(
+  item: Pick<DriveMediaItem, 'pending' | 'uploaderUid' | 'driveFileId' | 'localOnly'>,
+  actor: {
+    isTeacher?: boolean;
+    isOfficer?: boolean;
+    memberRole?: string | null;
+    authUserId?: string | null;
+  },
+): boolean {
+  if (item.pending) return false;
+  const canModeratePhotos = Boolean(
+    actor.isTeacher || actor.isOfficer || actor.memberRole === 'editor',
+  );
+  if (canModeratePhotos) return true;
+  const itemUid = item.uploaderUid?.trim();
+  const actorUid = actor.authUserId?.trim();
+  if (itemUid && actorUid && itemUid === actorUid) return true;
+  if (isSessionUploadedDriveFile(item.driveFileId)) return true;
+  return Boolean(item.localOnly) && !item.driveFileId?.trim();
+}
+
 type GalleryListener = (items: DriveMediaItem[]) => void;
 const galleryListeners = new Set<GalleryListener>();
 
@@ -271,7 +307,7 @@ async function loadSchemaMode(): Promise<ClassPhotosSchemaMode | null> {
   if (cachedSchemaMode) return cachedSchemaMode;
   try {
     const raw = await AsyncStorage.getItem(SCHEMA_MODE_KEY);
-    if (raw === 'extended' || raw === 'legacy10') {
+    if (raw === 'extended' || raw === 'legacy11' || raw === 'legacy10') {
       cachedSchemaMode = raw;
       return raw;
     }
@@ -421,6 +457,7 @@ function mergeItemLists(incoming: DriveMediaItem[], existing: DriveMediaItem[]):
       byKey.set(key, {
         ...prev,
         ...item,
+        uploaderUid: item.uploaderUid || prev.uploaderUid || null,
         localPreviewUri: item.localPreviewUri || prev.localPreviewUri || null,
         sizeBytes: item.sizeBytes > 0 ? item.sizeBytes : prev.sizeBytes,
         localOnly: Boolean(item.localOnly && prev.localOnly),
@@ -489,6 +526,7 @@ function normalizeRow(
 
   return {
     id: String(row.id ?? `drv_${driveFileId || Date.now()}`),
+    uploaderUid: row.uploader_uid?.trim() || null,
     uploaderName: parsedUploader.displayName,
     uploaderRole: parsedUploader.role,
     uploaderSubject: parsedUploader.subject,
@@ -551,6 +589,10 @@ function normalizeBroadcastItem(
 
     return {
       id: typeof raw.id === 'string' && raw.id ? raw.id : `bcast_${driveFileId || Date.now()}`,
+      uploaderUid:
+        typeof raw.uploaderUid === 'string' && raw.uploaderUid.trim()
+          ? raw.uploaderUid.trim()
+          : null,
       uploaderName: parsedUploader.displayName,
       uploaderRole: parsedUploader.role,
       uploaderSubject: parsedUploader.subject,
@@ -585,6 +627,7 @@ function normalizeBroadcastItem(
 function toBroadcastPayload(item: DriveMediaItem): Record<string, unknown> {
   return {
     id: item.id,
+    uploaderUid: item.uploaderUid ?? null,
     uploaderName: item.uploaderName,
     uploaderRole: item.uploaderRole,
     uploaderSubject: item.uploaderSubject,
@@ -723,6 +766,25 @@ export async function fetchDriveMediaItems(options?: {
           .limit(200);
         data = res.data;
         error = res.error;
+      } else if (schemaMode === 'legacy11') {
+        const res = await supabase
+          .from('class_photos')
+          .select(LEGACY11_SELECT_COLUMNS)
+          .order('created_at', { ascending: false })
+          .limit(200);
+        data = res.data;
+        error = res.error;
+
+        if (error && isSchemaColumnMismatch(error.message, error.code)) {
+          void persistSchemaMode('legacy10');
+          const fallbackRes = await supabase
+            .from('class_photos')
+            .select(LEGACY10_SELECT_COLUMNS)
+            .order('created_at', { ascending: false })
+            .limit(200);
+          data = fallbackRes.data;
+          error = fallbackRes.error;
+        }
       } else {
         const res = await supabase
           .from('class_photos')
@@ -735,14 +797,26 @@ export async function fetchDriveMediaItems(options?: {
         if (!error) {
           void persistSchemaMode('extended');
         } else if (isSchemaColumnMismatch(error.message, error.code)) {
-          void persistSchemaMode('legacy10');
-          const fallbackRes = await supabase
+          const legacy11Res = await supabase
             .from('class_photos')
-            .select(LEGACY10_SELECT_COLUMNS)
+            .select(LEGACY11_SELECT_COLUMNS)
             .order('created_at', { ascending: false })
             .limit(200);
-          data = fallbackRes.data;
-          error = fallbackRes.error;
+          data = legacy11Res.data;
+          error = legacy11Res.error;
+
+          if (!error) {
+            void persistSchemaMode('legacy11');
+          } else if (isSchemaColumnMismatch(error.message, error.code)) {
+            void persistSchemaMode('legacy10');
+            const fallbackRes = await supabase
+              .from('class_photos')
+              .select(LEGACY10_SELECT_COLUMNS)
+              .order('created_at', { ascending: false })
+              .limit(200);
+            data = fallbackRes.data;
+            error = fallbackRes.error;
+          }
         }
       }
 
@@ -794,6 +868,7 @@ export async function fetchDriveMediaItems(options?: {
 }
 
 export interface SaveDriveMediaMeta {
+  uploaderUid?: string | null;
   uploaderName: string;
   uploaderRole: DriveUploaderRole;
   uploaderSubject?: string | null;
@@ -855,6 +930,7 @@ export async function saveUploadedFilesToGallery(
       file.kind === 'photo' ? buildDriveThumbnailUrl(file.id, 800) : file.thumbnailUrl || file.url;
     return {
       id: `local_${Date.now()}_${idx}_${file.id.slice(0, 8)}`,
+      uploaderUid: meta.uploaderUid?.trim() || null,
       uploaderName: cleanName,
       uploaderRole: meta.uploaderRole,
       uploaderSubject: meta.uploaderSubject ?? null,
@@ -935,23 +1011,40 @@ export async function saveUploadedFilesToGallery(
     });
   };
 
+  const insertLegacyWithSelect = async (selectColumns: string) => {
+    const res = await supabase
+      .from('class_photos')
+      .insert(buildLegacy10Rows(false))
+      .select(selectColumns);
+    let rows = (res.data as RawSupabaseRow[] | null) ?? null;
+    let err = res.error;
+    if (err && isCheckConstraintError(err.message, err.code)) {
+      const retry = await supabase
+        .from('class_photos')
+        .insert(buildLegacy10Rows(true))
+        .select(selectColumns);
+      rows = (retry.data as RawSupabaseRow[] | null) ?? null;
+      err = retry.error;
+    }
+    return { rows, err };
+  };
+
   let insertedRows: RawSupabaseRow[] | null = null;
   let insertError: { message: string; code?: string } | null = null;
 
   if (schemaMode === 'legacy10') {
-    const res = await supabase
-      .from('class_photos')
-      .insert(buildLegacy10Rows(false))
-      .select(LEGACY10_SELECT_COLUMNS);
-    insertedRows = (res.data as RawSupabaseRow[] | null) ?? null;
-    insertError = res.error;
-    if (insertError && isCheckConstraintError(insertError.message, insertError.code)) {
-      const retry = await supabase
-        .from('class_photos')
-        .insert(buildLegacy10Rows(true))
-        .select(LEGACY10_SELECT_COLUMNS);
-      insertedRows = (retry.data as RawSupabaseRow[] | null) ?? null;
-      insertError = retry.error;
+    const res = await insertLegacyWithSelect(LEGACY10_SELECT_COLUMNS);
+    insertedRows = res.rows;
+    insertError = res.err;
+  } else if (schemaMode === 'legacy11') {
+    const res = await insertLegacyWithSelect(LEGACY11_SELECT_COLUMNS);
+    insertedRows = res.rows;
+    insertError = res.err;
+    if (insertError && isSchemaColumnMismatch(insertError.message, insertError.code)) {
+      void persistSchemaMode('legacy10');
+      const fallback = await insertLegacyWithSelect(LEGACY10_SELECT_COLUMNS);
+      insertedRows = fallback.rows;
+      insertError = fallback.err;
     }
   } else {
     const res = await supabase
@@ -964,20 +1057,16 @@ export async function saveUploadedFilesToGallery(
     if (!insertError) {
       void persistSchemaMode('extended');
     } else if (isSchemaColumnMismatch(insertError.message, insertError.code)) {
-      void persistSchemaMode('legacy10');
-      const fallbackRes = await supabase
-        .from('class_photos')
-        .insert(buildLegacy10Rows(false))
-        .select(LEGACY10_SELECT_COLUMNS);
-      insertedRows = (fallbackRes.data as RawSupabaseRow[] | null) ?? null;
-      insertError = fallbackRes.error;
-      if (insertError && isCheckConstraintError(insertError.message, insertError.code)) {
-        const retry = await supabase
-          .from('class_photos')
-          .insert(buildLegacy10Rows(true))
-          .select(LEGACY10_SELECT_COLUMNS);
-        insertedRows = (retry.data as RawSupabaseRow[] | null) ?? null;
-        insertError = retry.error;
+      const legacy11 = await insertLegacyWithSelect(LEGACY11_SELECT_COLUMNS);
+      insertedRows = legacy11.rows;
+      insertError = legacy11.err;
+      if (!insertError) {
+        void persistSchemaMode('legacy11');
+      } else if (isSchemaColumnMismatch(insertError.message, insertError.code)) {
+        void persistSchemaMode('legacy10');
+        const fallback = await insertLegacyWithSelect(LEGACY10_SELECT_COLUMNS);
+        insertedRows = fallback.rows;
+        insertError = fallback.err;
       }
     }
   }
@@ -1073,13 +1162,31 @@ export type DeleteDriveMediaTarget = {
   driveFileId?: string | null;
   fileUrl?: string | null;
   fileName?: string | null;
+  category?: string | null;
+  caption?: string | null;
+  isTimetable?: boolean;
+  localOnly?: boolean;
   actorRole?: DriveUploaderRole | null;
 };
 
 export type DeleteDriveMediaResult = {
   ok: boolean;
   trashedDrive: boolean;
+  driveDeleted?: boolean;
+  permanentlyDeleted?: boolean;
+  alreadyGone?: boolean;
+  dbDeleted?: boolean;
   removedSheetRows: number;
+  error?: string;
+};
+
+export type DeleteDriveEverywhereDeps = {
+  isSupabaseConfigured?: boolean;
+  deleteFileFromDrive?: (params: DeleteDriveFileParams) => Promise<DeleteDriveFileResult>;
+  deleteSupabaseRows?: (args: {
+    driveFileId: string | null;
+    rowId: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
 };
 
 function isPersistableDbRowId(id: string): boolean {
@@ -1092,86 +1199,235 @@ function isPersistableDbRowId(id: string): boolean {
 }
 
 /**
- * Universal deletion pipeline: removes an uploaded photo/file from:
- * 1. Local memory cache, AsyncStorage cache, meta map & local preview URI cache (instant 0ms UI)
- * 2. All open browser tabs & devices via Realtime Broadcast (`photo-deleted` with `id` + `driveFileId`)
- * 3. Supabase `public.class_photos` (by `drive_file_id` AND by row `id`, cleaning duplicates too)
- * 4. Google Drive (`K8T4_app`) Trash + any connected Google Sheets ("Excel") log rows via Apps Script.
+ * Remove stale older `[TKB]` timetable entries from local cache & tabs right after
+ * a new Timetable photo upload succeeds (server-side `drive-proxy` + Apps Script already
+ * purged the replaced files in `ThoiKhoaBieu_Lop` and older `[TKB]` rows atomically).
+ */
+export async function pruneOlderTimetableItemsLocally(
+  keepDriveFileId: string,
+  keepRowId?: string,
+): Promise<void> {
+  const cleanKeepDrive = keepDriveFileId.trim();
+  const cleanKeepRow = keepRowId?.trim() || '';
+  const existing = await getCachedDriveMediaItems();
+  const removed: DriveMediaItem[] = [];
+  const next = existing.filter((item) => {
+    if (item.pending || !isTimetablePhotoItem(item)) return true;
+    if (cleanKeepDrive && item.driveFileId === cleanKeepDrive) return true;
+    if (cleanKeepRow && item.id === cleanKeepRow) return true;
+    removed.push(item);
+    return false;
+  });
+
+  if (removed.length === 0) return;
+
+  for (const old of removed) {
+    recordDeletedTargets(old.id, old.driveFileId);
+    if (old.localPreviewUri) {
+      revokeLocalPreviewUri(old.localPreviewUri);
+    }
+    emitLiveBroadcast({
+      type: 'photo-deleted',
+      id: old.id,
+      driveFileId: old.driveFileId || undefined,
+    });
+  }
+
+  lastCloudGalleryMarker = computeCloudItemsMarker(next);
+  await saveCachedItems(next, true);
+}
+
+/**
+ * Universal Drive-first deletion pipeline:
+ * 1. Calls `deleteFileFromDrive` (Supabase Edge Function `drive-proxy` -> Google Apps Script
+ *    -> Google Drive permanent wipe/trash + Sheets cleanup + atomic `class_photos` delete)
+ *    **BEFORE** touching `public.class_photos` or local state — preventing the race where
+ *    deleting `class_photos` first erased `uploader_uid` and caused `drive-proxy` 403 errors!
+ * 2. If Drive deletion fails (and file is not `alreadyGone`), aborts cleanly and returns the
+ *    exact Vietnamese error without hiding the photo from UI/DB.
+ * 3. Runs idempotent client-side Supabase `class_photos` cleanup if `drive-proxy` did not
+ *    already report `dbDeleted: true`.
+ * 4. Removes from memory cache, AsyncStorage, revokes cached `blob:` preview URLs, and
+ *    broadcasts `photo-deleted` across tabs & devices.
  */
 export async function deleteDriveFileEverywhere(
   target: DeleteDriveMediaTarget,
+  deps?: DeleteDriveEverywhereDeps,
 ): Promise<DeleteDriveMediaResult> {
   const cleanId = target.id?.trim() || '';
+  const existing = await getCachedDriveMediaItems();
+  const targetDriveTrimmed = target.driveFileId?.trim() || '';
+  const matchedCached = existing.find(
+    (x) =>
+      (cleanId && (x.id === cleanId || x.driveFileId === cleanId)) ||
+      (targetDriveTrimmed && x.driveFileId === targetDriveTrimmed),
+  );
+
+  const resolvedFileUrl =
+    target.fileUrl?.trim() || matchedCached?.driveUrl || matchedCached?.imageUrl || '';
   const driveFileId =
-    target.driveFileId?.trim() ||
-    extractDriveFileIdFromUrl(target.fileUrl) ||
+    targetDriveTrimmed ||
+    matchedCached?.driveFileId?.trim() ||
+    extractDriveFileIdFromUrl(resolvedFileUrl) ||
     (cleanId && !isPersistableDbRowId(cleanId) && extractDriveFileId(cleanId)) ||
     null;
+  const resolvedFileName = target.fileName?.trim() || matchedCached?.fileName || '';
+  const resolvedRowId =
+    (cleanId && isPersistableDbRowId(cleanId) ? cleanId : '') ||
+    (matchedCached?.id && isPersistableDbRowId(matchedCached.id) ? matchedCached.id : '');
+
+  const isTimetable =
+    Boolean(target.isTimetable) ||
+    target.category?.trim().toLowerCase() === 'timetable' ||
+    (target.caption ? /\[tkb\]/i.test(target.caption) : false) ||
+    (matchedCached ? isTimetablePhotoItem(matchedCached) : false);
+  const resolvedCategory = isTimetable ? 'timetable' : (target.category?.trim() ?? '');
 
   if (!cleanId && !driveFileId) {
-    return { ok: false, trashedDrive: false, removedSheetRows: 0 };
+    return {
+      ok: false,
+      trashedDrive: false,
+      driveDeleted: false,
+      removedSheetRows: 0,
+      error: 'Không xác định được ảnh cần xoá.',
+    };
   }
 
-  recordDeletedTargets(cleanId, driveFileId);
+  // Always purge Google Drive whenever a real `driveFileId` exists — even if `localOnly` is true
+  // (which only means `class_photos` metadata insert failed; the binary IS already in Google Drive
+  // and tracked in `private.drive_file_owners`).
+  const mustPurgeDrive = Boolean(driveFileId);
+  const deleteDriveFn = deps?.deleteFileFromDrive ?? deleteFileFromDrive;
+  const supaReady = deps?.isSupabaseConfigured ?? isSupabaseConfigured;
 
-  // 1. Instant local cache + in-app subscriber removal (0ms UI update)
-  const existing = await getCachedDriveMediaItems();
-  const next = existing.filter((x) => {
+  // 1. DRIVE-FIRST: Purge from Google Drive via `drive-proxy` BEFORE touching Supabase or UI cache!
+  let driveRes: DeleteDriveFileResult | null = null;
+  if (mustPurgeDrive && driveFileId) {
+    try {
+      driveRes = await deleteDriveFn({
+        photoId: resolvedRowId || cleanId || undefined,
+        fileId: driveFileId,
+        fileUrl: resolvedFileUrl,
+        fileName: resolvedFileName,
+        category: resolvedCategory || undefined,
+        actorRole: target.actorRole,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        trashedDrive: false,
+        driveDeleted: false,
+        alreadyGone: false,
+        dbDeleted: false,
+        removedSheetRows: 0,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Không thể kết nối tới Google Drive để xoá ảnh. Vui lòng thử lại.',
+      };
+    }
+
+    if (!driveRes.ok && !driveRes.alreadyGone) {
+      return {
+        ok: false,
+        trashedDrive: false,
+        driveDeleted: false,
+        alreadyGone: false,
+        dbDeleted: false,
+        removedSheetRows:
+          typeof driveRes.removedSheetRows === 'number' ? driveRes.removedSheetRows : 0,
+        error:
+          driveRes.error ||
+          'Không thể xoá sạch ảnh trên Google Drive. Vui lòng thử lại sau.',
+      };
+    }
+  }
+
+  // 2. Idempotent Supabase `class_photos` cleanup if `drive-proxy` didn't already delete the DB row
+  let dbDeleted = Boolean(driveRes?.dbDeleted);
+  if (supaReady && !dbDeleted) {
+    const deleteDbFn =
+      deps?.deleteSupabaseRows ??
+      (async ({ driveFileId: dId, rowId }: { driveFileId: string | null; rowId: string }) => {
+        let dbError: string | undefined;
+        try {
+          if (dId) {
+            const { error } = await supabase
+              .from('class_photos')
+              .delete()
+              .eq('drive_file_id', dId);
+            if (error) dbError = error.message;
+          }
+          if (rowId) {
+            const { error } = await supabase.from('class_photos').delete().eq('id', rowId);
+            if (error && !dbError) dbError = error.message;
+          }
+        } catch (err) {
+          dbError = err instanceof Error ? err.message : 'Lỗi xoá bản ghi trên Supabase';
+        }
+        return dbError ? { ok: false, error: dbError } : { ok: true };
+      });
+
+    const dbRes = await deleteDbFn({ driveFileId, rowId: resolvedRowId });
+    if (dbRes.ok) {
+      dbDeleted = true;
+    } else if (!mustPurgeDrive) {
+      return {
+        ok: false,
+        trashedDrive: false,
+        driveDeleted: false,
+        dbDeleted: false,
+        removedSheetRows: 0,
+        error: `Không thể xoá bản ghi ảnh trên Supabase (${dbRes.error || 'lỗi không xác định'}).`,
+      };
+    }
+  }
+
+  // 3. Local cache removal, blob preview URL revocation, and cross-device broadcast
+  recordDeletedTargets(cleanId || resolvedRowId, driveFileId);
+  if (matchedCached?.localPreviewUri) {
+    revokeLocalPreviewUri(matchedCached.localPreviewUri);
+  }
+
+  const latestExisting = await getCachedDriveMediaItems();
+  const next = latestExisting.filter((x) => {
     if (cleanId && (x.id === cleanId || x.driveFileId === cleanId)) return false;
+    if (resolvedRowId && x.id === resolvedRowId) return false;
     if (driveFileId && (x.driveFileId === driveFileId || x.id === driveFileId)) return false;
     return true;
   });
   lastCloudGalleryMarker = computeCloudItemsMarker(next);
   await saveCachedItems(next, true);
 
-  // 2. Broadcast cross-tab & cross-device immediately
   emitLiveBroadcast({
     type: 'photo-deleted',
-    id: cleanId || driveFileId || '',
+    id: cleanId || resolvedRowId || driveFileId || '',
     driveFileId: driveFileId || undefined,
   });
 
-  // 3. Delete in Supabase `class_photos` AND Google Drive + Google Sheets in parallel
-  const supabaseDeleteTask = (async () => {
-    if (!isSupabaseConfigured) return;
-    try {
-      if (driveFileId) {
-        await supabase.from('class_photos').delete().eq('drive_file_id', driveFileId);
-      }
-      if (cleanId && isPersistableDbRowId(cleanId)) {
-        await supabase.from('class_photos').delete().eq('id', cleanId);
-      }
-    } catch {
-      // Non-fatal: cache & broadcast already updated cleanly
-    }
-  })();
-
-  const driveDeleteTask = deleteFileFromDrive({
-    fileId: driveFileId,
-    fileUrl: target.fileUrl,
-    fileName: target.fileName,
-    actorRole: target.actorRole,
-  }).catch(() => ({
-    ok: false,
-    trashedDrive: false,
-    removedSheetRows: 0,
-  }));
-
-  const [, driveRes] = await Promise.all([supabaseDeleteTask, driveDeleteTask]);
-
   return {
     ok: true,
-    trashedDrive: Boolean(driveRes.trashedDrive),
-    removedSheetRows: typeof driveRes.removedSheetRows === 'number' ? driveRes.removedSheetRows : 0,
+    trashedDrive: Boolean(driveRes?.trashedDrive),
+    driveDeleted: Boolean(driveRes?.driveDeleted ?? driveRes?.trashedDrive),
+    permanentlyDeleted: Boolean(driveRes?.permanentlyDeleted),
+    alreadyGone: Boolean(driveRes?.alreadyGone),
+    dbDeleted,
+    removedSheetRows:
+      typeof driveRes?.removedSheetRows === 'number' ? driveRes.removedSheetRows : 0,
   };
 }
 
 export async function deleteDriveMediaItem(item: DriveMediaItem): Promise<DeleteDriveMediaResult> {
+  const isTkb = isTimetablePhotoItem(item);
   return deleteDriveFileEverywhere({
     id: item.id,
     driveFileId: item.driveFileId,
     fileUrl: item.driveUrl || item.imageUrl,
     fileName: item.fileName,
+    category: isTkb ? 'timetable' : item.category,
+    caption: item.caption,
+    isTimetable: isTkb,
+    localOnly: item.localOnly,
   });
 }
 
@@ -1752,6 +2008,8 @@ function failOptimisticShared(tempId: string): void {
 }
 
 async function removeItemShared(item: DriveMediaItem): Promise<DeleteDriveMediaResult> {
+  const res = await deleteDriveMediaItem(item);
+  if (!res.ok) return res;
   if (item.localPreviewUri) {
     revokeLocalPreviewUri(item.localPreviewUri);
   }
@@ -1767,7 +2025,7 @@ async function removeItemShared(item: DriveMediaItem): Promise<DeleteDriveMediaR
       (x) => x.id !== item.id && (!item.driveFileId || x.driveFileId !== item.driveFileId),
     ),
   }));
-  return deleteDriveMediaItem(item);
+  return res;
 }
 
 /**
