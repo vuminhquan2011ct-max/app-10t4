@@ -5,6 +5,7 @@ import {
   RefreshControl,
   ScrollView,
   StyleSheet,
+  useWindowDimensions,
   View,
   type RefreshControlProps,
 } from 'react-native';
@@ -15,9 +16,15 @@ import { MaxContentWidth, Spacing, TabBarSpace } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { useDecorAppearance } from '@/store/decor-store';
 
+/** Web viewport breakpoint at which `AppTabBar` switches from bottom bar to fixed left social sidebar. */
+export const DESKTOP_SIDEBAR_BREAKPOINT = 1024;
+
+/** Fixed width of the desktop web left social navigation sidebar. */
+export const DESKTOP_SIDEBAR_WIDTH = 232;
+
 export type ScreenProps = {
   children: ReactNode;
-  /** Reserve room for the bottom tab bar (tab screens only). */
+  /** Reserve room for the bottom tab bar (or desktop left sidebar) on tab screens. */
   withTabBar?: boolean;
   refreshControl?: React.ReactElement<RefreshControlProps>;
   /** Shorthand pull-to-refresh handler wired to a themed RefreshControl. */
@@ -30,7 +37,8 @@ export type ScreenProps = {
 
 /**
  * Clean social-canvas page container with safe-area padding, keyboard avoidance,
- * optional Studio wallpaper texture, and a centered, readable column.
+ * optional Studio wallpaper texture, responsive desktop sidebar clearance, and
+ * a centered, readable column.
  */
 export function Screen({
   children,
@@ -43,7 +51,11 @@ export function Screen({
   const theme = useTheme();
   const { wallpaper } = useDecorAppearance();
   const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
   const [refreshing, setRefreshing] = useState(false);
+
+  const hasDesktopSidebar =
+    Platform.OS === 'web' && withTabBar && width >= DESKTOP_SIDEBAR_BREAKPOINT;
 
   const handleRefresh = useCallback(async () => {
     if (!onRefresh) return;
@@ -66,9 +78,10 @@ export function Screen({
       />
     ) : undefined);
 
-  const bottomPadding = withTabBar
-    ? TabBarSpace + insets.bottom
-    : Math.max(24, insets.bottom + Spacing.three);
+  const bottomPadding =
+    withTabBar && !hasDesktopSidebar
+      ? TabBarSpace + insets.bottom
+      : Math.max(24, insets.bottom + Spacing.four);
 
   const body = scrollable ? (
     <ScrollView
@@ -93,21 +106,28 @@ export function Screen({
   return (
     <View style={[styles.root, { backgroundColor: theme.background }]}>
       {wallpaper !== 'none' ? <WallpaperLayer pattern={wallpaper} /> : null}
-      {Platform.OS === 'web' ? (
-        body
-      ) : (
-        <KeyboardAvoidingView
-          style={styles.scroll}
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-          {body}
-        </KeyboardAvoidingView>
-      )}
+      <View
+        style={[
+          styles.contentArea,
+          hasDesktopSidebar && { paddingLeft: DESKTOP_SIDEBAR_WIDTH },
+        ]}>
+        {Platform.OS === 'web' ? (
+          body
+        ) : (
+          <KeyboardAvoidingView
+            style={styles.scroll}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+            {body}
+          </KeyboardAvoidingView>
+        )}
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
+  contentArea: { flex: 1 },
   scroll: { flex: 1 },
   content: {
     alignItems: 'center',

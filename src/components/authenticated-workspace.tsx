@@ -1,8 +1,8 @@
 /**
  * Authenticated Workspace Tree — lazy-loaded strictly AFTER `AuthGate` verifies
  * a signed-in user so anonymous visitors landing on the login screen never pay
- * for mounting `DecorProvider`, `ClassStoreProvider`, `CommandPaletteProvider`,
- * `AssistantOverlay`, or `NewAccountHologramWelcome`.
+ * for mounting `DecorProvider`, `ClassStoreProvider`, `SavedProvider`,
+ * `CommandPaletteProvider`, `AssistantOverlay`, or `NewAccountHologramWelcome`.
  */
 
 import { Stack } from 'expo-router/stack';
@@ -16,6 +16,7 @@ import { SyncStatusBanner } from '@/components/ui/sync-status-banner';
 import { useAuth } from '@/store/auth-store';
 import { ClassStoreProvider, useClassStore } from '@/store/class-store';
 import { DecorProvider } from '@/store/decor-store';
+import { SavedProvider } from '@/store/saved-store';
 
 const LazyHologramWelcome = lazy(() =>
   import('@/components/new-account-hologram-welcome').then((m) => ({
@@ -54,6 +55,7 @@ function WorkspaceStack() {
         <Stack.Screen name={'feedback'} />
         <Stack.Screen name={'members'} />
         <Stack.Screen name={'gallery'} />
+        <Stack.Screen name={'saved'} />
         <Stack.Screen name={'study'} options={{ headerShown: false }} />
         <Stack.Screen name={'auth-callback'} options={{ headerShown: false }} />
         <Stack.Screen name={'student-form'} options={{ presentation: 'modal' }} />
@@ -75,14 +77,16 @@ export default function AuthenticatedWorkspace() {
   return (
     <DecorProvider>
       <ClassStoreProvider>
-        <WorkspaceStack />
-        {isNewAccountWelcomePending ? (
-          <SectionErrorBoundary compact title={'Thẻ chào mừng'}>
-            <Suspense fallback={null}>
-              <LazyHologramWelcome />
-            </Suspense>
-          </SectionErrorBoundary>
-        ) : null}
+        <SavedProvider>
+          <WorkspaceStack />
+          {isNewAccountWelcomePending ? (
+            <SectionErrorBoundary compact title={'Thẻ chào mừng'}>
+              <Suspense fallback={null}>
+                <LazyHologramWelcome />
+              </Suspense>
+            </SectionErrorBoundary>
+          ) : null}
+        </SavedProvider>
       </ClassStoreProvider>
     </DecorProvider>
   );

@@ -6,6 +6,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Card } from '@/components/ui/card';
 import { Radius, Spacing, type ThemeColor } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
+import { useSaved } from '@/store/saved-store';
 
 type IoniconName = keyof typeof Ionicons.glyphMap;
 
@@ -18,8 +19,9 @@ export type QuickDockItem = {
   soft: ThemeColor;
 };
 
-/** Complete 15-item quick-access utility catalog preserved from Home. */
+/** Complete 16-item quick-access utility catalog including Personal Saved Vault. */
 export const QUICK_DOCK: QuickDockItem[] = [
+  { label: 'Kho Đã Lưu', icon: 'bookmark-outline', route: '/saved', color: 'purple', soft: 'purpleSoft' },
   { label: 'Phát biểu Môn', icon: 'book-outline', route: '/study', color: 'success', soft: 'successSoft' },
   { label: 'Drive K8T4', icon: 'cloud-upload-outline', route: '/gallery', color: 'accent', soft: 'accentSoft' },
   { label: 'Nhiệm vụ', icon: 'trophy-outline', route: '/creative', params: { tab: 'missions' }, color: 'warning', soft: 'warningSoft' },
@@ -83,6 +85,7 @@ export const SocialUtilitiesGrid = memo(function SocialUtilitiesGrid({
   canViewAll,
 }: SocialUtilitiesGridProps) {
   const theme = useTheme();
+  const { count: savedCount } = useSaved();
 
   const rows = useMemo(() => {
     const visible = QUICK_DOCK.filter((item) => canViewAll || item.route !== '/randomizer');
@@ -104,6 +107,8 @@ export const SocialUtilitiesGrid = memo(function SocialUtilitiesGrid({
               if (!item) {
                 return <View key={`empty-${rowIdx}-${colIdx}`} style={styles.tileSpacer} />;
               }
+              const isSavedTile = item.route === '/saved';
+              const showSavedBadge = isSavedTile && savedCount > 0;
               return (
                 <Pressable
                   key={item.label}
@@ -113,14 +118,31 @@ export const SocialUtilitiesGrid = memo(function SocialUtilitiesGrid({
                       : router.push(item.route as never)
                   }
                   accessibilityRole="button"
-                  accessibilityLabel={item.label}
+                  accessibilityLabel={
+                    showSavedBadge ? `${item.label}, ${savedCount} mục đã lưu` : item.label
+                  }
                   style={({ pressed }) => [
                     styles.tile,
                     { backgroundColor: theme.card, borderColor: theme.border },
                     pressed && styles.pressed,
                   ]}>
                   <View style={[styles.iconBox, { backgroundColor: theme[item.soft] }]}>
-                    <Ionicons name={item.icon} size={22} color={theme[item.color]} />
+                    <Ionicons
+                      name={showSavedBadge ? 'bookmark' : item.icon}
+                      size={22}
+                      color={theme[item.color]}
+                    />
+                    {showSavedBadge ? (
+                      <View
+                        style={[
+                          styles.tileBadge,
+                          { backgroundColor: theme.accent, borderColor: theme.card },
+                        ]}>
+                        <Text style={[styles.tileBadgeText, { color: theme.accentOnFill }]}>
+                          {savedCount > 99 ? '99+' : String(savedCount)}
+                        </Text>
+                      </View>
+                    ) : null}
                   </View>
                   <Text style={[styles.tileLabel, { color: theme.text }]} numberOfLines={1}>
                     {item.label}
@@ -203,6 +225,24 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     alignItems: 'center',
     justifyContent: 'center',
+    position: 'relative',
+  },
+  tileBadge: {
+    position: 'absolute',
+    top: -5,
+    right: -6,
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 4,
+    borderRadius: 9,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tileBadgeText: {
+    fontSize: 9.5,
+    fontWeight: '900',
+    fontVariant: ['tabular-nums'],
   },
   tileLabel: {
     fontSize: 11.5,

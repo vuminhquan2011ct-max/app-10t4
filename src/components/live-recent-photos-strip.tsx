@@ -1,5 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { LinearGradient } from 'expo-linear-gradient';
+import * as Haptics from 'expo-haptics';
 import { router } from 'expo-router';
 import { memo, useCallback, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
@@ -8,6 +8,7 @@ import {
   Modal,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -24,10 +25,14 @@ import {
   type UploadedDriveFile,
 } from '@/components/ui/drive-upload-button';
 import { useToast } from '@/components/ui/toast';
-import { Radius, Shadow, Spacing } from '@/constants/theme';
-import { useBrandGradient, useIsDark, useTheme } from '@/hooks/use-theme';
-import { sanitizeHttpUrl } from '@/lib/url-safety';
-import { DRIVE_CONFIG, formatUploaderRoleLabel, type DriveUploaderRole } from '@/lib/drive';
+import { Radius, Spacing } from '@/constants/theme';
+import { useIsDark, useTheme } from '@/hooks/use-theme';
+import {
+  DRIVE_CONFIG,
+  buildDriveThumbnailUrl,
+  formatUploaderRoleLabel,
+  type DriveUploaderRole,
+} from '@/lib/drive';
 import {
   TIMETABLE_PHOTO_TAG,
   buildOptimisticDriveMediaItem,
@@ -39,8 +44,10 @@ import {
   type DriveMediaItem,
   type SaveDriveMediaMeta,
 } from '@/lib/drive-gallery';
+import { sanitizeHttpUrl } from '@/lib/url-safety';
 import { useAuth } from '@/store/auth-store';
 import { useClassStore } from '@/store/class-store';
+import { useSaved } from '@/store/saved-store';
 
 function formatShortTime(iso: string): string {
   const ts = Date.parse(iso);
@@ -59,16 +66,30 @@ function isVeryRecent(iso: string): boolean {
   return Date.now() - ts < 15 * 60_000;
 }
 
+function getPhotoSaveRefId(item: Pick<DriveMediaItem, 'id' | 'driveFileId'>): string {
+  return item.driveFileId || item.id;
+}
+
+function getPhotoPreviewUrl(item: DriveMediaItem): string | undefined {
+  const direct = sanitizeHttpUrl(item.imageUrl);
+  if (direct) return direct;
+  if (item.driveFileId) {
+    return sanitizeHttpUrl(buildDriveThumbnailUrl(item.driveFileId, 800));
+  }
+  return undefined;
+}
+
 /**
- * Single Large Timetable Photo Board ("Bảng Thời Khóa Biểu Lớp 10T4") mounted on
- * the Overview (Tổng quan) tab.
+ * Clean Social Timetable Photo Board ("Thời Khóa Biểu Lớp 10T4") & Recent Class Photos
+ * Strip mounted on the Home Social Feed.
  *
  * - Strictly 1 timetable image allowed at a time (`multiple={false}`, `accept="image/*"`).
  * - EVERY authenticated class member (Học sinh, Ban cán sự, GV Bộ môn, GVCN) may upload
  *   or replace the timetable photo; the server (`drive-proxy` + Apps Script) atomically
  *   purges older files in `ThoiKhoaBieu_Lop` and stale `[TKB]` rows so 1/1 stays clean.
  * - Photo owner, Ban cán sự (`isOfficer` / `editor`), and GVCN (`isTeacher`) may cleanly
- *   wipe the timetable photo from BOTH Google Drive and Supabase via 2-tap confirmation.
+ *   wipe photos from BOTH Google Drive and Supabase via 2-tap `ConfirmActionButton`.
+ * - 1-tap Bookmark (`useSaved`) on both the active Timetable photo & recent class photos.
  */
 export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): ReactElement | null {
   const auth = useAuth();
@@ -84,9 +105,9 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
     currentStudent,
     deleteUploadedFileEverywhere,
   } = useClassStore();
+  const { isSaved, toggleSaved, removeSaved } = useSaved();
   const theme = useTheme();
   const isDark = useIsDark();
-  const gradient = useBrandGradient();
   const { showToast } = useToast();
 
   const {
@@ -99,7 +120,7 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
     failOptimistic,
   } = useDriveGallery();
 
-  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewItem, setPreviewItem] = useState<DriveMediaItem | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const metaSnapshotsRef = useRef<Map<string, SaveDriveMediaMeta>>(new Map());
 
@@ -140,6 +161,14 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
   const timetableItems = useMemo(() => items.filter(isTimetablePhotoItem), [items]);
   const activeTimetablePhoto = timetableItems[0] ?? null;
 
+  const recentClassPhotos = useMemo(
+    () =>
+      items
+        .filter((item) => item.itemType === 'photo' && !isTimetablePhotoItem(item) && !item.pending)
+        .slice(0, 8),
+    [items],
+  );
+
   const canDeleteItem = useCallback(
     (item: DriveMediaItem): boolean =>
       canDeleteDriveMediaItem(item, {
@@ -151,47 +180,90 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
     [isTeacher, isOfficer, memberRole, auth.userId],
   );
 
-  const handleDeleteTimetablePhoto = useCallback(
+  const handleToggleSavePhoto = useCallback(
+    (item: DriveMediaItem) => {
+      if (item.pending) return;
+      const isTkb = isTimetablePhotoItem(item);
+      const refId = getPhotoSaveRefId(item);
+      const savedNow = toggleSaved({
+        kind: 'photo',
+        refId,
+        title: isTkb
+          ? `Thời khóa biểu lớp ${classInfo.name}`
+          : item.caption?.trim() || item.fileName,
+        subtitle: item.uploaderName,
+        preview: isTkb
+          ? 'Bảng Thời khóa biểu chính thức'
+          : item.fileName !== (item.caption?.trim() || item.fileName)
+            ? item.fileName
+            : formatUploaderRoleLabel(item.uploaderRole, item.uploaderSubject),
+        author: item.uploaderName,
+        imageUrl: getPhotoPreviewUrl(item),
+        url: sanitizeHttpUrl(item.driveUrl),
+        route: '/gallery',
+        tag: 'media',
+      });
+      if (Platform.OS !== 'web') {
+        Haptics.selectionAsync().catch(() => {});
+      }
+      showToast(
+        savedNow ? 'Đã lưu ảnh vào Kho Đã Lưu' : 'Đã bỏ lưu ảnh khỏi Kho Đã Lưu',
+        savedNow ? 'success' : 'info',
+      );
+    },
+    [classInfo.name, toggleSaved, showToast],
+  );
+
+  const handleDeletePhoto = useCallback(
     async (item: DriveMediaItem) => {
       if (!canDeleteItem(item) || deletingId) return;
       setDeletingId(item.id);
+      const isTkb = isTimetablePhotoItem(item);
       try {
         const res = await deleteUploadedFileEverywhere({
           id: item.id,
           driveFileId: item.driveFileId,
           fileUrl: item.driveUrl || item.imageUrl,
           fileName: item.fileName,
-          category: 'timetable',
+          category: isTkb ? 'timetable' : item.category,
           caption: item.caption,
-          isTimetable: true,
+          isTimetable: isTkb,
           localOnly: item.localOnly,
         });
         if (!res.ok) {
           showToast(
-            res.error || 'Không thể xoá ảnh Thời khóa biểu khỏi Google Drive. Vui lòng thử lại.',
+            res.error ||
+              (isTkb
+                ? 'Không thể xoá ảnh Thời khóa biểu khỏi Google Drive. Vui lòng thử lại.'
+                : 'Không thể xoá ảnh khỏi Google Drive. Vui lòng thử lại.'),
             'danger',
           );
           return;
         }
-        setPreviewOpen(false);
+        removeSaved('photo', getPhotoSaveRefId(item));
+        if (previewItem?.id === item.id) {
+          setPreviewItem(null);
+        }
         showToast(
-          res.permanentlyDeleted
-            ? 'Đã xoá sạch vĩnh viễn ảnh Thời khóa biểu khỏi thư viện và Google Drive!'
-            : res.driveDeleted || res.trashedDrive || res.removedSheetRows > 0
-              ? 'Đã xoá sạch ảnh Thời khóa biểu khỏi thư viện và Google Drive!'
-              : 'Đã xoá ảnh Thời khóa biểu — Mọi thành viên có thể đăng ảnh mới!',
+          isTkb
+            ? res.permanentlyDeleted
+              ? 'Đã xoá sạch vĩnh viễn ảnh Thời khóa biểu khỏi thư viện và Google Drive!'
+              : res.driveDeleted || res.trashedDrive || res.removedSheetRows > 0
+                ? 'Đã xoá sạch ảnh Thời khóa biểu khỏi thư viện và Google Drive!'
+                : 'Đã xoá ảnh Thời khóa biểu — Mọi thành viên có thể đăng ảnh mới!'
+            : 'Đã xoá sạch ảnh khỏi thư viện và Google Drive!',
           'success',
         );
       } catch (err) {
         showToast(
-          err instanceof Error ? err.message : 'Lỗi khi xoá ảnh Thời khóa biểu trên Google Drive.',
+          err instanceof Error ? err.message : 'Lỗi khi xoá ảnh trên Google Drive.',
           'danger',
         );
       } finally {
         setDeletingId(null);
       }
     },
-    [canDeleteItem, deletingId, deleteUploadedFileEverywhere, showToast],
+    [canDeleteItem, deletingId, deleteUploadedFileEverywhere, removeSaved, previewItem, showToast],
   );
 
   const handleSelectionStart = useCallback(
@@ -312,7 +384,9 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
         showToast('Liên kết ảnh không hợp lệ hoặc không an toàn', 'warning');
         return;
       }
-      Linking.openURL(safe).catch(() => showToast('Không thể mở liên kết ảnh trên Drive', 'warning'));
+      Linking.openURL(safe).catch(() =>
+        showToast('Không thể mở liên kết ảnh trên Drive', 'warning'),
+      );
     },
     [showToast],
   );
@@ -321,54 +395,55 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
   const isDeletingActive = Boolean(
     activeTimetablePhoto && deletingId === activeTimetablePhoto.id,
   );
-  const modalVisible =
-    previewOpen && Boolean(activeTimetablePhoto && !activeTimetablePhoto.pending);
+  const activeSaved = activeTimetablePhoto
+    ? isSaved('photo', getPhotoSaveRefId(activeTimetablePhoto))
+    : false;
+
+  const modalVisible = Boolean(previewItem && !previewItem.pending);
+  const previewIsTkb = previewItem ? isTimetablePhotoItem(previewItem) : false;
+  const previewCanDelete = previewItem ? canDeleteItem(previewItem) : false;
+  const isDeletingPreview = Boolean(previewItem && deletingId === previewItem.id);
+  const previewSaved = previewItem ? isSaved('photo', getPhotoSaveRefId(previewItem)) : false;
   const boardCanvasBg = isDark ? '#0B1120' : '#F8FAFC';
 
   return (
     <Card style={styles.card}>
-      {/* Single Timetable Board Hero Header */}
-      <LinearGradient
-        colors={gradient}
-        start={{ x: 0, y: 0 }}
-        end={{ x: 1, y: 1 }}
-        style={[styles.banner, Shadow.card, { shadowColor: gradient[0], shadowOpacity: 0.24 }]}>
-        <View pointerEvents="none" style={styles.bannerOrbA} />
-        <View pointerEvents="none" style={styles.bannerOrbB} />
-
-        <View style={styles.bannerTop}>
-          <View style={styles.livePill}>
-            <View style={styles.liveDot} />
-            <Text style={styles.livePillText}>
-              {`BẢNG THỜI KHÓA BIỂU · ${activeTimetablePhoto ? '1/1 ẢNH' : '0/1 ẢNH'}`}
-            </Text>
-          </View>
-          <Pressable
-            onPress={() => router.push('/gallery' as never)}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel="Mở Kho ảnh và tài liệu lớp"
-            style={({ pressed }) => [styles.seeAllPill, pressed && styles.pressed]}>
-            <Text style={styles.seeAllPillText}>Kho lớp →</Text>
-          </Pressable>
+      {/* Clean Social Home Feed Card Header (zero heavy gradient clutter) */}
+      <View style={styles.headerRow}>
+        <View style={[styles.headerIconWell, { backgroundColor: theme.accentSoft }]}>
+          <Ionicons name="calendar-outline" size={20} color={theme.accent} />
         </View>
-
-        <View style={styles.bannerBody}>
-          <View style={styles.bannerIconWell}>
-            <Ionicons name="calendar" size={22} color="#FFFFFF" />
-          </View>
-          <View style={styles.flex}>
-            <Text style={styles.bannerTitle} numberOfLines={1}>
-              {`Bảng Thời Khóa Biểu Lớp ${classInfo.name}`}
-            </Text>
-            <Text style={styles.bannerSub} numberOfLines={2}>
+        <View style={styles.flex}>
+          <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
+            {`Thời khóa biểu lớp ${classInfo.name}`}
+          </Text>
+          <View style={styles.headerStatusRow}>
+            <View
+              style={[
+                styles.liveDot,
+                { backgroundColor: activeTimetablePhoto ? theme.success : theme.warning },
+              ]}
+            />
+            <Text style={[styles.headerSub, { color: theme.textMuted }]} numberOfLines={1}>
               {activeTimetablePhoto
-                ? 'Hiển thị trọn vẹn 1 ảnh TKB rõ nét cho cả lớp — chạm vào ảnh để phóng to hoặc đăng ảnh mới để cập nhật.'
-                : 'Mọi thành viên lớp (Học sinh, Ban cán sự, Thầy/Cô) đều có thể đăng 1 ảnh Thời khóa biểu rõ nét để cả lớp cùng xem.'}
+                ? `1/1 ảnh TKB · Drive ${DRIVE_CONFIG.folderName}`
+                : '0/1 ảnh · Mọi thành viên có thể đăng'}
             </Text>
           </View>
         </View>
-      </LinearGradient>
+        <Pressable
+          onPress={() => router.push('/gallery' as never)}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="Mở Kho ảnh và tài liệu lớp"
+          style={({ pressed }) => [
+            styles.seeAllPill,
+            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            pressed && styles.pressed,
+          ]}>
+          <Text style={[styles.seeAllPillText, { color: theme.textSecondary }]}>Kho ảnh →</Text>
+        </Pressable>
+      </View>
 
       {/* Main Big Single-Photo Board Frame */}
       {loading && !activeTimetablePhoto ? (
@@ -391,7 +466,7 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
             styles.emptyBoard,
             {
               backgroundColor: isDark ? 'rgba(255,255,255,0.03)' : theme.backgroundElement,
-              borderColor: canManageTimetablePhoto ? `${theme.accent}55` : theme.border,
+              borderColor: canManageTimetablePhoto ? `${theme.accent}45` : theme.border,
             },
           ]}>
           <View
@@ -403,7 +478,7 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
             ]}>
             <Ionicons
               name={canManageTimetablePhoto ? 'calendar-outline' : 'shield-checkmark-outline'}
-              size={34}
+              size={30}
               color={canManageTimetablePhoto ? theme.accent : theme.warning}
             />
           </View>
@@ -422,7 +497,7 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
           </Text>
           <Text style={[styles.emptySub, { color: theme.textSecondary }]}>
             {canManageTimetablePhoto
-              ? 'Bất kỳ thành viên nào trong lớp cũng có thể đăng 1 ảnh Thời khóa biểu rõ nét để cả lớp cùng xem ngay tại Tổng quan.'
+              ? 'Bất kỳ thành viên nào trong lớp cũng có thể đăng 1 ảnh Thời khóa biểu rõ nét để cả lớp cùng xem ngay tại Trang chủ.'
               : 'Vui lòng đăng nhập tài khoản thành viên lớp để đăng ảnh Thời khóa biểu.'}
           </Text>
           {canManageTimetablePhoto ? (
@@ -449,7 +524,8 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
               ]}>
               <Ionicons name="eye-outline" size={15} color={theme.accentText} />
               <Text style={[styles.readonlyNoticeText, { color: theme.textSecondary }]}>
-                Chế độ xem chung của lớp · Đăng nhập tài khoản lớp 10T4 để đăng ảnh Thời khóa biểu mới nhất.
+                Chế độ xem chung của lớp · Đăng nhập tài khoản lớp 10T4 để đăng ảnh Thời khóa biểu
+                mới nhất.
               </Text>
             </View>
           )}
@@ -459,7 +535,7 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
           {/* Big Uncropped Timetable Photo Frame */}
           <Pressable
             disabled={Boolean(activeTimetablePhoto.pending) || isDeletingActive}
-            onPress={() => setPreviewOpen(true)}
+            onPress={() => setPreviewItem(activeTimetablePhoto)}
             accessibilityRole="button"
             accessibilityLabel="Phóng to xem rõ ảnh Thời khóa biểu"
             style={({ pressed }) => [
@@ -529,42 +605,63 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
             />
           </View>
 
-          {/* Open Timetable Info Notice */}
-          <View
-            style={[
-              styles.lockNotice,
-              { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-            ]}>
-            <Ionicons
-              name="people-outline"
-              size={14}
-              color={theme.accentText}
-            />
-            <Text style={[styles.lockNoticeText, { color: theme.textSecondary }]}>
-              Đang hiển thị 1/1 ảnh Thời khóa biểu cho cả lớp — mọi thành viên đều có thể đăng ảnh mới để cập nhật (ảnh cũ tự động được thay thế gọn gàng).
-            </Text>
-          </View>
-
-          {/* Action Bar: Zoom Fullscreen, Open Drive, Delete Timetable Photo */}
+          {/* Action Bar: Zoom Fullscreen, 1-Tap Bookmark, Open Drive, Delete Timetable Photo */}
           {!activeTimetablePhoto.pending ? (
             <>
               <View style={styles.actionRow}>
                 <Button
-                  label={'Phóng to xem rõ'}
+                  label={'Phóng to'}
                   icon={'expand-outline'}
                   size={'sm'}
                   style={styles.flex}
                   disabled={isDeletingActive}
-                  onPress={() => setPreviewOpen(true)}
+                  onPress={() => setPreviewItem(activeTimetablePhoto)}
                 />
-                <Button
-                  label={'Mở trên Drive'}
-                  variant={'soft'}
-                  icon={'open-outline'}
-                  size={'sm'}
+
+                <Pressable
+                  disabled={isDeletingActive}
+                  onPress={() => handleToggleSavePhoto(activeTimetablePhoto)}
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    activeSaved ? 'Bỏ lưu ảnh Thời khóa biểu' : 'Lưu ảnh Thời khóa biểu'
+                  }
+                  style={({ pressed }) => [
+                    styles.savePillBtn,
+                    {
+                      backgroundColor: activeSaved
+                        ? theme.accentSoft
+                        : theme.backgroundElement,
+                      borderColor: activeSaved ? `${theme.accent}55` : theme.border,
+                    },
+                    pressed && styles.pressed,
+                  ]}>
+                  <Ionicons
+                    name={activeSaved ? 'bookmark' : 'bookmark-outline'}
+                    size={15}
+                    color={activeSaved ? theme.accent : theme.textSecondary}
+                  />
+                  <Text
+                    style={[
+                      styles.savePillText,
+                      { color: activeSaved ? theme.accentText : theme.textSecondary },
+                    ]}>
+                    {activeSaved ? 'Đã lưu' : 'Lưu'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
                   disabled={isDeletingActive}
                   onPress={() => openLink(activeTimetablePhoto.driveUrl)}
-                />
+                  accessibilityRole="button"
+                  accessibilityLabel="Mở ảnh Thời khóa biểu trên Google Drive"
+                  style={({ pressed }) => [
+                    styles.iconPillBtn,
+                    { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+                    pressed && styles.pressed,
+                  ]}>
+                  <Ionicons name="open-outline" size={16} color={theme.textSecondary} />
+                </Pressable>
+
                 {canDeleteActive ? (
                   isDeletingActive ? (
                     <View style={[styles.deletingPill, { backgroundColor: theme.dangerSoft }]}>
@@ -573,12 +670,14 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
                     </View>
                   ) : (
                     <ConfirmActionButton
-                      label={'Xoá ảnh TKB'}
-                      confirmLabel={'Xác nhận xoá?'}
+                      label={'Xoá TKB'}
+                      confirmLabel={'Xác nhận?'}
                       size={'md'}
-                      onConfirm={() => void handleDeleteTimetablePhoto(activeTimetablePhoto)}
+                      onConfirm={() => void handleDeletePhoto(activeTimetablePhoto)}
                       accessibilityLabel={'Xoá sạch ảnh Thời khóa biểu khỏi thư viện và Google Drive'}
-                      confirmAccessibilityLabel={'Nhấn lại để xoá sạch ảnh Thời khóa biểu khỏi thư viện và Google Drive'}
+                      confirmAccessibilityLabel={
+                        'Nhấn lại để xoá sạch ảnh Thời khóa biểu khỏi thư viện và Google Drive'
+                      }
                       disabled={isDeletingActive}
                     />
                   )
@@ -607,36 +706,148 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
         </View>
       )}
 
-      {/* Fullscreen High-Clarity Timetable Viewer Modal */}
+      {/* Compact Recent Class Photos Strip (each with 1-tap Bookmark — ZERO nested Pressables) */}
+      {recentClassPhotos.length > 0 ? (
+        <View style={[styles.recentSection, { borderTopColor: theme.border }]}>
+          <View style={styles.recentHeader}>
+            <View style={styles.recentTitleRow}>
+              <Ionicons name="images-outline" size={14.5} color={theme.accent} />
+              <Text style={[styles.recentTitle, { color: theme.text }]}>
+                {`Ảnh lớp gần đây (${recentClassPhotos.length})`}
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => router.push('/gallery' as never)}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Xem tất cả ảnh lớp">
+              <Text style={[styles.recentSeeAll, { color: theme.accentText }]}>Xem tất cả →</Text>
+            </Pressable>
+          </View>
+
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.recentStrip}>
+            {recentClassPhotos.map((photo) => {
+              const saved = isSaved('photo', getPhotoSaveRefId(photo));
+              return (
+                <View
+                  key={photo.id}
+                  style={[
+                    styles.recentCard,
+                    { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+                  ]}>
+                  <Pressable
+                    onPress={() => setPreviewItem(photo)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Xem ảnh ${photo.caption || photo.fileName}`}
+                    style={({ pressed }) => [styles.recentThumbPress, pressed && styles.pressed]}>
+                    <DriveImage
+                      driveFileId={photo.driveFileId}
+                      primaryUri={photo.imageUrl}
+                      localUri={photo.localPreviewUri}
+                      width={480}
+                      contentFit="cover"
+                      style={styles.recentThumbImg}
+                    />
+                    <View pointerEvents="none" style={styles.recentCaptionBar}>
+                      <Text style={styles.recentCaptionText} numberOfLines={1}>
+                        {photo.caption?.trim() || photo.uploaderName}
+                      </Text>
+                    </View>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={() => handleToggleSavePhoto(photo)}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      saved
+                        ? `Bỏ lưu ${photo.caption || photo.fileName}`
+                        : `Lưu ${photo.caption || photo.fileName} vào Kho Đã Lưu`
+                    }
+                    style={({ pressed }) => [
+                      styles.recentBookmarkBtn,
+                      {
+                        backgroundColor: saved
+                          ? theme.accent
+                          : 'rgba(15, 23, 42, 0.68)',
+                      },
+                      pressed && styles.pressed,
+                    ]}>
+                    <Ionicons
+                      name={saved ? 'bookmark' : 'bookmark-outline'}
+                      size={13.5}
+                      color="#FFFFFF"
+                    />
+                  </Pressable>
+                </View>
+              );
+            })}
+          </ScrollView>
+        </View>
+      ) : null}
+
+      {/* Fullscreen High-Clarity Photo Viewer Modal (Timetable OR Recent Photo) */}
       <Modal
         visible={modalVisible}
         transparent
         animationType="fade"
-        onRequestClose={() => setPreviewOpen(false)}>
+        onRequestClose={() => setPreviewItem(null)}>
         <View
           style={[
             styles.modalBackdrop,
             { backgroundColor: isDark ? 'rgba(2, 6, 23, 0.94)' : 'rgba(15, 23, 42, 0.88)' },
           ]}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setPreviewOpen(false)} />
-          {activeTimetablePhoto ? (
-            <View style={[styles.modalCard, { backgroundColor: theme.card, borderColor: theme.border }]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setPreviewItem(null)} />
+          {previewItem ? (
+            <View
+              style={[
+                styles.modalCard,
+                { backgroundColor: theme.card, borderColor: theme.border },
+              ]}>
               <View style={styles.modalHead}>
                 <View style={styles.flex}>
                   <Text style={[styles.modalTitle, { color: theme.text }]} numberOfLines={1}>
-                    {`Thời khóa biểu lớp ${classInfo.name}`}
+                    {previewIsTkb
+                      ? `Thời khóa biểu lớp ${classInfo.name}`
+                      : previewItem.caption?.trim() || previewItem.fileName}
                   </Text>
-                  <Text style={{ color: theme.textSecondary, fontSize: 12 }}>
-                    {`${activeTimetablePhoto.uploaderName} · ${formatUploaderRoleLabel(activeTimetablePhoto.uploaderRole, activeTimetablePhoto.uploaderSubject)}`}
+                  <Text style={{ color: theme.textSecondary, fontSize: 12 }} numberOfLines={1}>
+                    {`${previewItem.uploaderName} · ${formatUploaderRoleLabel(previewItem.uploaderRole, previewItem.uploaderSubject)}`}
                   </Text>
                 </View>
-                <Badge
-                  label={formatShortTime(activeTimetablePhoto.createdAt) || '1/1 TKB'}
-                  color={'accentText'}
-                  soft={'accentSoft'}
-                />
+
                 <Pressable
-                  onPress={() => setPreviewOpen(false)}
+                  onPress={() => handleToggleSavePhoto(previewItem)}
+                  accessibilityRole="button"
+                  accessibilityLabel={previewSaved ? 'Bỏ lưu ảnh' : 'Lưu ảnh vào Kho Đã Lưu'}
+                  style={({ pressed }) => [
+                    styles.modalBookmarkBtn,
+                    {
+                      backgroundColor: previewSaved
+                        ? theme.accentSoft
+                        : theme.backgroundElement,
+                    },
+                    pressed && styles.pressed,
+                  ]}>
+                  <Ionicons
+                    name={previewSaved ? 'bookmark' : 'bookmark-outline'}
+                    size={16}
+                    color={previewSaved ? theme.accent : theme.textSecondary}
+                  />
+                  <Text
+                    style={[
+                      styles.modalBookmarkText,
+                      { color: previewSaved ? theme.accentText : theme.textSecondary },
+                    ]}>
+                    {previewSaved ? 'Đã lưu' : 'Lưu'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  onPress={() => setPreviewItem(null)}
                   accessibilityRole="button"
                   accessibilityLabel="Đóng chế độ toàn màn hình"
                   style={[styles.closeCircle, { backgroundColor: theme.backgroundElement }]}>
@@ -645,9 +856,9 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
               </View>
 
               <DriveImage
-                driveFileId={activeTimetablePhoto.driveFileId}
-                primaryUri={activeTimetablePhoto.imageUrl}
-                localUri={activeTimetablePhoto.localPreviewUri}
+                driveFileId={previewItem.driveFileId}
+                primaryUri={previewItem.imageUrl}
+                localUri={previewItem.localPreviewUri}
                 width={1600}
                 contentFit="contain"
                 style={[styles.modalImage, { backgroundColor: boardCanvasBg }]}
@@ -659,24 +870,26 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
                   icon={'open-outline'}
                   size={'sm'}
                   style={styles.flex}
-                  disabled={isDeletingActive}
-                  onPress={() => openLink(activeTimetablePhoto.driveUrl)}
+                  disabled={isDeletingPreview}
+                  onPress={() => openLink(previewItem.driveUrl)}
                 />
-                {canDeleteActive ? (
-                  isDeletingActive ? (
+                {previewCanDelete ? (
+                  isDeletingPreview ? (
                     <View style={[styles.deletingPill, { backgroundColor: theme.dangerSoft }]}>
                       <ActivityIndicator size="small" color={theme.danger} />
                       <Text style={[styles.deletingText, { color: theme.danger }]}>Đang xoá...</Text>
                     </View>
                   ) : (
                     <ConfirmActionButton
-                      label={'Xoá ảnh TKB'}
+                      label={previewIsTkb ? 'Xoá ảnh TKB' : 'Xoá ảnh'}
                       confirmLabel={'Xác nhận xoá?'}
                       size={'md'}
-                      onConfirm={() => void handleDeleteTimetablePhoto(activeTimetablePhoto)}
-                      accessibilityLabel={'Xoá sạch ảnh Thời khóa biểu khỏi thư viện và Google Drive'}
-                      confirmAccessibilityLabel={'Nhấn lại để xoá sạch ảnh Thời khóa biểu khỏi thư viện và Google Drive'}
-                      disabled={isDeletingActive}
+                      onConfirm={() => void handleDeletePhoto(previewItem)}
+                      accessibilityLabel={'Xoá sạch ảnh khỏi thư viện và Google Drive'}
+                      confirmAccessibilityLabel={
+                        'Nhấn lại để xoá sạch ảnh khỏi thư viện và Google Drive'
+                      }
+                      disabled={isDeletingPreview}
                     />
                   )
                 ) : null}
@@ -690,103 +903,61 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
 });
 
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
-  card: { gap: Spacing.two + 4 },
-  banner: {
-    borderRadius: Radius.lg,
-    padding: Spacing.three,
-    gap: Spacing.two + 2,
-    overflow: 'hidden',
-  },
-  bannerOrbA: {
-    position: 'absolute',
-    width: 150,
-    height: 150,
-    borderRadius: 75,
-    top: -60,
-    right: -35,
-    backgroundColor: 'rgba(255,255,255,0.16)',
-  },
-  bannerOrbB: {
-    position: 'absolute',
-    width: 110,
-    height: 110,
-    borderRadius: 55,
-    bottom: -50,
-    left: -25,
-    backgroundColor: 'rgba(255,255,255,0.1)',
-  },
-  bannerTop: {
+  flex: { flex: 1, minWidth: 0 },
+  card: { gap: 12, padding: 14 },
+
+  /* Clean Social Header */
+  headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
+    gap: 10,
   },
-  livePill: {
+  headerIconWell: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerTitle: {
+    fontSize: 15.5,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+  },
+  headerStatusRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    backgroundColor: 'rgba(255,255,255,0.2)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.34)',
-    paddingHorizontal: 9,
-    paddingVertical: 3.5,
-    borderRadius: Radius.pill,
+    gap: 5,
+    marginTop: 2,
   },
   liveDot: {
     width: 7,
     height: 7,
     borderRadius: 3.5,
-    backgroundColor: '#34D399',
   },
-  livePillText: {
-    color: '#FFFFFF',
-    fontSize: 10,
-    fontWeight: '900',
-    letterSpacing: 0.5,
+  headerSub: {
+    fontSize: 12,
+    fontWeight: '500',
+    flexShrink: 1,
   },
   seeAllPill: {
-    backgroundColor: 'rgba(0,0,0,0.22)',
-    paddingHorizontal: 10,
-    paddingVertical: 4,
+    paddingHorizontal: 11,
+    height: 32,
     borderRadius: Radius.pill,
-  },
-  seeAllPillText: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  bannerBody: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.two + 2,
-  },
-  bannerIconWell: {
-    width: 44,
-    height: 44,
-    borderRadius: Radius.md,
-    backgroundColor: 'rgba(255,255,255,0.22)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.34)',
+    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  bannerTitle: {
-    color: '#FFFFFF',
-    fontSize: 16.5,
-    fontWeight: '900',
-    letterSpacing: -0.3,
-  },
-  bannerSub: {
-    color: 'rgba(255,255,255,0.9)',
+  seeAllPillText: {
     fontSize: 12,
-    lineHeight: 17,
-    marginTop: 2,
+    fontWeight: '700',
   },
+
+  /* Empty State */
   emptyBoard: {
-    minHeight: 340,
-    borderRadius: Radius.xl,
-    borderWidth: 1.5,
+    minHeight: 300,
+    borderRadius: Radius.lg,
+    borderWidth: 1.2,
     borderStyle: 'dashed',
     padding: Spacing.four,
     alignItems: 'center',
@@ -794,16 +965,16 @@ const styles = StyleSheet.create({
     gap: Spacing.two + 2,
   },
   emptyIconCircle: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
+    width: 60,
+    height: 60,
+    borderRadius: 30,
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 4,
+    marginBottom: 2,
   },
   emptyTitle: {
-    fontSize: 16.5,
-    fontWeight: '900',
+    fontSize: 16,
+    fontWeight: '800',
     textAlign: 'center',
   },
   emptySub: {
@@ -815,7 +986,7 @@ const styles = StyleSheet.create({
   uploadBtnWrap: {
     width: '100%',
     maxWidth: 340,
-    marginTop: Spacing.two,
+    marginTop: Spacing.one,
   },
   readonlyNotice: {
     flexDirection: 'row',
@@ -834,14 +1005,16 @@ const styles = StyleSheet.create({
     lineHeight: 17,
     fontWeight: '600',
   },
+
+  /* Active Timetable Board */
   activeBoardWrap: {
-    gap: Spacing.two + 2,
+    gap: 10,
   },
   boardFrame: {
     width: '100%',
-    height: Platform.OS === 'web' ? 420 : 360,
-    borderRadius: Radius.xl,
-    borderWidth: 1.5,
+    height: Platform.OS === 'web' ? 400 : 340,
+    borderRadius: Radius.lg,
+    borderWidth: 1,
     overflow: 'hidden',
   },
   boardImage: {
@@ -937,26 +1110,33 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     flexShrink: 1,
   },
-  lockNotice: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    borderRadius: Radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  lockNoticeText: {
-    flex: 1,
-    fontSize: 12,
-    lineHeight: 17,
-    fontWeight: '600',
-  },
   actionRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     alignItems: 'center',
-    gap: Spacing.two,
+    gap: 8,
+  },
+  savePillBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    height: 38,
+    paddingHorizontal: 12,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  savePillText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  iconPillBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   deletingPill: {
     flexDirection: 'row',
@@ -971,6 +1151,79 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '800',
   },
+
+  /* Recent Class Photos Horizontal Strip */
+  recentSection: {
+    gap: 10,
+    paddingTop: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  recentHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  recentTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  recentTitle: {
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  recentSeeAll: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  recentStrip: {
+    gap: 9,
+    paddingRight: 4,
+  },
+  recentCard: {
+    width: 148,
+    height: 112,
+    borderRadius: Radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  recentThumbPress: {
+    width: '100%',
+    height: '100%',
+  },
+  recentThumbImg: {
+    width: '100%',
+    height: '100%',
+  },
+  recentCaptionBar: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    backgroundColor: 'rgba(15, 23, 42, 0.64)',
+  },
+  recentCaptionText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  recentBookmarkBtn: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    zIndex: 2,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  /* Fullscreen Modal */
   modalBackdrop: {
     flex: 1,
     justifyContent: 'center',
@@ -989,11 +1242,23 @@ const styles = StyleSheet.create({
   modalHead: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.two,
+    gap: 8,
   },
   modalTitle: {
-    fontSize: 16,
-    fontWeight: '900',
+    fontSize: 15.5,
+    fontWeight: '800',
+  },
+  modalBookmarkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 11,
+    height: 34,
+    borderRadius: Radius.pill,
+  },
+  modalBookmarkText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   closeCircle: {
     width: 34,
@@ -1004,13 +1269,14 @@ const styles = StyleSheet.create({
   },
   modalImage: {
     width: '100%',
-    height: Platform.OS === 'web' ? 540 : 440,
+    height: Platform.OS === 'web' ? 520 : 420,
     borderRadius: Radius.lg,
   },
   modalActions: {
     flexDirection: 'row',
     flexWrap: 'wrap',
+    alignItems: 'center',
     gap: Spacing.two,
   },
-  pressed: { opacity: 0.88, transform: [{ scale: 0.99 }] },
+  pressed: { opacity: 0.85, transform: [{ scale: 0.985 }] },
 });

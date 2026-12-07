@@ -24,12 +24,13 @@ const COMPOSER_ACTIONS: {
   label: string;
   icon: IoniconName;
   color: ThemeColor;
+  soft: ThemeColor;
   route: string;
 }[] = [
-  { key: 'post', label: 'Đăng tin', icon: 'megaphone-outline', color: 'accent', route: '/announcements' },
-  { key: 'points', label: 'Ghi điểm', icon: 'add-circle-outline', color: 'success', route: '/entry-form' },
-  { key: 'photos', label: 'Ảnh lớp', icon: 'images-outline', color: 'purple', route: '/gallery' },
-  { key: 'kudos', label: 'Kudos', icon: 'heart-outline', color: 'danger', route: '/kudos' },
+  { key: 'post', label: 'Đăng tin', icon: 'megaphone-outline', color: 'accent', soft: 'accentSoft', route: '/announcements' },
+  { key: 'points', label: 'Ghi điểm', icon: 'add-circle-outline', color: 'success', soft: 'successSoft', route: '/entry-form' },
+  { key: 'photos', label: 'Ảnh lớp', icon: 'images-outline', color: 'purple', soft: 'purpleSoft', route: '/gallery' },
+  { key: 'kudos', label: 'Kudos', icon: 'heart-outline', color: 'danger', soft: 'dangerSoft', route: '/kudos' },
 ];
 
 /**
@@ -83,7 +84,9 @@ export const SocialComposerCard = memo(function SocialComposerCard({
               styles.actionBtn,
               pressed && { backgroundColor: theme.backgroundElement },
             ]}>
-            <Ionicons name={action.icon} size={17} color={theme[action.color]} />
+            <View style={[styles.actionIconDot, { backgroundColor: theme[action.soft] }]}>
+              <Ionicons name={action.icon} size={15} color={theme[action.color]} />
+            </View>
             <Text style={[styles.actionLabel, { color: theme.textSecondary }]} numberOfLines={1}>
               {action.label}
             </Text>
@@ -125,7 +128,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 2,
+    gap: 3,
   },
   actionBtn: {
     flex: 1,
@@ -133,10 +136,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
-    paddingVertical: 7,
-    paddingHorizontal: 2,
-    borderRadius: Radius.sm,
+    gap: 5,
+    paddingVertical: 6,
+    paddingHorizontal: 3,
+    borderRadius: Radius.md,
+  },
+  actionIconDot: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
   },
   actionLabel: {
     fontSize: 11.5,

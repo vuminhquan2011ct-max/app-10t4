@@ -1,19 +1,45 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { router } from 'expo-router';
-import { memo } from 'react';
+import { memo, useCallback } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
+import type { LightboxPhotoItem } from '@/components/social/social-photo-lightbox';
 import { Avatar } from '@/components/ui/avatar';
 import { Card } from '@/components/ui/card';
-import { DriveAttachmentList } from '@/components/ui/drive-attachment-list';
+import { DriveAttachmentList, DriveImage } from '@/components/ui/drive-attachment-list';
+import { useToast } from '@/components/ui/toast';
 import { ENTRY_KINDS, formatSignedPoints } from '@/constants/entry-meta';
-import { Radius, Spacing } from '@/constants/theme';
+import { Radius } from '@/constants/theme';
 import { ANNOUNCEMENT_TAGS, KUDOS_STICKERS } from '@/constants/utilities-meta';
 import { useTheme } from '@/hooks/use-theme';
 import { relativeDay } from '@/lib/date';
-import type { Announcement, Entry, KudosItem, Poll, Student } from '@/types/models';
+import {
+  DRIVE_CONFIG,
+  buildDriveThumbnailUrl,
+  buildDriveViewUrl,
+  extractDriveFileId,
+  formatBytes,
+} from '@/lib/drive';
+import { shareOrCopyText } from '@/lib/export';
+import { sanitizeHttpUrl } from '@/lib/url-safety';
+import { useSaved, type SavedItemKind } from '@/store/saved-store';
+import type {
+  Announcement,
+  DriveAttachment,
+  Entry,
+  KudosItem,
+  Poll,
+  Student,
+} from '@/types/models';
 
-export type SocialFeedFilter = 'all' | 'announcement' | 'entry' | 'kudos';
+export type SocialFeedFilter =
+  | 'all'
+  | 'pinned'
+  | 'announcement'
+  | 'kudos'
+  | 'entry'
+  | 'poll'
+  | 'saved';
 
 export type SocialFeedItem =
   | { kind: 'announcement'; id: string; sortTs: number; pinned?: boolean; data: Announcement }
@@ -51,12 +77,76 @@ export function buildUnifiedSocialFeed(params: {
   kudos: KudosItem[];
   entries: Entry[];
   filter: SocialFeedFilter;
+  isSaved?: (kind: SavedItemKind, refId: string) => boolean;
 }): SocialFeedItem[] {
-  const { announcements, polls, kudos, entries, filter } = params;
+  const { announcements, polls, kudos, entries, filter, isSaved } = params;
   const list: SocialFeedItem[] = [];
 
+  if (filter === 'saved') {
+    if (!isSaved) return [];
+
+    for (const ann of announcements) {
+      if (isSaved('announcement', ann.id)) {
+        list.push({
+          kind: 'announcement',
+          id: `ann:${ann.id}`,
+          sortTs: parseIsoMs(ann.createdAt),
+          pinned: ann.pinned,
+          data: ann,
+        });
+      }
+    }
+    for (const poll of polls) {
+      if (isSaved('poll', poll.id)) {
+        list.push({
+          kind: 'poll',
+          id: `poll:${poll.id}`,
+          sortTs: parseIsoMs(poll.createdAt),
+          data: poll,
+        });
+      }
+    }
+    for (const item of kudos) {
+      if (isSaved('kudos', item.id)) {
+        list.push({
+          kind: 'kudos',
+          id: `kudos:${item.id}`,
+          sortTs: parseIsoMs(item.createdAt),
+          data: item,
+        });
+      }
+    }
+    for (const entry of entries) {
+      if (entry.status === 'approved' && isSaved('entry', entry.id)) {
+        list.push({
+          kind: 'entry',
+          id: `entry:${entry.id}`,
+          sortTs: parseIsoMs(entry.createdAt) || parseIsoMs(entry.date),
+          data: entry,
+        });
+      }
+    }
+
+    return list.sort((a, b) => b.sortTs - a.sortTs);
+  }
+
+  if (filter === 'pinned') {
+    for (const ann of announcements) {
+      if (!ann.pinned) continue;
+      list.push({
+        kind: 'announcement',
+        id: `ann:${ann.id}`,
+        sortTs: parseIsoMs(ann.createdAt),
+        pinned: true,
+        data: ann,
+      });
+    }
+    return list.sort((a, b) => b.sortTs - a.sortTs);
+  }
+
   if (filter === 'all' || filter === 'announcement') {
-    for (const ann of announcements.slice(0, 14)) {
+    const cap = filter === 'announcement' ? 24 : 14;
+    for (const ann of announcements.slice(0, cap)) {
       list.push({
         kind: 'announcement',
         id: `ann:${ann.id}`,
@@ -67,8 +157,12 @@ export function buildUnifiedSocialFeed(params: {
     }
   }
 
-  if (filter === 'all') {
-    for (const poll of polls.filter((p) => !p.closed).slice(0, 2)) {
+  if (filter === 'all' || filter === 'poll') {
+    const sourcePolls =
+      filter === 'poll'
+        ? [...polls.filter((p) => !p.closed), ...polls.filter((p) => p.closed)].slice(0, 12)
+        : polls.filter((p) => !p.closed).slice(0, 3);
+    for (const poll of sourcePolls) {
       list.push({
         kind: 'poll',
         id: `poll:${poll.id}`,
@@ -79,7 +173,8 @@ export function buildUnifiedSocialFeed(params: {
   }
 
   if (filter === 'all' || filter === 'kudos') {
-    for (const item of kudos.slice(0, 10)) {
+    const cap = filter === 'kudos' ? 18 : 10;
+    for (const item of kudos.slice(0, cap)) {
       list.push({
         kind: 'kudos',
         id: `kudos:${item.id}`,
@@ -90,7 +185,8 @@ export function buildUnifiedSocialFeed(params: {
   }
 
   if (filter === 'all' || filter === 'entry') {
-    const approvedEntries = entries.filter((e) => e.status === 'approved').slice(0, 14);
+    const cap = filter === 'entry' ? 24 : 14;
+    const approvedEntries = entries.filter((e) => e.status === 'approved').slice(0, cap);
     for (const entry of approvedEntries) {
       list.push({
         kind: 'entry',
@@ -121,6 +217,7 @@ type SocialFeedPostProps = {
   onAcknowledgeAnnouncement: (id: string) => void;
   onClapKudos: (id: string) => void;
   onVotePoll: (pollId: string, optionId: string) => void;
+  onOpenPhoto?: (photo: LightboxPhotoItem) => void;
 };
 
 function authorRoleBadgeLabel(ann: Announcement): string {
@@ -133,9 +230,41 @@ function authorRoleBadgeLabel(ann: Announcement): string {
   return 'Thông báo';
 }
 
+function buildLightboxItemFromAttachment(
+  photo: DriveAttachment,
+  ann: Announcement,
+  nowMs: number,
+): LightboxPhotoItem | null {
+  const safeThumb = sanitizeHttpUrl(photo.thumbnailUrl);
+  const safeUrl = sanitizeHttpUrl(photo.url);
+  if (!safeThumb && !safeUrl) return null;
+
+  const driveId =
+    (safeUrl ? extractDriveFileId(safeUrl) : null) ||
+    (safeThumb ? extractDriveFileId(safeThumb) : null) ||
+    (/^[a-zA-Z0-9_-]{18,}$/.test(photo.id) ? photo.id : null);
+  const safeCdn = driveId ? sanitizeHttpUrl(buildDriveThumbnailUrl(driveId, 1600)) : undefined;
+  const imageUrl = safeCdn ?? safeThumb ?? safeUrl;
+  if (!imageUrl) return null;
+
+  const driveUrl = safeUrl ?? (driveId ? sanitizeHttpUrl(buildDriveViewUrl(driveId)) : undefined);
+  return {
+    id: driveId || photo.id,
+    title: ann.title,
+    caption: photo.name?.trim() ? `${ann.title} · ${photo.name.trim()}` : ann.title,
+    imageUrl,
+    driveUrl,
+    driveFileId: driveId || null,
+    author: ann.author || 'Giáo viên chủ nhiệm',
+    dateLabel: formatSocialTime(ann.createdAt, nowMs),
+    route: '/announcements',
+  };
+}
+
 /**
  * Clean, airy Threads / modern Facebook post card for the unified Home stream
- * supporting class announcements, kudos shoutouts, approved entries, and live polls.
+ * supporting class announcements (with inline lightbox photo previews), kudos
+ * shoutouts, approved entries, and live polls — each with 1-tap Bookmark & Share.
  */
 export const SocialFeedPost = memo(function SocialFeedPost({
   item,
@@ -149,8 +278,25 @@ export const SocialFeedPost = memo(function SocialFeedPost({
   onAcknowledgeAnnouncement,
   onClapKudos,
   onVotePoll,
+  onOpenPhoto,
 }: SocialFeedPostProps) {
   const theme = useTheme();
+  const { showToast } = useToast();
+  const { isSaved, toggleSaved } = useSaved();
+
+  const handleShareText = useCallback(
+    async (text: string, title: string) => {
+      const res = await shareOrCopyText(text, title);
+      if (res === 'copied') {
+        showToast('Đã sao chép nội dung bài viết!', 'info');
+      } else if (res === 'shared') {
+        showToast('Đã mở chia sẻ bài viết!', 'info');
+      } else {
+        showToast('Không thể sao chép nội dung lúc này', 'warning');
+      }
+    },
+    [showToast],
+  );
 
   if (item.kind === 'announcement') {
     const ann = item.data;
@@ -159,6 +305,52 @@ export const SocialFeedPost = memo(function SocialFeedPost({
     const ackList = ann.acknowledgedBy ?? [];
     const isAcked = Boolean(voterKey && ackList.includes(voterKey));
     const replyCount = ann.replies?.length ?? 0;
+    const saved = isSaved('announcement', ann.id);
+
+    const allAttachments = ann.attachments ?? [];
+    const photoAttachments = allAttachments.filter((a) => a.kind === 'photo');
+    const otherAttachments = allAttachments.filter((a) => a.kind !== 'photo');
+    const visiblePhotos = photoAttachments.slice(0, 4);
+    const extraPhotoCount = Math.max(0, photoAttachments.length - 4);
+    const firstPhoto = photoAttachments[0];
+    const firstPhotoDriveId = firstPhoto
+      ? extractDriveFileId(firstPhoto.url) || extractDriveFileId(firstPhoto.thumbnailUrl ?? '')
+      : null;
+    const firstSafeImageUrl = firstPhoto
+      ? sanitizeHttpUrl(firstPhoto.thumbnailUrl) ??
+        (firstPhotoDriveId
+          ? sanitizeHttpUrl(buildDriveThumbnailUrl(firstPhotoDriveId, 800))
+          : undefined) ??
+        sanitizeHttpUrl(firstPhoto.url)
+      : undefined;
+    const firstSafeAttachmentUrl = sanitizeHttpUrl(allAttachments[0]?.url);
+
+    const handleToggleSaveAnn = () => {
+      const nextSaved = toggleSaved({
+        kind: 'announcement',
+        refId: ann.id,
+        title: ann.title,
+        subtitle: `${roleLabel} · ${tagMeta.label}`,
+        preview: ann.content?.trim() || undefined,
+        imageUrl: firstSafeImageUrl,
+        url: firstSafeAttachmentUrl,
+        author: ann.author || 'Giáo viên chủ nhiệm',
+        route: '/announcements',
+        tag: ann.tag === 'exam' ? 'exam' : 'important',
+      });
+      showToast(
+        nextSaved ? 'Đã lưu thông báo vào Kho Lưu Trữ!' : 'Đã bỏ lưu thông báo',
+        nextSaved ? 'success' : 'info',
+      );
+    };
+
+    const sharePayload = [
+      `📢 ${ann.title}`,
+      ann.content?.trim() || null,
+      `— ${ann.author || 'GVCN'} (${roleLabel})`,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     return (
       <Card style={styles.postCard}>
@@ -177,9 +369,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
                     {roleLabel}
                   </Text>
                 </View>
-                {ann.pinned ? (
-                  <Ionicons name="pin" size={13} color={theme.accent} />
-                ) : null}
+                {ann.pinned ? <Ionicons name="pin" size={13} color={theme.accent} /> : null}
               </View>
               <View style={styles.subLine}>
                 <Text style={[styles.timeText, { color: theme.textMuted }]}>
@@ -214,9 +404,74 @@ export const SocialFeedPost = memo(function SocialFeedPost({
           </View>
         </Pressable>
 
-        {ann.attachments && ann.attachments.length > 0 ? (
+        {/* Inline Crisp Photo Preview Thumbnails -> opens SocialPhotoLightbox */}
+        {visiblePhotos.length > 0 ? (
+          <View style={styles.photoGrid}>
+            {visiblePhotos.map((photo, idx) => {
+              const safeUrl = sanitizeHttpUrl(photo.url);
+              const safeThumb = sanitizeHttpUrl(photo.thumbnailUrl);
+              const safePreview = safeThumb ?? safeUrl;
+              const driveId =
+                (safeUrl ? extractDriveFileId(safeUrl) : null) ||
+                (safeThumb ? extractDriveFileId(safeThumb) : null) ||
+                null;
+              const lightboxItem = buildLightboxItemFromAttachment(photo, ann, nowMs);
+              const isLastWithMore = idx === visiblePhotos.length - 1 && extraPhotoCount > 0;
+
+              return (
+                <Pressable
+                  key={photo.id}
+                  disabled={!lightboxItem}
+                  onPress={() => {
+                    if (lightboxItem) {
+                      onOpenPhoto?.(lightboxItem);
+                    }
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Xem lớn ảnh ${photo.name || ann.title}`}
+                  style={({ pressed }) => [
+                    styles.photoTile,
+                    visiblePhotos.length === 1 && styles.photoTileSingle,
+                    { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+                    pressed && styles.pressedSoft,
+                  ]}>
+                  {safePreview || driveId ? (
+                    <DriveImage
+                      driveFileId={driveId}
+                      primaryUri={safePreview}
+                      width={visiblePhotos.length === 1 ? 1000 : 600}
+                      contentFit="cover"
+                      style={styles.photoImg}
+                    />
+                  ) : null}
+
+                  <View pointerEvents="none" style={styles.photoPillLeft}>
+                    <Ionicons name="cloud-done" size={10} color="#FFFFFF" />
+                    <Text style={styles.photoPillText} numberOfLines={1}>
+                      {photo.sizeBytes ? formatBytes(photo.sizeBytes) : DRIVE_CONFIG.folderName}
+                    </Text>
+                  </View>
+
+                  <View pointerEvents="none" style={styles.photoExpandBadge}>
+                    <Ionicons name="expand-outline" size={12} color="#FFFFFF" />
+                  </View>
+
+                  {isLastWithMore ? (
+                    <View
+                      pointerEvents="none"
+                      style={[StyleSheet.absoluteFill, styles.morePhotosOverlay]}>
+                      <Text style={styles.morePhotosText}>{`+${extraPhotoCount}`}</Text>
+                    </View>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
+
+        {otherAttachments.length > 0 ? (
           <View style={styles.attachmentsWrap}>
-            <DriveAttachmentList attachments={ann.attachments} />
+            <DriveAttachmentList attachments={otherAttachments} />
           </View>
         ) : null}
 
@@ -231,7 +486,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
               size={16}
               color={ann.likes > 0 ? theme.danger : theme.textMuted}
             />
-            <Text style={[styles.footerText, { color: theme.textSecondary }]}>
+            <Text style={[styles.footerText, { color: theme.textSecondary }]} numberOfLines={1}>
               {ann.likes > 0 ? String(ann.likes) : 'Thích'}
             </Text>
           </Pressable>
@@ -242,7 +497,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
             accessibilityLabel="Phản hồi thông báo"
             style={({ pressed }) => [styles.footerAction, pressed && styles.pressed]}>
             <Ionicons name="chatbubble-outline" size={15} color={theme.textMuted} />
-            <Text style={[styles.footerText, { color: theme.textSecondary }]}>
+            <Text style={[styles.footerText, { color: theme.textSecondary }]} numberOfLines={1}>
               {replyCount > 0 ? String(replyCount) : 'Phản hồi'}
             </Text>
           </Pressable>
@@ -261,17 +516,43 @@ export const SocialFeedPost = memo(function SocialFeedPost({
               style={[
                 styles.footerText,
                 { color: isAcked ? theme.accentText : theme.textSecondary },
-              ]}>
+              ]}
+              numberOfLines={1}>
               {ackList.length > 0 ? `Đã xem (${ackList.length})` : 'Đã xem'}
             </Text>
           </Pressable>
 
-          <Pressable
-            onPress={() => router.push('/announcements' as never)}
-            hitSlop={6}
-            style={({ pressed }) => [styles.openLink, pressed && styles.pressed]}>
-            <Ionicons name="chevron-forward" size={16} color={theme.textMuted} />
-          </Pressable>
+          <View style={styles.footerRight}>
+            <Pressable
+              onPress={() => void handleShareText(sharePayload, ann.title)}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Sao chép hoặc chia sẻ thông báo"
+              style={({ pressed }) => [
+                styles.footerIconBtn,
+                { backgroundColor: theme.backgroundElement },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons name="share-social-outline" size={15} color={theme.textSecondary} />
+            </Pressable>
+
+            <Pressable
+              onPress={handleToggleSaveAnn}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={saved ? 'Bỏ lưu thông báo' : 'Lưu thông báo'}
+              style={({ pressed }) => [
+                styles.footerIconBtn,
+                { backgroundColor: saved ? theme.accentSoft : theme.backgroundElement },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons
+                name={saved ? 'bookmark' : 'bookmark-outline'}
+                size={15}
+                color={saved ? theme.accent : theme.textSecondary}
+              />
+            </Pressable>
+          </View>
         </View>
       </Card>
     );
@@ -284,6 +565,26 @@ export const SocialFeedPost = memo(function SocialFeedPost({
     const recipientName = recipient?.name ?? studentNameById[k.toStudentId] ?? 'Bạn cùng lớp';
     const senderName = k.anonymous ? 'Bạn ẩn danh' : k.fromName || 'Thành viên 10T4';
     const canOpenRecipient = Boolean(canViewAll || k.toStudentId === currentStudentId);
+    const saved = isSaved('kudos', k.id);
+
+    const handleToggleSaveKudos = () => {
+      const nextSaved = toggleSaved({
+        kind: 'kudos',
+        refId: k.id,
+        title: `${senderName} → ${recipientName}`,
+        subtitle: `${sticker.emoji} ${sticker.label}`,
+        preview: k.message,
+        author: senderName,
+        route: '/kudos',
+        tag: 'important',
+      });
+      showToast(
+        nextSaved ? 'Đã lưu lời khen Kudos vào Kho Lưu Trữ!' : 'Đã bỏ lưu lời khen Kudos',
+        nextSaved ? 'success' : 'info',
+      );
+    };
+
+    const sharePayload = `${sticker.emoji} Kudos 10T4: ${senderName} gửi ${recipientName}\n“${k.message}”`;
 
     return (
       <Card style={styles.postCard}>
@@ -363,6 +664,38 @@ export const SocialFeedPost = memo(function SocialFeedPost({
             <Ionicons name="sparkles-outline" size={15} color={theme.textMuted} />
             <Text style={[styles.footerText, { color: theme.textSecondary }]}>Gửi lời khen</Text>
           </Pressable>
+
+          <View style={styles.footerRight}>
+            <Pressable
+              onPress={() => void handleShareText(sharePayload, `Kudos gửi ${recipientName}`)}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Sao chép hoặc chia sẻ lời khen Kudos"
+              style={({ pressed }) => [
+                styles.footerIconBtn,
+                { backgroundColor: theme.backgroundElement },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons name="share-social-outline" size={15} color={theme.textSecondary} />
+            </Pressable>
+
+            <Pressable
+              onPress={handleToggleSaveKudos}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={saved ? 'Bỏ lưu lời khen Kudos' : 'Lưu lời khen Kudos'}
+              style={({ pressed }) => [
+                styles.footerIconBtn,
+                { backgroundColor: saved ? theme.accentSoft : theme.backgroundElement },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons
+                name={saved ? 'bookmark' : 'bookmark-outline'}
+                size={15}
+                color={saved ? theme.accent : theme.textSecondary}
+              />
+            </Pressable>
+          </View>
         </View>
       </Card>
     );
@@ -373,6 +706,30 @@ export const SocialFeedPost = memo(function SocialFeedPost({
     const votes = poll.votes ?? {};
     const totalVotes = Object.keys(votes).length;
     const myVote = voterKey ? votes[voterKey] : undefined;
+    const saved = isSaved('poll', poll.id);
+
+    const handleToggleSavePoll = () => {
+      const nextSaved = toggleSaved({
+        kind: 'poll',
+        refId: poll.id,
+        title: poll.question,
+        subtitle: `${totalVotes} phiếu bình chọn${poll.closed ? ' · Đã đóng' : ''}`,
+        preview: poll.options.map((o) => o.label).join(' · '),
+        author: poll.author || 'Lớp 10T4',
+        route: '/polls',
+        tag: 'important',
+      });
+      showToast(
+        nextSaved ? 'Đã lưu bình chọn vào Kho Lưu Trữ!' : 'Đã bỏ lưu bình chọn',
+        nextSaved ? 'success' : 'info',
+      );
+    };
+
+    const sharePayload = [
+      `📊 Bình chọn lớp 10T4: ${poll.question}`,
+      ...poll.options.map((o, idx) => `${idx + 1}. ${o.label}`),
+      `(${totalVotes} phiếu đã tham gia)`,
+    ].join('\n');
 
     return (
       <Card style={styles.postCard}>
@@ -384,7 +741,9 @@ export const SocialFeedPost = memo(function SocialFeedPost({
                 {poll.author || 'Lớp 10T4'}
               </Text>
               <View style={[styles.rolePill, { backgroundColor: theme.purpleSoft }]}>
-                <Text style={[styles.rolePillText, { color: theme.purple }]}>Bình chọn</Text>
+                <Text style={[styles.rolePillText, { color: theme.purple }]}>
+                  {poll.closed ? 'Đã kết thúc' : 'Bình chọn'}
+                </Text>
               </View>
             </View>
             <Text style={[styles.timeText, { color: theme.textMuted }]}>
@@ -403,6 +762,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
             return (
               <Pressable
                 key={opt.id}
+                disabled={poll.closed}
                 onPress={() => onVotePoll(poll.id, opt.id)}
                 accessibilityRole="button"
                 accessibilityLabel={`Bình chọn ${opt.label}`}
@@ -453,49 +813,99 @@ export const SocialFeedPost = memo(function SocialFeedPost({
             <Ionicons name="bar-chart-outline" size={15} color={theme.accentText} />
             <Text style={[styles.footerText, { color: theme.accentText }]}>Mở trang bình chọn</Text>
           </Pressable>
+
+          <View style={styles.footerRight}>
+            <Pressable
+              onPress={() => void handleShareText(sharePayload, poll.question)}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Sao chép hoặc chia sẻ bình chọn"
+              style={({ pressed }) => [
+                styles.footerIconBtn,
+                { backgroundColor: theme.backgroundElement },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons name="share-social-outline" size={15} color={theme.textSecondary} />
+            </Pressable>
+
+            <Pressable
+              onPress={handleToggleSavePoll}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={saved ? 'Bỏ lưu bình chọn' : 'Lưu bình chọn'}
+              style={({ pressed }) => [
+                styles.footerIconBtn,
+                { backgroundColor: saved ? theme.accentSoft : theme.backgroundElement },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons
+                name={saved ? 'bookmark' : 'bookmark-outline'}
+                size={15}
+                color={saved ? theme.accent : theme.textSecondary}
+              />
+            </Pressable>
+          </View>
         </View>
       </Card>
     );
   }
 
-  // Approved Entry social card
+  // Approved Entry social card (strictly sibling Pressables — zero web nested-Pressable bubbling)
   const entry = item.data;
   const student = getStudent(entry.studentId);
   const studentName = student?.name ?? studentNameById[entry.studentId] ?? 'Thành viên lớp';
   const kindMeta = ENTRY_KINDS[entry.kind] ?? ENTRY_KINDS.achievement;
   const isNegative = entry.points < 0;
   const canOpenStudent = Boolean(canViewAll || entry.studentId === currentStudentId);
+  const saved = isSaved('entry', entry.id);
+
+  const handleToggleSaveEntry = () => {
+    const nextSaved = toggleSaved({
+      kind: 'entry',
+      refId: entry.id,
+      title: entry.title,
+      subtitle: `${studentName} · ${formatSignedPoints(entry.points)}${entry.subject ? ` · ${entry.subject}` : ''}`,
+      preview: entry.description?.trim() || undefined,
+      url: sanitizeHttpUrl(entry.proofUrl),
+      author: entry.recordedByName || studentName,
+      route: '/feed',
+      tag: entry.kind === 'study' || entry.category === 'academic' ? 'study' : 'important',
+    });
+    showToast(
+      nextSaved ? 'Đã lưu mục điểm vào Kho Lưu Trữ!' : 'Đã bỏ lưu mục điểm',
+      nextSaved ? 'success' : 'info',
+    );
+  };
+
+  const sharePayload = [
+    `🏅 ${studentName}: ${entry.title} (${formatSignedPoints(entry.points)})`,
+    entry.subject ? `Môn: ${entry.subject}` : null,
+    entry.description?.trim() || null,
+    entry.recordedByName ? `Ghi nhận bởi ${entry.recordedByName}` : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const openStudentProfile = () => {
+    if (!canOpenStudent) return;
+    router.push({ pathname: '/student/[id]', params: { id: entry.studentId } } as never);
+  };
 
   return (
     <Card style={styles.postCard}>
-      <Pressable
-        onPress={() => router.push('/feed' as never)}
-        style={({ pressed }) => [styles.postInner, pressed && styles.pressedSoft]}>
-        <View style={styles.headerRow}>
-          <Pressable
-            disabled={!canOpenStudent}
-            onPress={(e) => {
-              e.stopPropagation?.();
-              router.push({ pathname: '/student/[id]', params: { id: entry.studentId } } as never);
-            }}>
-            <Avatar name={studentName} size={38} />
-          </Pressable>
+      <View style={styles.headerRow}>
+        <Pressable
+          disabled={!canOpenStudent}
+          onPress={openStudentProfile}
+          accessibilityRole={canOpenStudent ? 'button' : undefined}
+          accessibilityLabel={canOpenStudent ? `Mở hồ sơ ${studentName}` : undefined}
+          style={({ pressed }) => [styles.entryAuthorBtn, pressed && canOpenStudent && styles.pressedSoft]}>
+          <Avatar name={studentName} size={38} />
           <View style={styles.headerMeta}>
             <View style={styles.nameLine}>
-              <Pressable
-                disabled={!canOpenStudent}
-                onPress={(e) => {
-                  e.stopPropagation?.();
-                  router.push({
-                    pathname: '/student/[id]',
-                    params: { id: entry.studentId },
-                  } as never);
-                }}
-                style={styles.nameFlex}>
-                <Text style={[styles.authorName, { color: theme.text }]} numberOfLines={1}>
-                  {studentName}
-                </Text>
-              </Pressable>
+              <Text style={[styles.authorName, { color: theme.text }]} numberOfLines={1}>
+                {studentName}
+              </Text>
             </View>
             <View style={styles.subLine}>
               <Text style={[styles.timeText, { color: theme.textMuted }]}>
@@ -520,38 +930,90 @@ export const SocialFeedPost = memo(function SocialFeedPost({
               ) : null}
             </View>
           </View>
+        </Pressable>
 
-          <View
+        <View
+          style={[
+            styles.pointsPill,
+            {
+              backgroundColor: isNegative ? theme.dangerSoft : theme.successSoft,
+            },
+          ]}>
+          <Text
             style={[
-              styles.pointsPill,
-              {
-                backgroundColor: isNegative ? theme.dangerSoft : theme.successSoft,
-              },
+              styles.pointsPillText,
+              { color: isNegative ? theme.danger : theme.success },
             ]}>
-            <Text
-              style={[
-                styles.pointsPillText,
-                { color: isNegative ? theme.danger : theme.success },
-              ]}>
-              {formatSignedPoints(entry.points)}
-            </Text>
-          </View>
+            {formatSignedPoints(entry.points)}
+          </Text>
         </View>
+      </View>
 
-        <View style={styles.bodyBlock}>
-          <Text style={[styles.entryTitle, { color: theme.text }]}>{entry.title}</Text>
-          {entry.description?.trim() ? (
-            <Text style={[styles.postBody, { color: theme.textSecondary }]} numberOfLines={3}>
-              {entry.description}
-            </Text>
-          ) : null}
-          {entry.recordedByName ? (
-            <Text style={[styles.recorderText, { color: theme.textMuted }]} numberOfLines={1}>
-              {`Ghi nhận bởi ${entry.recordedByName}${entry.recordedByPosition ? ` (${entry.recordedByPosition})` : ''}`}
-            </Text>
-          ) : null}
-        </View>
+      <Pressable
+        onPress={() => router.push('/feed' as never)}
+        style={({ pressed }) => [styles.bodyBlock, pressed && styles.pressedSoft]}>
+        <Text style={[styles.entryTitle, { color: theme.text }]}>{entry.title}</Text>
+        {entry.description?.trim() ? (
+          <Text style={[styles.postBody, { color: theme.textSecondary }]} numberOfLines={3}>
+            {entry.description}
+          </Text>
+        ) : null}
+        {entry.recordedByName ? (
+          <Text style={[styles.recorderText, { color: theme.textMuted }]} numberOfLines={1}>
+            {`Ghi nhận bởi ${entry.recordedByName}${entry.recordedByPosition ? ` (${entry.recordedByPosition})` : ''}`}
+          </Text>
+        ) : null}
       </Pressable>
+
+      <View style={[styles.footerRow, { borderTopColor: theme.border }]}>
+        <Pressable
+          onPress={() => router.push('/feed' as never)}
+          style={({ pressed }) => [styles.footerAction, pressed && styles.pressed]}>
+          <Ionicons name="newspaper-outline" size={15} color={theme.textMuted} />
+          <Text style={[styles.footerText, { color: theme.textSecondary }]}>Xem nhật ký</Text>
+        </Pressable>
+
+        {canOpenStudent ? (
+          <Pressable
+            onPress={openStudentProfile}
+            style={({ pressed }) => [styles.footerAction, pressed && styles.pressed]}>
+            <Ionicons name="person-outline" size={15} color={theme.textMuted} />
+            <Text style={[styles.footerText, { color: theme.textSecondary }]}>Hồ sơ</Text>
+          </Pressable>
+        ) : null}
+
+        <View style={styles.footerRight}>
+          <Pressable
+            onPress={() => void handleShareText(sharePayload, entry.title)}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel="Sao chép hoặc chia sẻ mục điểm"
+            style={({ pressed }) => [
+              styles.footerIconBtn,
+              { backgroundColor: theme.backgroundElement },
+              pressed && styles.pressed,
+            ]}>
+            <Ionicons name="share-social-outline" size={15} color={theme.textSecondary} />
+          </Pressable>
+
+          <Pressable
+            onPress={handleToggleSaveEntry}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={saved ? 'Bỏ lưu mục điểm' : 'Lưu mục điểm'}
+            style={({ pressed }) => [
+              styles.footerIconBtn,
+              { backgroundColor: saved ? theme.accentSoft : theme.backgroundElement },
+              pressed && styles.pressed,
+            ]}>
+            <Ionicons
+              name={saved ? 'bookmark' : 'bookmark-outline'}
+              size={15}
+              color={saved ? theme.accent : theme.textSecondary}
+            />
+          </Pressable>
+        </View>
+      </View>
     </Card>
   );
 });
@@ -566,6 +1028,13 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   headerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  entryAuthorBtn: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
@@ -657,6 +1126,67 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     marginTop: 2,
   },
+  photoGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 2,
+  },
+  photoTile: {
+    width: '48%',
+    flexGrow: 1,
+    height: 156,
+    borderRadius: Radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  photoTileSingle: {
+    width: '100%',
+    height: 220,
+  },
+  photoImg: {
+    width: '100%',
+    height: '100%',
+  },
+  photoPillLeft: {
+    position: 'absolute',
+    left: 8,
+    bottom: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(15, 23, 42, 0.72)',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: Radius.pill,
+  },
+  photoPillText: {
+    color: '#FFFFFF',
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  photoExpandBadge: {
+    position: 'absolute',
+    right: 8,
+    bottom: 8,
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: 'rgba(15, 23, 42, 0.72)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  morePhotosOverlay: {
+    backgroundColor: 'rgba(9, 13, 24, 0.56)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  morePhotosText: {
+    color: '#FFFFFF',
+    fontSize: 22,
+    fontWeight: '900',
+  },
   attachmentsWrap: {
     marginTop: 2,
   },
@@ -717,7 +1247,7 @@ const styles = StyleSheet.create({
   footerRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.three,
+    gap: 12,
     borderTopWidth: StyleSheet.hairlineWidth,
     paddingTop: 9,
     marginTop: 2,
@@ -725,16 +1255,27 @@ const styles = StyleSheet.create({
   footerAction: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
+    gap: 4.5,
     paddingVertical: 2,
+    flexShrink: 1,
   },
   footerText: {
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: '700',
   },
-  openLink: {
+  footerRight: {
     marginLeft: 'auto',
-    padding: 2,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  footerIconBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   pressed: {
     opacity: 0.72,

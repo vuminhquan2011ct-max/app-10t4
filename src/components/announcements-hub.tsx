@@ -64,8 +64,14 @@ import {
 import { useTheme } from '@/hooks/use-theme';
 import { useTwoTapConfirm } from '@/hooks/use-two-tap-confirm';
 import { formatDate, relativeDay } from '@/lib/date';
-import { DRIVE_CONFIG, extractDriveFileIdFromUrl, getLocalPreviewUri } from '@/lib/drive';
+import {
+  DRIVE_CONFIG,
+  buildDriveThumbnailUrl,
+  extractDriveFileIdFromUrl,
+  getLocalPreviewUri,
+} from '@/lib/drive';
 import { saveUploadedFilesToGallery } from '@/lib/drive-gallery';
+import { shareOrCopyText } from '@/lib/export';
 import { stripVietnamese } from '@/lib/intelligence';
 import {
   OFFICER_DEPARTMENTS,
@@ -73,9 +79,11 @@ import {
   normalizePositionsList,
   type OfficerDepartmentKey,
 } from '@/lib/officer-roles';
+import { sanitizeHttpUrl } from '@/lib/url-safety';
 import { useAuth } from '@/store/auth-store';
 import { useClassStore } from '@/store/class-store';
 import { useDecor } from '@/store/decor-store';
+import { useSaved } from '@/store/saved-store';
 import type {
   Announcement,
   AnnouncementReply,
@@ -86,7 +94,7 @@ import type {
 } from '@/types/models';
 
 type IoniconName = keyof typeof Ionicons.glyphMap;
-type HubFilter = 'all' | 'public' | 'selected' | 'private' | 'media' | 'pinned';
+type HubFilter = 'all' | 'saved' | 'public' | 'selected' | 'private' | 'media' | 'pinned';
 
 const VISIBILITY_OPTIONS: {
   key: AnnouncementVisibility;
@@ -1044,6 +1052,7 @@ export function AnnouncementsHub({
 
   const auth = useAuth();
   const decor = useDecor();
+  const { items: savedVaultItems, isSaved, toggleSaved, removeSaved } = useSaved();
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const { showToast } = useToast();
@@ -1181,6 +1190,7 @@ export function AnnouncementsHub({
     let priv = 0;
     let media = 0;
     let pinned = 0;
+    let saved = 0;
     for (const a of announcements) {
       const vis = a.visibility ?? 'public';
       if (vis === 'public') pub += 1;
@@ -1188,21 +1198,24 @@ export function AnnouncementsHub({
       else if (vis === 'private') priv += 1;
       if ((a.attachments?.length ?? 0) > 0) media += 1;
       if (a.pinned) pinned += 1;
+      if (isSaved('announcement', a.id)) saved += 1;
     }
     return {
       all: announcements.length,
+      saved,
       public: pub,
       selected: sel,
       private: priv,
       media,
       pinned,
     };
-  }, [announcements]);
+  }, [announcements, isSaved]);
 
   const visibleList = useMemo(() => {
     const q = stripVietnamese(deferredQuery);
     return announcements.filter((item) => {
       const vis = item.visibility ?? 'public';
+      if (filter === 'saved' && !isSaved('announcement', item.id)) return false;
       if (filter === 'public' && vis !== 'public') return false;
       if (filter === 'selected' && vis !== 'selected') return false;
       if (filter === 'private' && vis !== 'private') return false;
@@ -1210,13 +1223,14 @@ export function AnnouncementsHub({
       if (filter === 'pinned' && !item.pinned) return false;
       if (tagFilter !== 'all' && item.tag !== tagFilter) return false;
       if (!q) return true;
+      const tagLabel = ANNOUNCEMENT_TAGS[item.tag]?.label ?? '';
       const attNames = (item.attachments ?? []).map((a) => a.name).join(' ');
       const replyTexts = (item.replies ?? []).map((r) => `${r.authorName} ${r.content}`).join(' ');
       return stripVietnamese(
-        `${item.title} ${item.content} ${item.author} ${item.authorPosition ?? ''} ${item.subject ?? ''} ${attNames} ${replyTexts}`,
+        `${item.title} ${item.content} ${tagLabel} ${item.author} ${item.authorPosition ?? ''} ${item.subject ?? ''} ${attNames} ${replyTexts}`,
       ).includes(q);
     });
-  }, [announcements, filter, tagFilter, deferredQuery]);
+  }, [announcements, filter, tagFilter, deferredQuery, isSaved]);
 
   const resolvedPrefillTag: AnnouncementTag =
     params.prefillTag && ANNOUNCEMENT_TAG_LIST.includes(params.prefillTag as AnnouncementTag)
@@ -1338,6 +1352,61 @@ export function AnnouncementsHub({
     if (Platform.OS !== 'web') Haptics.selectionAsync().catch(() => {});
     toggleAnnouncementAcknowledge(id);
     showToast(alreadyAcked ? 'Đã bỏ đánh dấu Đã xem' : 'Đã xác nhận xem thông tin ✓', 'info');
+  };
+
+  const handleToggleSavePost = (item: Announcement) => {
+    const tagMeta = ANNOUNCEMENT_TAGS[item.tag] ?? ANNOUNCEMENT_TAGS.important;
+    const firstPhoto = (item.attachments ?? []).find((a) => a.kind === 'photo');
+    let previewImg: string | undefined;
+    if (firstPhoto) {
+      previewImg = sanitizeHttpUrl(firstPhoto.thumbnailUrl);
+      if (!previewImg) {
+        const fileId = extractDriveFileIdFromUrl(firstPhoto.url);
+        if (fileId) {
+          previewImg = sanitizeHttpUrl(buildDriveThumbnailUrl(fileId, 800));
+        }
+      }
+    }
+    const savedNow = toggleSaved({
+      kind: 'announcement',
+      refId: item.id,
+      title: item.title,
+      subtitle: [item.author, tagMeta.label, item.subject ? `Môn ${item.subject}` : null]
+        .filter(Boolean)
+        .join(' · '),
+      preview:
+        item.content && item.content.trim() !== item.title.trim()
+          ? item.content.trim()
+          : undefined,
+      author: item.author,
+      imageUrl: previewImg,
+      route: '/announcements',
+      tag: item.tag === 'exam' ? 'exam' : 'important',
+    });
+    if (Platform.OS !== 'web') Haptics.selectionAsync().catch(() => {});
+    showToast(
+      savedNow ? 'Đã lưu thông báo vào Kho Đã Lưu' : 'Đã bỏ lưu thông báo',
+      savedNow ? 'success' : 'info',
+    );
+  };
+
+  const handleSharePost = async (item: Announcement) => {
+    const shareText = [
+      `📢 ${item.title}`,
+      item.content && item.content.trim() !== item.title.trim() ? item.content.trim() : null,
+      item.eventDate ? `📅 ${relativeDay(item.eventDate)} (${formatDate(item.eventDate)})` : null,
+      `— ${item.author} · Lớp ${classInfo.name}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    const res = await shareOrCopyText(shareText, item.title);
+    if (res === 'copied') {
+      showToast('Đã sao chép nội dung thông báo!', 'success');
+    } else if (res === 'shared') {
+      showToast('Đã mở chia sẻ thông báo!', 'success');
+    } else {
+      showToast('Không thể sao chép nội dung lúc này', 'warning');
+    }
   };
 
   const handleSendReply = useCallback(
@@ -1651,7 +1720,7 @@ export function AnnouncementsHub({
         <TextInput
           value={query}
           onChangeText={setQuery}
-          placeholder="Tìm bài viết, người đăng, tệp đính kèm..."
+          placeholder="Tìm nhanh thông báo, thẻ, người đăng..."
           placeholderTextColor={theme.textMuted}
           style={[styles.searchInput, { color: theme.text }]}
         />
@@ -1666,7 +1735,7 @@ export function AnnouncementsHub({
         ) : null}
       </View>
 
-      {/* Primary Filter Strip: Visibility / Media / Pinned */}
+      {/* Primary Filter Strip: Visibility / Saved / Media / Pinned */}
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
@@ -1674,12 +1743,17 @@ export function AnnouncementsHub({
         {(
           [
             { key: 'all', label: `Tất cả · ${counts.all}` },
+            {
+              key: 'saved',
+              label: `Đã lưu${counts.saved > 0 ? ` (${counts.saved})` : ''}`,
+              icon: filter === 'saved' ? 'bookmark' : 'bookmark-outline',
+            },
             { key: 'pinned', label: `Đã ghim${counts.pinned > 0 ? ` (${counts.pinned})` : ''}` },
             { key: 'media', label: `Ảnh / File${counts.media > 0 ? ` (${counts.media})` : ''}` },
             { key: 'public', label: `Công khai (${counts.public})` },
             { key: 'selected', label: `Riêng cho tôi (${counts.selected})` },
             { key: 'private', label: `Không công khai (${counts.private})` },
-          ] as const
+          ] as { key: HubFilter; label: string; icon?: IoniconName }[]
         ).map((f) => {
           const active = filter === f.key;
           return (
@@ -1696,6 +1770,13 @@ export function AnnouncementsHub({
                 },
                 pressed && styles.pressedSoft,
               ]}>
+              {f.icon ? (
+                <Ionicons
+                  name={f.icon}
+                  size={13}
+                  color={active ? theme.accentOnFill : theme.textSecondary}
+                />
+              ) : null}
               <Text
                 style={[
                   styles.filterPillText,
@@ -1771,14 +1852,16 @@ export function AnnouncementsHub({
   const listEmpty = (
     <View style={styles.emptyWrap}>
       <EmptyState
-        icon={'newspaper-outline'}
-        title={'Chưa có bài đăng phù hợp'}
+        icon={filter === 'saved' ? 'bookmark-outline' : 'newspaper-outline'}
+        title={filter === 'saved' ? 'Chưa có thông báo nào được lưu' : 'Chưa có bài đăng phù hợp'}
         message={
-          hasActiveFilters
-            ? 'Thử đổi bộ lọc hoặc xoá từ khoá tìm kiếm nhé.'
-            : canPostAnnouncements
-              ? 'Chạm vào ô “Tạo bài viết / thông báo mới” ở trên để chia sẻ với cả lớp.'
-              : 'Các thông báo công khai và tin nhắn gửi riêng cho bạn sẽ hiển thị tại đây.'
+          filter === 'saved'
+            ? 'Chạm biểu tượng dấu trang ở cuối mỗi bài thông báo để lưu nhanh vào Kho Đã Lưu.'
+            : hasActiveFilters
+              ? 'Thử đổi bộ lọc hoặc xoá từ khoá tìm kiếm nhé.'
+              : canPostAnnouncements
+                ? 'Chạm vào ô “Tạo bài viết / thông báo mới” ở trên để chia sẻ với cả lớp.'
+                : 'Các thông báo công khai và tin nhắn gửi riêng cho bạn sẽ hiển thị tại đây.'
         }
       />
       {hasActiveFilters ? (
@@ -1809,6 +1892,7 @@ export function AnnouncementsHub({
     const manageable = canManageItem(item);
     const canEditAudience = isTeacher || isClassMonitor || isAuthor;
     const liked = Boolean(likedIds[item.id]);
+    const bookmarked = isSaved('announcement', item.id);
     const ackList = item.acknowledgedBy ?? [];
     const hasAcked = ackList.includes(ackKey);
     const replies = item.replies ?? [];
@@ -2002,6 +2086,7 @@ export function AnnouncementsHub({
                     'Bấm lại lần nữa để xoá bài đăng & tệp đính kèm',
                     () => {
                       removeAnnouncement(item.id);
+                      removeSaved('announcement', item.id);
                       setOpenMenuId(null);
                       showToast(
                         'Đã xoá bài đăng & tệp đính kèm khỏi App, Drive & Excel',
@@ -2146,7 +2231,7 @@ export function AnnouncementsHub({
           </View>
         ) : null}
 
-        {/* Social Interaction Bar: Thích | Tin nhắn | Đã xem */}
+        {/* Social Interaction Bar: Thích | Bình luận | Đã xem | Lưu | Chia sẻ */}
         <View style={[styles.footer, { borderTopColor: theme.border }]}>
           <Pressable
             onPress={() => handleLike(item.id)}
@@ -2167,8 +2252,9 @@ export function AnnouncementsHub({
               style={[
                 styles.footerActionText,
                 { color: liked ? theme.danger : theme.textSecondary },
-              ]}>
-              {item.likes > 0 ? `Thích (${item.likes})` : 'Thích'}
+              ]}
+              numberOfLines={1}>
+              {item.likes > 0 ? String(item.likes) : 'Thích'}
             </Text>
           </Pressable>
 
@@ -2178,7 +2264,7 @@ export function AnnouncementsHub({
             }
             hitSlop={6}
             accessibilityRole="button"
-            accessibilityLabel={`Mở tin nhắn trao đổi (${replies.length})`}
+            accessibilityLabel={`Mở bình luận (${replies.length})`}
             style={({ pressed }) => [
               styles.footerAction,
               repliesOpen && { backgroundColor: theme.accentSoft },
@@ -2193,8 +2279,9 @@ export function AnnouncementsHub({
               style={[
                 styles.footerActionText,
                 { color: repliesOpen ? theme.accentText : theme.textSecondary },
-              ]}>
-              {replies.length > 0 ? `Bình luận (${replies.length})` : 'Bình luận'}
+              ]}
+              numberOfLines={1}>
+              {replies.length > 0 ? String(replies.length) : 'Bình luận'}
             </Text>
           </Pressable>
 
@@ -2217,9 +2304,39 @@ export function AnnouncementsHub({
               style={[
                 styles.footerActionText,
                 { color: hasAcked ? theme.success : theme.textSecondary },
-              ]}>
-              {hasAcked ? 'Đã xem ✓' : 'Đã xem'}
+              ]}
+              numberOfLines={1}>
+              {'Đã xem'}
             </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => handleToggleSavePost(item)}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={bookmarked ? 'Bỏ lưu thông báo' : 'Lưu thông báo'}
+            style={({ pressed }) => [
+              styles.footerIconBtn,
+              bookmarked && { backgroundColor: theme.accentSoft },
+              pressed && styles.pressedSoft,
+            ]}>
+            <Ionicons
+              name={bookmarked ? 'bookmark' : 'bookmark-outline'}
+              size={16}
+              color={bookmarked ? theme.accent : theme.textSecondary}
+            />
+          </Pressable>
+
+          <Pressable
+            onPress={() => void handleSharePost(item)}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel="Sao chép hoặc chia sẻ thông báo"
+            style={({ pressed }) => [
+              styles.footerIconBtn,
+              pressed && styles.pressedSoft,
+            ]}>
+            <Ionicons name="share-social-outline" size={16} color={theme.textSecondary} />
           </Pressable>
         </View>
 
@@ -2351,6 +2468,7 @@ export function AnnouncementsHub({
         ListHeaderComponent={listHeader}
         ListEmptyComponent={listEmpty}
         ItemSeparatorComponent={ListItemGap}
+        extraData={`${savedVaultItems.length}|${savedVaultItems[0]?.id ?? ''}`}
         refreshControl={refreshControl}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
@@ -2667,6 +2785,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 5,
     paddingHorizontal: 13,
     height: 34,
     borderRadius: Radius.pill,
@@ -2855,12 +2974,19 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     minHeight: 34,
-    gap: 5,
-    paddingHorizontal: 8,
+    gap: 4,
+    paddingHorizontal: 6,
     paddingVertical: 6,
     borderRadius: Radius.pill,
   },
-  footerActionText: { fontSize: 12.5, fontWeight: '600' },
+  footerActionText: { fontSize: 12, fontWeight: '600' },
+  footerIconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 
   /* Replies Thread */
   replySection: {

@@ -10,6 +10,8 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -19,21 +21,18 @@ import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import { Chip } from '@/components/ui/chip';
 import { EmptyState } from '@/components/ui/empty-state';
 import { FadeIn } from '@/components/ui/fade-in';
-import { Screen } from '@/components/ui/screen';
-import { SectionHeader } from '@/components/ui/section-header';
-import { TextField } from '@/components/ui/text-field';
+import { DESKTOP_SIDEBAR_BREAKPOINT, Screen } from '@/components/ui/screen';
 import { useToast } from '@/components/ui/toast';
 import { GROUP_PRESETS, formatPoints } from '@/constants/entry-meta';
 import {
   MaxContentWidth,
   Radius,
-  Shadow,
   Spacing,
   TabBarSpace,
   type ThemeColor,
+  type ThemePalette,
 } from '@/constants/theme';
 import { useBrandGradient, useTheme } from '@/hooks/use-theme';
 import { stripVietnamese } from '@/lib/intelligence';
@@ -48,8 +47,19 @@ import { useClassStore } from '@/store/class-store';
 import { useDecorAppearance } from '@/store/decor-store';
 import type { RankingRow } from '@/types/models';
 
+type IoniconName = keyof typeof Ionicons.glyphMap;
+
 function softToneOf(color: 'accent' | 'success' | 'warning' | 'danger' | 'purple'): ThemeColor {
   return `${color}Soft` as ThemeColor;
+}
+
+function groupDotColor(group: string | null | undefined, theme: ThemePalette): string {
+  const clean = (group ?? '').trim().toLowerCase();
+  if (clean.includes('1')) return theme.accent;
+  if (clean.includes('2')) return theme.success;
+  if (clean.includes('3')) return theme.purple;
+  if (clean.includes('4')) return theme.warning;
+  return theme.textMuted;
 }
 
 type SortKey = 'points' | 'name' | 'entries';
@@ -57,25 +67,24 @@ type SmartFilter = 'all' | 'officers' | 'unpaid' | 'zero';
 
 const MEDALS: Record<
   number,
-  { color: ThemeColor; soft: ThemeColor; label: string; icon: keyof typeof Ionicons.glyphMap }
+  { color: ThemeColor; soft: ThemeColor; label: string; icon: IoniconName }
 > = {
-  1: { color: 'gold', soft: 'goldSoft', label: 'TOP 1', icon: 'trophy' },
-  2: { color: 'silver', soft: 'silverSoft', label: 'TOP 2', icon: 'medal' },
-  3: { color: 'bronze', soft: 'bronzeSoft', label: 'TOP 3', icon: 'ribbon' },
+  1: { color: 'gold', soft: 'goldSoft', label: 'Top 1', icon: 'trophy' },
+  2: { color: 'silver', soft: 'silverSoft', label: 'Top 2', icon: 'medal' },
+  3: { color: 'bronze', soft: 'bronzeSoft', label: 'Top 3', icon: 'ribbon' },
 };
 
-const SORTS: { key: SortKey; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
+const SORTS: { key: SortKey; label: string; icon: IoniconName }[] = [
   { key: 'points', label: 'Điểm cao', icon: 'trophy-outline' },
   { key: 'name', label: 'Tên A–Z', icon: 'text-outline' },
   { key: 'entries', label: 'Năng nổ', icon: 'sparkles-outline' },
 ];
 
 const SMART_FILTERS: {
-  key: SmartFilter;
+  key: Exclude<SmartFilter, 'all'>;
   label: string;
-  icon: keyof typeof Ionicons.glyphMap;
+  icon: IoniconName;
 }[] = [
-  { key: 'all', label: 'Tất cả', icon: 'apps-outline' },
   { key: 'officers', label: 'Ban cán sự', icon: 'shield-checkmark-outline' },
   { key: 'unpaid', label: 'Chưa đóng quỹ', icon: 'wallet-outline' },
   { key: 'zero', label: 'Cần động viên', icon: 'heart-outline' },
@@ -95,6 +104,11 @@ const keyByStudentId = (row: RankingRow) => row.student.id;
 const ListItemGap = memo(function ListItemGap() {
   return <View style={styles.itemGap} />;
 });
+
+function formatScoreBadge(points: number): string {
+  const formatted = formatPoints(points);
+  return points > 0 ? `+${formatted}đ` : `${formatted}đ`;
+}
 
 export default function StudentsScreen() {
   const auth = useAuth();
@@ -127,6 +141,7 @@ export default function StudentsScreen() {
   const theme = useTheme();
   const gradient = useBrandGradient();
   const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
   const { showToast } = useToast();
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState('');
@@ -136,6 +151,8 @@ export default function StudentsScreen() {
   const [sortBy, setSortBy] = useState<SortKey>('points');
   const [positionRowId, setPositionRowId] = useState<string | null>(null);
   const [savingPositionId, setSavingPositionId] = useState<string | null>(null);
+
+  const isDesktopSidebar = Platform.OS === 'web' && width >= DESKTOP_SIDEBAR_BREAKPOINT;
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -163,10 +180,12 @@ export default function StudentsScreen() {
       styles.listContent,
       {
         paddingTop: insets.top + Spacing.three,
-        paddingBottom: TabBarSpace + insets.bottom,
+        paddingBottom: isDesktopSidebar
+          ? Math.max(32, insets.bottom + Spacing.four)
+          : TabBarSpace + insets.bottom,
       },
     ],
-    [insets.top, insets.bottom],
+    [insets.top, insets.bottom, isDesktopSidebar],
   );
 
   const handleAssignPositions = async (
@@ -200,19 +219,24 @@ export default function StudentsScreen() {
       const matchGroup = groupFilter === 'all' || (m.group?.trim() ?? '') === groupFilter;
       if (!matchGroup) return false;
       if (!q) return true;
-      return stripVietnamese(`${m.name} ${m.loginId} ${m.group ?? ''} ${m.position ?? ''}`).includes(q);
+      return stripVietnamese(`${m.name} ${m.loginId} ${m.group ?? ''} ${m.position ?? ''}`).includes(
+        q,
+      );
     });
   }, [registeredMembers, deferredQuery, groupFilter]);
 
   const publicDirectoryMembers = useMemo(() => {
     const q = stripVietnamese(deferredQuery);
     return registeredMembers.filter((m) => {
+      const matchGroup =
+        groupFilter === 'all' || (m.role === 'student' && (m.group?.trim() ?? '') === groupFilter);
+      if (!matchGroup) return false;
       if (!q) return true;
       return stripVietnamese(
         `${m.name} ${m.loginId} ${m.group ?? ''} ${m.subject ?? ''} ${m.position ?? ''}`,
       ).includes(q);
     });
-  }, [registeredMembers, deferredQuery]);
+  }, [registeredMembers, deferredQuery, groupFilter]);
 
   const groups = useMemo(() => {
     const set = new Set<string>(GROUP_PRESETS);
@@ -225,10 +249,7 @@ export default function StudentsScreen() {
     return ['all', ...Array.from(set)];
   }, [ranking, registeredMembers]);
 
-  const paidCount = useMemo(
-    () => Object.values(fundPaid).filter(Boolean).length,
-    [fundPaid],
-  );
+  const paidCount = useMemo(() => Object.values(fundPaid).filter(Boolean).length, [fundPaid]);
   const topPoints = ranking[0]?.points ?? 0;
 
   const rows = useMemo(() => {
@@ -244,7 +265,7 @@ export default function StudentsScreen() {
         smartFilter === 'all'
           ? true
           : smartFilter === 'officers'
-            ? Boolean(row.student.position?.trim())
+            ? Boolean(row.student.position?.trim() || (row.student.positions?.length ?? 0) > 0)
             : smartFilter === 'unpaid'
               ? !fundPaid[row.student.id]
               : row.points === 0;
@@ -264,6 +285,79 @@ export default function StudentsScreen() {
     return filtered;
   }, [ranking, deferredQuery, groupFilter, smartFilter, sortBy, statsOfStudent, fundPaid]);
 
+  const hasActiveFilters = Boolean(query.trim()) || groupFilter !== 'all' || smartFilter !== 'all';
+
+  const renderSearchBar = (placeholder: string) => (
+    <View
+      style={[
+        styles.searchPill,
+        { backgroundColor: theme.card, borderColor: theme.border },
+      ]}>
+      <Ionicons name="search" size={17} color={theme.textMuted} />
+      <TextInput
+        value={query}
+        onChangeText={setQuery}
+        placeholder={placeholder}
+        placeholderTextColor={theme.textMuted}
+        accessibilityLabel={placeholder}
+        style={[styles.searchInput, { color: theme.text }]}
+      />
+      {query.length > 0 ? (
+        <Pressable
+          onPress={() => setQuery('')}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="Xoá từ khóa tìm kiếm">
+          <Ionicons name="close-circle" size={17} color={theme.textMuted} />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+
+  const renderGroupFilterRow = () => (
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      contentContainerStyle={styles.pillRail}>
+      {groups.map((g) => {
+        const selected = groupFilter === g;
+        const dotColor = g === 'all' ? theme.accent : groupDotColor(g, theme);
+        return (
+          <Pressable
+            key={g}
+            onPress={() => setGroupFilter(g)}
+            accessibilityRole="button"
+            accessibilityLabel={g === 'all' ? 'Lọc tất cả tổ' : `Lọc ${g}`}
+            accessibilityState={{ selected }}
+            style={({ pressed }) => [
+              styles.groupPill,
+              {
+                backgroundColor: selected ? theme.accent : theme.card,
+                borderColor: selected ? theme.accent : theme.border,
+              },
+              pressed && styles.pressedSoft,
+            ]}>
+            {g !== 'all' ? (
+              <View
+                style={[
+                  styles.groupDot,
+                  { backgroundColor: selected ? theme.accentOnFill : dotColor },
+                ]}
+              />
+            ) : null}
+            <Text
+              style={[
+                styles.groupPillText,
+                { color: selected ? theme.accentOnFill : theme.textSecondary },
+              ]}>
+              {g === 'all' ? 'Tất cả' : g}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </ScrollView>
+  );
+
   /* ==================== SUBJECT TEACHER READ-ONLY ROSTER VIEW ==================== */
   if (!canViewAll && isSubjectTeacher) {
     const teacherName = auth.profile?.displayName?.trim() || `GV ${subjectName ?? 'Bộ môn'}`;
@@ -271,130 +365,137 @@ export default function StudentsScreen() {
 
     const subjectHeader = (
       <View style={styles.listHeader}>
+        {/* Social People Directory Header */}
         <FadeIn index={0}>
-          <SectionHeader
-            large
-            title={`Danh sách Lớp ${classInfo.name}`}
-            subtitle={`${totalPublicStudents} học sinh đã đăng ký · Chế độ xem tên cho GV Bộ môn`}
-          />
-        </FadeIn>
-
-        {/* Subject Teacher Profile Hero */}
-        <FadeIn index={1}>
-          <LinearGradient
-            colors={gradient}
-            start={{ x: 0, y: 0 }}
-            end={{ x: 1, y: 1 }}
-            style={[
-              styles.myHero,
-              Shadow.floating,
-              { shadowColor: gradient[0], shadowOpacity: 0.28 },
-            ]}>
-            <View style={styles.myBubbleA} />
-            <View style={styles.myBubbleB} />
-            <View style={styles.myHeroStatusRow}>
-              <View style={styles.frostedTag}>
-                <Ionicons name="book" size={11} color="#FDE68A" />
-                <Text style={styles.frostedTagText}>CỔNG GIÁO VIÊN BỘ MÔN</Text>
+          <View style={styles.dirHeaderRow}>
+            <View style={styles.dirTitleBlock}>
+              <View style={styles.titleWithCount}>
+                <Text style={[styles.dirTitle, { color: theme.text }]} numberOfLines={1}>
+                  {`Thành viên lớp ${classInfo.name}`}
+                </Text>
+                <View style={[styles.countPill, { backgroundColor: theme.accentSoft }]}>
+                  <Text style={[styles.countPillText, { color: theme.accentText }]}>
+                    {totalPublicStudents}
+                  </Text>
+                </View>
               </View>
-              <View style={styles.idPill}>
-                <Ionicons name="id-card" size={12} color="#FDE68A" />
-                <Text style={styles.idPillText}>{`ID: ${auth.loginId || 'GVBM'}`}</Text>
-              </View>
+              <Text style={[styles.dirSubtitle, { color: theme.textMuted }]} numberOfLines={1}>
+                {`Chế độ GV Bộ môn · ${subjectName ? `Môn ${subjectName}` : 'Xem danh sách lớp'}`}
+              </Text>
             </View>
 
-            <View style={styles.myHeroTop}>
-              <Avatar name={teacherName} size={64} ring frame={decor.avatarFrame} />
-              <View style={styles.flex}>
-                <Text style={styles.myHeroName} numberOfLines={2}>
-                  {teacherName}
+            <View style={styles.quickActionRow}>
+              <Pressable
+                onPress={() => router.push('/student-form' as never)}
+                accessibilityRole="button"
+                accessibilityLabel="Thêm học sinh mới"
+                style={({ pressed }) => [
+                  styles.primaryActionPill,
+                  { backgroundColor: theme.accent },
+                  pressed && styles.pressedSoft,
+                ]}>
+                <Ionicons name="add" size={15} color={theme.accentOnFill} />
+                <Text style={[styles.primaryActionPillText, { color: theme.accentOnFill }]}>
+                  Thêm HS
                 </Text>
-                <View style={styles.myMetaPillWrap}>
-                  <View style={styles.myMetaChip}>
-                    <Ionicons name="book-outline" size={11} color="#FFFFFF" />
-                    <Text style={styles.myMetaChipText}>
-                      {subjectName ? `Môn ${subjectName}` : 'Giáo viên bộ môn'}
-                    </Text>
-                  </View>
-                  <View style={styles.myMetaChip}>
-                    <Ionicons name="people-outline" size={11} color="#FFFFFF" />
-                    <Text style={styles.myMetaChipText}>{`${totalPublicStudents} học sinh`}</Text>
+              </Pressable>
+            </View>
+          </View>
+        </FadeIn>
+
+        {/* Compact Airy Subject Teacher Identity Card */}
+        <FadeIn index={1}>
+          <Card style={styles.compactProfileCard}>
+            <LinearGradient
+              colors={gradient}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 1 }}
+              style={styles.slimCover}>
+              <View style={styles.slimCoverOrb} />
+              <View style={styles.coverTagPill}>
+                <Ionicons name="book" size={11} color="#FFFFFF" />
+                <Text style={styles.coverTagText}>
+                  {`GV BỘ MÔN · ID: ${auth.loginId || 'GVBM'}`}
+                </Text>
+              </View>
+            </LinearGradient>
+
+            <View style={styles.compactProfileBody}>
+              <View style={styles.compactAvatarRow}>
+                <View
+                  style={[
+                    styles.compactAvatarShell,
+                    { backgroundColor: theme.card, borderColor: theme.card },
+                  ]}>
+                  <Avatar name={teacherName} size={56} frame={decor.avatarFrame} />
+                </View>
+                <View style={styles.flex}>
+                  <Text style={[styles.compactProfileName, { color: theme.text }]} numberOfLines={1}>
+                    {teacherName}
+                  </Text>
+                  <View style={styles.badgeWrap}>
+                    <Badge
+                      label={subjectName ? `Môn ${subjectName}` : 'Giáo viên bộ môn'}
+                      color="success"
+                      soft="successSoft"
+                      icon="book-outline"
+                    />
+                    <Badge
+                      label={`${totalPublicStudents} học sinh`}
+                      color="accentText"
+                      soft="accentSoft"
+                      icon="people-outline"
+                    />
                   </View>
                 </View>
               </View>
-            </View>
 
-            <View style={styles.myHeroBtns}>
-              <Pressable
-                onPress={() => router.push('/announcements' as never)}
-                accessibilityRole="button"
-                accessibilityLabel="Đăng thông báo lớp"
-                style={({ pressed }) => [styles.heroWhiteBtn, pressed && { opacity: 0.85 }]}>
-                <Ionicons name="megaphone" size={17} color={gradient[0]} />
-                <Text style={[styles.heroWhiteBtnText, { color: gradient[0] }]}>
-                  Đăng thông báo
-                </Text>
-              </Pressable>
-              <Pressable
-                onPress={() => router.push('/teacher-form' as never)}
-                accessibilityRole="button"
-                accessibilityLabel="Tạo tài khoản giáo viên"
-                style={({ pressed }) => [styles.heroGlassBtn, pressed && { opacity: 0.85 }]}>
-                <Ionicons name="shield-checkmark" size={17} color="#FFFFFF" />
-                <Text style={styles.heroGlassBtnText}>Tạo TK giáo viên</Text>
-              </Pressable>
-            </View>
-          </LinearGradient>
-        </FadeIn>
-
-        <FadeIn index={2} style={styles.ctaRow}>
-          <Button
-            label={'Thêm học sinh mới'}
-            icon={'person-add'}
-            style={styles.flex}
-            onPress={() => router.push('/student-form' as never)}
-          />
-          <Button
-            label={'Đổi tài khoản'}
-            variant={'soft'}
-            icon={'log-out-outline'}
-            onPress={() => {
-              auth.signOut();
-              showToast('Đã đăng xuất — hãy nhập Mã ID & mật khẩu để vào tài khoản khác', 'info');
-            }}
-          />
-        </FadeIn>
-
-        {/* Search & Group Filter for Read-Only Roster */}
-        <FadeIn index={3}>
-          <Card style={styles.controlDeck}>
-            <TextField
-              icon={'search'}
-              placeholder={'Tìm học sinh theo tên, Số ID, tổ...'}
-              value={query}
-              onChangeText={setQuery}
-            />
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.chips}>
-              {groups.map((g) => (
-                <Chip
-                  key={g}
-                  label={g === 'all' ? 'Tất cả tổ' : g}
-                  selected={groupFilter === g}
-                  onPress={() => setGroupFilter(g)}
+              <View style={styles.ctaRow}>
+                <Button
+                  label="Đăng thông báo"
+                  icon="megaphone"
+                  size="sm"
+                  style={styles.flex}
+                  onPress={() => router.push('/announcements' as never)}
                 />
-              ))}
-            </ScrollView>
+                <Button
+                  label="Tạo TK GV"
+                  variant="soft"
+                  icon="shield-checkmark"
+                  size="sm"
+                  onPress={() => router.push('/teacher-form' as never)}
+                />
+                <Button
+                  label="Đổi TK"
+                  variant="ghost"
+                  icon="log-out-outline"
+                  size="sm"
+                  onPress={() => {
+                    auth.signOut();
+                    showToast(
+                      'Đã đăng xuất — hãy nhập Mã ID & mật khẩu để vào tài khoản khác',
+                      'info',
+                    );
+                  }}
+                />
+              </View>
+            </View>
           </Card>
+        </FadeIn>
+
+        {/* Rounded Pill Search Bar & Group Filter Pills */}
+        <FadeIn index={2}>
+          <View style={styles.filterStack}>
+            {renderSearchBar('Tìm học sinh theo tên, tổ, chức vụ, Số ID...')}
+            {renderGroupFilterRow()}
+          </View>
         </FadeIn>
       </View>
     );
 
     const subjectEmpty = (
       <EmptyState
-        icon={'people-outline'}
+        icon="people-outline"
         title={
           totalPublicStudents === 0
             ? 'Chưa có học sinh nào đăng ký'
@@ -427,6 +528,8 @@ export default function StudentsScreen() {
           contentContainerStyle={listContentStyle}
           renderItem={({ item: member }) => {
             const recent = isRecentlyJoined(member.joinedAt);
+            const dotColor = groupDotColor(member.group, theme);
+            const memberPositions = normalizePositionsList(member.positions, member.position);
             return (
               <Card style={styles.memberRowCard}>
                 <Avatar name={member.name} size={46} />
@@ -435,24 +538,35 @@ export default function StudentsScreen() {
                     <Text style={[styles.name, { color: theme.text }]} numberOfLines={1}>
                       {member.name}
                     </Text>
-                    {recent ? (
-                      <Badge label={'Mới'} color={'success'} soft={'successSoft'} />
-                    ) : null}
+                    {recent ? <Badge label="Mới" color="success" soft="successSoft" /> : null}
                   </View>
-                  <Text style={{ color: theme.textSecondary, fontSize: 12 }} numberOfLines={1}>
-                    {[
-                      `ID: ${member.loginId}`,
-                      member.group || 'Chưa phân tổ',
-                      member.position || null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </Text>
+                  <View style={styles.metaInlineRow}>
+                    <View style={[styles.groupDot, { backgroundColor: dotColor }]} />
+                    <Text style={[styles.metaSubtext, { color: theme.textSecondary }]} numberOfLines={1}>
+                      {`${member.group || 'Chưa phân tổ'} · ID: ${member.loginId}`}
+                    </Text>
+                  </View>
+                  {memberPositions.length > 0 ? (
+                    <View style={styles.metaBadges}>
+                      {memberPositions.map((posTitle) => {
+                        const meta = getOfficerPositionMeta(posTitle);
+                        return (
+                          <Badge
+                            key={posTitle}
+                            label={posTitle}
+                            color={meta?.color ?? 'purple'}
+                            soft={meta ? softToneOf(meta.color) : 'purpleSoft'}
+                            icon={(meta?.icon ?? 'star') as IoniconName}
+                          />
+                        );
+                      })}
+                    </View>
+                  ) : null}
                 </View>
                 <Badge
                   label={member.group || `Lớp ${classInfo.name}`}
-                  color={'accentText'}
-                  soft={'accentSoft'}
+                  color="accentText"
+                  soft="accentSoft"
                 />
               </Card>
             );
@@ -471,204 +585,222 @@ export default function StudentsScreen() {
 
     const studentHeader = (
       <View style={styles.listHeader}>
+        {/* Clean Social People Directory Header */}
         <FadeIn index={0}>
-          <SectionHeader
-            large
-            title={'Trang của tôi'}
-            subtitle={'Không gian cá nhân riêng tư · Chỉ bạn & GVCN xem được'}
-          />
+          <View style={styles.dirHeaderRow}>
+            <View style={styles.dirTitleBlock}>
+              <View style={styles.titleWithCount}>
+                <Text style={[styles.dirTitle, { color: theme.text }]} numberOfLines={1}>
+                  {`Thành viên lớp ${classInfo.name}`}
+                </Text>
+                <View style={[styles.countPill, { backgroundColor: theme.accentSoft }]}>
+                  <Text style={[styles.countPillText, { color: theme.accentText }]}>
+                    {registeredMembers.length}
+                  </Text>
+                </View>
+              </View>
+              <Text style={[styles.dirSubtitle, { color: theme.textMuted }]} numberOfLines={1}>
+                Hồ sơ cá nhân riêng tư & Danh bạ lớp
+              </Text>
+            </View>
+
+            <View style={styles.quickActionRow}>
+              {canAddStudents ? (
+                <Pressable
+                  onPress={() => router.push('/student-form' as never)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Thêm học sinh mới"
+                  style={({ pressed }) => [
+                    styles.primaryActionPill,
+                    { backgroundColor: theme.accent },
+                    pressed && styles.pressedSoft,
+                  ]}>
+                  <Ionicons name="add" size={15} color={theme.accentOnFill} />
+                  <Text style={[styles.primaryActionPillText, { color: theme.accentOnFill }]}>
+                    Thêm HS
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                onPress={() => {
+                  auth.signOut();
+                  showToast(
+                    'Đã đăng xuất — hãy nhập Số ID & mật khẩu để vào tài khoản khác',
+                    'info',
+                  );
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Đổi tài khoản"
+                style={({ pressed }) => [
+                  styles.softActionPill,
+                  { backgroundColor: theme.card, borderColor: theme.border },
+                  pressed && styles.pressedSoft,
+                ]}>
+                <Ionicons name="log-out-outline" size={14} color={theme.textSecondary} />
+                <Text style={[styles.softActionPillText, { color: theme.textSecondary }]}>
+                  Đổi TK
+                </Text>
+              </Pressable>
+            </View>
+          </View>
         </FadeIn>
 
+        {/* Airy Social Personal Profile Card */}
         {currentStudent && myStats ? (
           <FadeIn index={1}>
-            <LinearGradient
-              colors={gradient}
-              start={{ x: 0, y: 0 }}
-              end={{ x: 1, y: 1 }}
-              style={[
-                styles.myHero,
-                Shadow.floating,
-                { shadowColor: gradient[0], shadowOpacity: 0.3 },
-              ]}>
-              <View style={styles.myBubbleA} />
-              <View style={styles.myBubbleB} />
-              <View style={styles.myBubbleC} />
-
-              {/* Top Frosted Status Row */}
-              <View style={styles.myHeroStatusRow}>
-                <View style={styles.frostedTag}>
-                  <Ionicons name="lock-closed" size={11} color="#FDE68A" />
-                  <Text style={styles.frostedTagText}>HỒ SƠ CÁ NHÂN BẢO MẬT</Text>
+            <Card style={styles.compactProfileCard}>
+              <LinearGradient
+                colors={gradient}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 1 }}
+                style={styles.slimCover}>
+                <View style={styles.slimCoverOrb} />
+                <View style={styles.coverTagPill}>
+                  <Ionicons name="lock-closed" size={10} color="#FDE68A" />
+                  <Text style={styles.coverTagText}>{`HỒ SƠ BẢO MẬT · ID: ${currentStudent.code}`}</Text>
                 </View>
-                <View style={styles.idPill}>
-                  <Ionicons name="id-card" size={12} color="#FDE68A" />
-                  <Text style={styles.idPillText}>{`ID: ${currentStudent.code}`}</Text>
-                </View>
-              </View>
+              </LinearGradient>
 
-              <View style={styles.myHeroTop}>
-                <Avatar name={currentStudent.name} size={70} ring frame={decor.avatarFrame} />
-                <View style={styles.flex}>
-                  <Text style={styles.myHeroName} numberOfLines={2}>
-                    {currentStudent.name}
-                  </Text>
-                  <View style={styles.myMetaPillWrap}>
-                    <View style={styles.myMetaChip}>
-                      <Ionicons name="school-outline" size={11} color="#FFFFFF" />
-                      <Text style={styles.myMetaChipText}>{`Lớp ${classInfo.name}`}</Text>
+              <View style={styles.compactProfileBody}>
+                <View style={styles.compactAvatarRow}>
+                  <View
+                    style={[
+                      styles.compactAvatarShell,
+                      { backgroundColor: theme.card, borderColor: theme.card },
+                    ]}>
+                    <Avatar name={currentStudent.name} size={60} frame={decor.avatarFrame} />
+                  </View>
+                  <View style={styles.flex}>
+                    <Text
+                      style={[styles.compactProfileName, { color: theme.text }]}
+                      numberOfLines={2}>
+                      {currentStudent.name}
+                    </Text>
+                    <View style={styles.badgeWrap}>
+                      <Badge
+                        label={`Lớp ${classInfo.name}`}
+                        color="accentText"
+                        soft="accentSoft"
+                        icon="school-outline"
+                      />
+                      <Badge
+                        label={currentStudent.group || 'Chưa phân tổ'}
+                        color="accentText"
+                        soft="accentSoft"
+                        icon="people-outline"
+                      />
+                      {normalizePositionsList(currentStudent.positions, currentStudent.position).map(
+                        (posLabel) => (
+                          <Badge
+                            key={posLabel}
+                            label={posLabel}
+                            color="purple"
+                            soft="purpleSoft"
+                            icon="star"
+                          />
+                        ),
+                      )}
+                      {mySeat?.label ? (
+                        <Badge
+                          label={mySeat.label}
+                          color="accentText"
+                          soft="accentSoft"
+                          icon="grid-outline"
+                        />
+                      ) : null}
+                      {myAtt && myAtt.dutyTotal > 0 ? (
+                        <Badge
+                          label={`Trực nhật: ${myAtt.dutyCompleted} HT · ${myAtt.dutyMissed} chưa HT`}
+                          color={myAtt.dutyMissed > 0 ? 'warning' : 'success'}
+                          soft={myAtt.dutyMissed > 0 ? 'warningSoft' : 'successSoft'}
+                          icon="leaf-outline"
+                        />
+                      ) : null}
                     </View>
-                    <View style={styles.myMetaChip}>
-                      <Ionicons name="people-outline" size={11} color="#FFFFFF" />
-                      <Text style={styles.myMetaChipText}>
-                        {currentStudent.group || 'Chưa phân tổ'}
-                      </Text>
-                    </View>
-                    {normalizePositionsList(currentStudent.positions, currentStudent.position).map(
-                      (posLabel) => (
-                        <View key={posLabel} style={styles.myMetaChipGold}>
-                          <Ionicons name="star" size={10} color="#FDE68A" />
-                          <Text style={styles.myMetaChipGoldText}>{posLabel}</Text>
-                        </View>
-                      ),
-                    )}
-                    {mySeat?.label ? (
-                      <View style={styles.myMetaChip}>
-                        <Ionicons name="grid-outline" size={11} color="#FFFFFF" />
-                        <Text style={styles.myMetaChipText}>{mySeat.label}</Text>
-                      </View>
-                    ) : null}
-                    {myAtt && myAtt.dutyTotal > 0 ? (
-                      <View style={styles.myMetaChip}>
-                        <Ionicons name="leaf-outline" size={11} color="#A7F3D0" />
-                        <Text style={styles.myMetaChipText}>
-                          {`Trực nhật: ${myAtt.dutyCompleted} HT · ${myAtt.dutyMissed} chưa HT`}
-                        </Text>
-                      </View>
-                    ) : null}
                   </View>
                 </View>
-              </View>
 
-              {/* Frosted Glass Stat Pills */}
-              <View style={styles.myStatsBar}>
-                <View style={styles.myStatBox}>
-                  <View style={styles.myStatIconCircle}>
-                    <Ionicons name="trophy" size={13} color="#FDE68A" />
+                {/* Clean 4-Column Social Stats Strip */}
+                <View
+                  style={[
+                    styles.miniStatsStrip,
+                    { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+                  ]}>
+                  <View style={styles.miniStatCell}>
+                    <Text style={[styles.miniStatVal, { color: theme.accentText }]}>
+                      {formatPoints(myStats.points)}
+                    </Text>
+                    <Text style={[styles.miniStatLab, { color: theme.textMuted }]}>Điểm</Text>
                   </View>
-                  <Text style={styles.myStatVal}>{formatPoints(myStats.points)}</Text>
-                  <Text style={styles.myStatLab}>Điểm tích lũy</Text>
-                </View>
-                <View style={styles.myStatBox}>
-                  <View style={styles.myStatIconCircle}>
-                    <Ionicons name="ribbon" size={13} color="#FFFFFF" />
+                  <View style={[styles.miniStatDivider, { backgroundColor: theme.border }]} />
+                  <View style={styles.miniStatCell}>
+                    <Text style={[styles.miniStatVal, { color: theme.text }]}>{myStats.total}</Text>
+                    <Text style={[styles.miniStatLab, { color: theme.textMuted }]}>Bài đăng</Text>
                   </View>
-                  <Text style={styles.myStatVal}>{myStats.total}</Text>
-                  <Text style={styles.myStatLab}>Bài đăng</Text>
-                </View>
-                <View style={styles.myStatBox}>
-                  <View style={styles.myStatIconCircle}>
-                    <Ionicons name="checkmark-done" size={13} color="#A7F3D0" />
+                  <View style={[styles.miniStatDivider, { backgroundColor: theme.border }]} />
+                  <View style={styles.miniStatCell}>
+                    <Text style={[styles.miniStatVal, { color: theme.success }]}>
+                      {(myAtt?.diligenceScore ?? myAtt?.rate) !== null &&
+                      (myAtt?.diligenceScore ?? myAtt?.rate) !== undefined
+                        ? `${myAtt?.diligenceScore ?? myAtt?.rate}%`
+                        : '--'}
+                    </Text>
+                    <Text style={[styles.miniStatLab, { color: theme.textMuted }]}>Điểm CC</Text>
                   </View>
-                  <Text style={styles.myStatVal}>
-                    {(myAtt?.diligenceScore ?? myAtt?.rate) !== null &&
-                    (myAtt?.diligenceScore ?? myAtt?.rate) !== undefined
-                      ? `${myAtt?.diligenceScore ?? myAtt?.rate}%`
-                      : '--'}
-                  </Text>
-                  <Text style={styles.myStatLab}>Điểm CC</Text>
-                </View>
-                <View style={styles.myStatBox}>
-                  <View style={styles.myStatIconCircle}>
-                    <Ionicons name="heart" size={13} color="#FDA4AF" />
+                  <View style={[styles.miniStatDivider, { backgroundColor: theme.border }]} />
+                  <View style={styles.miniStatCell}>
+                    <Text style={[styles.miniStatVal, { color: theme.danger }]}>{myKudos}</Text>
+                    <Text style={[styles.miniStatLab, { color: theme.textMuted }]}>Kudos</Text>
                   </View>
-                  <Text style={styles.myStatVal}>{myKudos}</Text>
-                  <Text style={styles.myStatLab}>Kudos</Text>
                 </View>
-              </View>
 
-              <View style={styles.myHeroBtns}>
-                <Pressable
-                  onPress={() =>
-                    router.push({
-                      pathname: '/student/[id]',
-                      params: { id: currentStudent.id },
-                    } as never)
-                  }
-                  accessibilityRole="button"
-                  accessibilityLabel="Mở hồ sơ cá nhân của tôi"
-                  style={({ pressed }) => [styles.heroWhiteBtn, pressed && { opacity: 0.85 }]}>
-                  <Ionicons name="person-circle" size={17} color={gradient[0]} />
-                  <Text style={[styles.heroWhiteBtnText, { color: gradient[0] }]}>
-                    Mở hồ sơ của tôi
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() =>
-                    router.push({
-                      pathname: '/entry-form',
-                      params: { studentId: currentStudent.id },
-                    } as never)
-                  }
-                  accessibilityRole="button"
-                  accessibilityLabel="Đăng thành tích mới"
-                  style={({ pressed }) => [styles.heroGlassBtn, pressed && { opacity: 0.85 }]}>
-                  <Ionicons name="add-circle" size={17} color="#FFFFFF" />
-                  <Text style={styles.heroGlassBtnText}>Đăng thành tích</Text>
-                </Pressable>
+                <View style={styles.ctaRow}>
+                  <Button
+                    label="Mở hồ sơ của tôi"
+                    icon="person-circle"
+                    size="sm"
+                    style={styles.flex}
+                    onPress={() =>
+                      router.push({
+                        pathname: '/student/[id]',
+                        params: { id: currentStudent.id },
+                      } as never)
+                    }
+                  />
+                  <Button
+                    label="Đăng thành tích"
+                    variant="soft"
+                    icon="add-circle"
+                    size="sm"
+                    style={styles.flex}
+                    onPress={() =>
+                      router.push({
+                        pathname: '/entry-form',
+                        params: { studentId: currentStudent.id },
+                      } as never)
+                    }
+                  />
+                </View>
               </View>
-            </LinearGradient>
+            </Card>
           </FadeIn>
         ) : (
           <FadeIn index={1}>
             <EmptyState
-              icon={'lock-closed-outline'}
+              icon="lock-closed-outline"
               title={'Chế độ riêng tư lớp ' + classInfo.name}
-              message={
-                'Chỉ Giáo viên chủ nhiệm mới xem được toàn bộ hồ sơ chi tiết của học sinh trong lớp.'
-              }
+              message="Chỉ Giáo viên chủ nhiệm mới xem được toàn bộ hồ sơ chi tiết của học sinh trong lớp."
             />
           </FadeIn>
         )}
 
-        {/* Actions: Add new account or Switch account */}
-        <FadeIn index={2} style={styles.ctaRow}>
-          {canAddStudents ? (
-            <Button
-              label={'Thêm học sinh mới'}
-              icon={'person-add'}
-              style={styles.flex}
-              onPress={() => router.push('/student-form' as never)}
-            />
-          ) : null}
-          <Button
-            label={'Đổi tài khoản'}
-            variant={'soft'}
-            icon={'log-out-outline'}
-            onPress={() => {
-              auth.signOut();
-              showToast('Đã đăng xuất — hãy nhập Số ID & mật khẩu để vào tài khoản khác', 'info');
-            }}
-          />
+        {/* Directory Search & Group Filter */}
+        <FadeIn index={2}>
+          <View style={styles.filterStack}>
+            {renderSearchBar('Tìm thành viên theo tên, tổ, chức vụ, Số ID...')}
+            {renderGroupFilterRow()}
+          </View>
         </FadeIn>
-
-        {/* Live Public-Safe Registered Members Directory (Names + ID + Group/Role only, zero private data) */}
-        <FadeIn index={3}>
-          <SectionHeader
-            title={`Thành viên đã đăng ký (${registeredMembers.length})`}
-            subtitle={'Tự động cập nhật tên ngay khi có tài khoản mới · Dữ liệu riêng vẫn bảo mật'}
-          />
-        </FadeIn>
-
-        {registeredMembers.length > 5 ? (
-          <FadeIn index={3}>
-            <TextField
-              icon={'search'}
-              placeholder={'Tìm thành viên theo tên, Số ID, tổ...'}
-              value={query}
-              onChangeText={setQuery}
-            />
-          </FadeIn>
-        ) : null}
       </View>
     );
 
@@ -686,7 +818,7 @@ export default function StudentsScreen() {
         <Card style={[styles.privacyCard, { borderColor: theme.accent }]}>
           <View style={styles.privacyHead}>
             <View style={[styles.privacyIcon, { backgroundColor: theme.accentSoft }]}>
-              <Ionicons name="shield-checkmark" size={20} color={theme.accent} />
+              <Ionicons name="shield-checkmark" size={19} color={theme.accent} />
             </View>
             <View style={styles.flex}>
               <Text style={[styles.privacyTitle, { color: theme.text }]}>
@@ -694,8 +826,8 @@ export default function StudentsScreen() {
               </Text>
               <Text style={{ color: theme.textSecondary, fontSize: 12.5, lineHeight: 19 }}>
                 Danh sách trên chỉ hiển thị tên, Số ID và tổ/vai trò để cả lớp biết ai đã tham gia.
-                Bài đăng, điểm số, SĐT/Email, Xu & Sticker của từng bạn vẫn hoàn toàn riêng tư —
-                chỉ chính bạn và GVCN xem được!
+                Bài đăng, điểm số, SĐT/Email, Xu & Sticker của từng bạn vẫn hoàn toàn riêng tư — chỉ
+                chính bạn và GVCN xem được!
               </Text>
             </View>
           </View>
@@ -744,28 +876,37 @@ export default function StudentsScreen() {
                 : member.role === 'subject_teacher'
                   ? 'successSoft'
                   : 'accentSoft';
+            const dotColor =
+              member.role === 'teacher'
+                ? theme.warning
+                : member.role === 'subject_teacher'
+                  ? theme.success
+                  : groupDotColor(member.group, theme);
 
             return (
               <Card
                 style={[
                   styles.memberRowCard,
-                  isSelf && { borderColor: theme.accent, borderWidth: 1.2 },
+                  isSelf && { borderColor: theme.accent, borderWidth: 1.25 },
                 ]}>
-                <Avatar name={member.name} size={42} ring={isSelf} />
+                <Avatar name={member.name} size={44} ring={isSelf} />
                 <View style={styles.body}>
                   <View style={styles.nameLine}>
                     <Text style={[styles.name, { color: theme.text }]} numberOfLines={1}>
                       {member.name + (isSelf ? ' (Bạn)' : '')}
                     </Text>
-                    {recent ? (
-                      <Badge label={'Mới'} color={'success'} soft={'successSoft'} />
-                    ) : null}
+                    {recent ? <Badge label="Mới" color="success" soft="successSoft" /> : null}
                   </View>
-                  <Text style={{ color: theme.textSecondary, fontSize: 11.5 }} numberOfLines={1}>
-                    {[`ID: ${member.loginId}`, member.position || null]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </Text>
+                  <View style={styles.metaInlineRow}>
+                    <View style={[styles.groupDot, { backgroundColor: dotColor }]} />
+                    <Text
+                      style={[styles.metaSubtext, { color: theme.textSecondary }]}
+                      numberOfLines={1}>
+                      {[`ID: ${member.loginId}`, member.position || null]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </Text>
+                  </View>
                 </View>
                 <Badge label={roleBadgeLabel} color={roleColor} soft={roleSoft} />
               </Card>
@@ -779,108 +920,143 @@ export default function StudentsScreen() {
   /* ==================== HOMEROOM TEACHER FULL ROSTER VIEW ==================== */
   const teacherHeader = (
     <View style={styles.listHeader}>
+      {/* Clean Social People Directory Header */}
       <FadeIn index={0}>
-        <SectionHeader
-          large
-          title={'Danh bạ & Bảng vàng'}
-          subtitle={rows.length + ' / ' + ranking.length + ' học sinh · Trung tâm điều hành GVCN'}
-          actionLabel={'Tài khoản & MK'}
-          onAction={() => router.push('/members' as never)}
-        />
-      </FadeIn>
-
-      {/* Bento Summary Strip */}
-      <FadeIn index={1}>
-        <View style={styles.bentoStrip}>
-          <View
-            style={[
-              styles.bentoItem,
-              Shadow.card,
-              { backgroundColor: theme.card, borderColor: theme.border },
-            ]}>
-            <View style={[styles.bentoGlow, { backgroundColor: theme.accentSoft }]} />
-            <View style={[styles.bentoIconWrap, { backgroundColor: theme.accentSoft }]}>
-              <Ionicons name="people" size={18} color={theme.accent} />
+        <View style={styles.dirHeaderRow}>
+          <View style={styles.dirTitleBlock}>
+            <View style={styles.titleWithCount}>
+              <Text style={[styles.dirTitle, { color: theme.text }]} numberOfLines={1}>
+                {`Thành viên lớp ${classInfo.name}`}
+              </Text>
+              <View style={[styles.countPill, { backgroundColor: theme.accentSoft }]}>
+                <Text style={[styles.countPillText, { color: theme.accentText }]}>
+                  {ranking.length}
+                </Text>
+              </View>
             </View>
-            <Text style={[styles.bentoValue, { color: theme.text }]}>{ranking.length}</Text>
-            <Text style={[styles.bentoLabel, { color: theme.textSecondary }]}>Sĩ số</Text>
+            <Text style={[styles.dirSubtitle, { color: theme.textMuted }]} numberOfLines={1}>
+              {`${rows.length} / ${ranking.length} hiển thị · Cao nhất ${formatPoints(topPoints)}đ · ${paidCount} đã đóng quỹ`}
+            </Text>
           </View>
 
-          <View
-            style={[
-              styles.bentoItem,
-              Shadow.card,
-              { backgroundColor: theme.card, borderColor: theme.border },
-            ]}>
-            <View style={[styles.bentoGlow, { backgroundColor: theme.goldSoft }]} />
-            <View style={[styles.bentoIconWrap, { backgroundColor: theme.goldSoft }]}>
-              <Ionicons name="trophy" size={18} color={theme.gold} />
+          {canAddStudents ? (
+            <View style={styles.quickActionRow}>
+              <Pressable
+                onPress={() => router.push('/student-form' as never)}
+                accessibilityRole="button"
+                accessibilityLabel="Thêm học sinh mới"
+                style={({ pressed }) => [
+                  styles.primaryActionPill,
+                  { backgroundColor: theme.accent },
+                  pressed && styles.pressedSoft,
+                ]}>
+                <Ionicons name="add" size={15} color={theme.accentOnFill} />
+                <Text style={[styles.primaryActionPillText, { color: theme.accentOnFill }]}>
+                  Thêm HS
+                </Text>
+              </Pressable>
+              {isTeacher ? (
+                <Pressable
+                  onPress={() => router.push('/bulk-students' as never)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Nhập nhanh danh sách học sinh"
+                  style={({ pressed }) => [
+                    styles.softActionPill,
+                    { backgroundColor: theme.card, borderColor: theme.border },
+                    pressed && styles.pressedSoft,
+                  ]}>
+                  <Ionicons name="list-outline" size={14} color={theme.accentText} />
+                  <Text style={[styles.softActionPillText, { color: theme.accentText }]}>
+                    Nhập nhanh
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
-            <Text style={[styles.bentoValue, { color: theme.gold }]}>{formatPoints(topPoints)}</Text>
-            <Text style={[styles.bentoLabel, { color: theme.textSecondary }]}>Điểm cao nhất</Text>
-          </View>
-
-          <View
-            style={[
-              styles.bentoItem,
-              Shadow.card,
-              { backgroundColor: theme.card, borderColor: theme.border },
-            ]}>
-            <View style={[styles.bentoGlow, { backgroundColor: theme.successSoft }]} />
-            <View style={[styles.bentoIconWrap, { backgroundColor: theme.successSoft }]}>
-              <Ionicons name="wallet" size={18} color={theme.success} />
-            </View>
-            <Text style={[styles.bentoValue, { color: theme.success }]}>{paidCount}</Text>
-            <Text style={[styles.bentoLabel, { color: theme.textSecondary }]}>Đã đóng quỹ</Text>
-          </View>
+          ) : null}
         </View>
       </FadeIn>
 
-      {canAddStudents ? (
-        <FadeIn index={2} style={styles.ctaRow}>
-          <Button
-            label={'Thêm học sinh'}
-            icon={'person-add'}
-            style={styles.flex}
-            onPress={() => router.push('/student-form' as never)}
-          />
-          {isTeacher ? (
-            <Button
-              label={'Tạo TK GV'}
-              variant={'soft'}
-              icon={'shield-checkmark'}
-              onPress={() => router.push('/teacher-form' as never)}
-            />
-          ) : null}
-          {isTeacher ? (
-            <Button
-              label={'Nhập DS'}
-              variant={'soft'}
-              icon={'list'}
-              onPress={() => router.push('/bulk-students' as never)}
-            />
-          ) : null}
-        </FadeIn>
-      ) : null}
+      {/* Lightweight Social Summary Strip + Quick Admin Links */}
+      <FadeIn index={1}>
+        <View style={styles.summaryRow}>
+          <View
+            style={[
+              styles.miniStatsStrip,
+              styles.flex,
+              { backgroundColor: theme.card, borderColor: theme.border },
+            ]}>
+            <View style={styles.miniStatCell}>
+              <Text style={[styles.miniStatVal, { color: theme.text }]}>{ranking.length}</Text>
+              <Text style={[styles.miniStatLab, { color: theme.textMuted }]}>Sĩ số</Text>
+            </View>
+            <View style={[styles.miniStatDivider, { backgroundColor: theme.border }]} />
+            <View style={styles.miniStatCell}>
+              <Text style={[styles.miniStatVal, { color: theme.gold }]}>
+                {formatPoints(topPoints)}
+              </Text>
+              <Text style={[styles.miniStatLab, { color: theme.textMuted }]}>Cao nhất</Text>
+            </View>
+            <View style={[styles.miniStatDivider, { backgroundColor: theme.border }]} />
+            <View style={styles.miniStatCell}>
+              <Text style={[styles.miniStatVal, { color: theme.success }]}>{paidCount}</Text>
+              <Text style={[styles.miniStatLab, { color: theme.textMuted }]}>Đóng quỹ</Text>
+            </View>
+          </View>
+        </View>
 
+        {isTeacher ? (
+          <View style={styles.adminPillsRow}>
+            <Pressable
+              onPress={() => router.push('/members' as never)}
+              accessibilityRole="button"
+              accessibilityLabel="Quản lý tài khoản và mật khẩu"
+              style={({ pressed }) => [
+                styles.adminLinkPill,
+                { backgroundColor: theme.card, borderColor: theme.border },
+                pressed && styles.pressedSoft,
+              ]}>
+              <Ionicons name="key-outline" size={13} color={theme.accent} />
+              <Text style={[styles.adminLinkText, { color: theme.text }]}>Tài khoản & MK</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => router.push('/teacher-form' as never)}
+              accessibilityRole="button"
+              accessibilityLabel="Tạo tài khoản giáo viên"
+              style={({ pressed }) => [
+                styles.adminLinkPill,
+                { backgroundColor: theme.card, borderColor: theme.border },
+                pressed && styles.pressedSoft,
+              ]}>
+              <Ionicons name="shield-checkmark-outline" size={13} color={theme.warning} />
+              <Text style={[styles.adminLinkText, { color: theme.text }]}>Tạo TK GV</Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </FadeIn>
+
+      {/* Registered Teachers Compact Strip */}
       {registeredTeachers.length > 0 ? (
-        <FadeIn index={2}>
-          <Card style={styles.teacherStripCard} onPress={() => router.push('/members' as never)}>
-            <View style={styles.teacherStripHead}>
+        <FadeIn index={1}>
+          <Card style={styles.teacherStripCard}>
+            <Pressable
+              onPress={() => router.push('/members' as never)}
+              accessibilityRole="button"
+              accessibilityLabel="Quản lý giáo viên đã đăng ký"
+              style={({ pressed }) => [styles.teacherStripHead, pressed && styles.pressedSoft]}>
               <View style={styles.nameLine}>
-                <Ionicons name="shield-checkmark" size={15} color={theme.warning} />
+                <Ionicons name="shield-checkmark" size={14} color={theme.warning} />
                 <Text style={[styles.teacherStripTitle, { color: theme.text }]}>
-                  {`Giáo viên đã đăng ký (${registeredTeachers.length})`}
+                  {`Giáo viên lớp (${registeredTeachers.length})`}
                 </Text>
               </View>
-              <Text style={{ color: theme.accentText, fontSize: 12, fontWeight: '800' }}>
+              <Text style={{ color: theme.accentText, fontSize: 12, fontWeight: '700' }}>
                 Quản lý →
               </Text>
-            </View>
+            </Pressable>
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.chips}>
+              contentContainerStyle={styles.pillRail}>
               {registeredTeachers.map((t) => (
                 <View
                   key={t.id}
@@ -888,7 +1064,7 @@ export default function StudentsScreen() {
                     styles.teacherMiniPill,
                     { backgroundColor: theme.backgroundElement, borderColor: theme.border },
                   ]}>
-                  <Avatar name={t.name} size={24} />
+                  <Avatar name={t.name} size={22} />
                   <Text style={[styles.teacherMiniName, { color: theme.text }]} numberOfLines={1}>
                     {t.name}
                   </Text>
@@ -904,111 +1080,116 @@ export default function StudentsScreen() {
         </FadeIn>
       ) : null}
 
-      {/* Search & Filter Control Deck */}
-      <FadeIn index={3}>
-        <Card style={styles.controlDeck}>
-          <TextField
-            icon={'search'}
-            placeholder={'Tìm theo tên, Số ID, tổ, chức vụ...'}
-            value={query}
-            onChangeText={setQuery}
-          />
+      {/* Prominent Pill Search + Group Pills + Compact Sort / Smart Filter Chips */}
+      <FadeIn index={2}>
+        <View style={styles.filterStack}>
+          {renderSearchBar('Tìm học sinh theo tên, Tổ, chức vụ, Số ID...')}
+          {renderGroupFilterRow()}
 
-          {/* Group Filter Chips */}
-          <View style={styles.deckSection}>
-            <View style={styles.deckLabelRow}>
-              <Ionicons name="grid-outline" size={13} color={theme.textMuted} />
-              <Text style={[styles.deckLabel, { color: theme.textMuted }]}>LỌC THEO TỔ</Text>
-            </View>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.chips}>
-              {groups.map((g) => (
-                <Chip
-                  key={g}
-                  label={g === 'all' ? 'Tất cả tổ' : g}
-                  selected={groupFilter === g}
-                  onPress={() => setGroupFilter(g)}
-                />
-              ))}
-            </ScrollView>
-          </View>
-
-          {/* Smart Filter Pills */}
-          <View style={styles.deckSection}>
-            <View style={styles.deckLabelRow}>
-              <Ionicons name="sparkles-outline" size={13} color={theme.textMuted} />
-              <Text style={[styles.deckLabel, { color: theme.textMuted }]}>BỘ LỌC THÔNG MINH</Text>
-            </View>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.chips}>
-              {SMART_FILTERS.map((f) => (
-                <Chip
-                  key={f.key}
-                  label={f.label}
-                  icon={f.icon}
-                  selected={smartFilter === f.key}
-                  onPress={() => setSmartFilter(f.key)}
-                />
-              ))}
-            </ScrollView>
-          </View>
-
-          {/* Sort Segmented Control */}
-          <View
-            style={[
-              styles.segmentedBar,
-              { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-            ]}>
+          {/* Compact Combined Sort + Smart Filter Chip Rail */}
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.pillRail}>
             {SORTS.map((s) => {
               const active = sortBy === s.key;
               return (
                 <Pressable
                   key={s.key}
                   onPress={() => setSortBy(s.key)}
-                  hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                   accessibilityRole="button"
-                  accessibilityLabel={`Sắp xếp danh sách theo ${s.label}`}
+                  accessibilityLabel={`Sắp xếp theo ${s.label}`}
                   accessibilityState={{ selected: active }}
-                  style={[
-                    styles.segmentBtn,
-                    active && [
-                      styles.segmentBtnActive,
-                      { backgroundColor: theme.card, borderColor: theme.border },
-                    ],
+                  style={({ pressed }) => [
+                    styles.compactChip,
+                    {
+                      backgroundColor: active ? theme.accentSoft : theme.backgroundElement,
+                      borderColor: active ? theme.accent : 'transparent',
+                    },
+                    pressed && styles.pressedSoft,
                   ]}>
                   <Ionicons
                     name={s.icon}
                     size={13}
-                    color={active ? theme.accent : theme.textSecondary}
+                    color={active ? theme.accentText : theme.textSecondary}
                   />
                   <Text
                     style={[
-                      styles.segmentText,
-                      { color: active ? theme.accent : theme.textSecondary },
-                      active && styles.segmentTextActive,
+                      styles.compactChipText,
+                      { color: active ? theme.accentText : theme.textSecondary },
                     ]}>
                     {s.label}
                   </Text>
                 </Pressable>
               );
             })}
-          </View>
-        </Card>
+
+            <View style={[styles.railDivider, { backgroundColor: theme.border }]} />
+
+            {SMART_FILTERS.map((f) => {
+              const active = smartFilter === f.key;
+              return (
+                <Pressable
+                  key={f.key}
+                  onPress={() => setSmartFilter((cur) => (cur === f.key ? 'all' : f.key))}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Lọc thông minh: ${f.label}`}
+                  accessibilityState={{ selected: active }}
+                  style={({ pressed }) => [
+                    styles.compactChip,
+                    {
+                      backgroundColor: active ? theme.purpleSoft : theme.backgroundElement,
+                      borderColor: active ? theme.purple : 'transparent',
+                    },
+                    pressed && styles.pressedSoft,
+                  ]}>
+                  <Ionicons
+                    name={f.icon}
+                    size={13}
+                    color={active ? theme.purple : theme.textSecondary}
+                  />
+                  <Text
+                    style={[
+                      styles.compactChipText,
+                      { color: active ? theme.purple : theme.textSecondary },
+                    ]}>
+                    {f.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+
+            {hasActiveFilters ? (
+              <Pressable
+                onPress={() => {
+                  setQuery('');
+                  setGroupFilter('all');
+                  setSmartFilter('all');
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Xoá tất cả bộ lọc"
+                style={({ pressed }) => [
+                  styles.compactChip,
+                  { backgroundColor: theme.dangerSoft, borderColor: 'transparent' },
+                  pressed && styles.pressedSoft,
+                ]}>
+                <Ionicons name="close-circle-outline" size={13} color={theme.danger} />
+                <Text style={[styles.compactChipText, { color: theme.danger }]}>Xoá lọc</Text>
+              </Pressable>
+            ) : null}
+          </ScrollView>
+        </View>
       </FadeIn>
     </View>
   );
 
   const teacherEmpty = (
     <EmptyState
-      icon={'people-outline'}
+      icon="people-outline"
       title={ranking.length === 0 ? 'Chưa có học sinh nào' : 'Không tìm thấy học sinh'}
       message={
         ranking.length === 0
-          ? 'Bấm "Thêm học sinh" hoặc "Nhập nhanh DS" ở trên để tạo tài khoản học sinh kèm Số ID & mật khẩu riêng.'
+          ? 'Bấm "+ Thêm HS" hoặc "Nhập nhanh" ở trên để tạo tài khoản học sinh kèm Số ID & mật khẩu riêng.'
           : 'Thử đổi từ khóa hoặc chọn lại bộ lọc.'
       }
     />
@@ -1038,7 +1219,7 @@ export default function StudentsScreen() {
           const seat = seatOfStudent(row.student.id);
           const medal = MEDALS[row.rank];
           const progressPct =
-            topPoints > 0 ? Math.min(100, Math.max(8, Math.round((row.points / topPoints) * 100))) : 8;
+            topPoints > 0 ? Math.min(100, Math.max(6, Math.round((row.points / topPoints) * 100))) : 6;
           const isPaid = Boolean(fundPaid[row.student.id]);
           const diligence = att.diligenceScore ?? att.rate;
           const studentPositions = normalizePositionsList(
@@ -1047,36 +1228,36 @@ export default function StudentsScreen() {
           );
           const posExpanded = canAssignPositions && positionRowId === row.student.id;
           const isSavingPos = savingPositionId === row.student.id;
+          const dotColor = groupDotColor(row.student.group, theme);
 
           return (
             <Card
               style={[
                 styles.rowCard,
-                medal && {
-                  borderColor: theme[medal.color],
-                  borderWidth: 1.5,
-                },
-              ]}
-              onPress={() =>
-                router.push({ pathname: '/student/[id]', params: { id: row.student.id } } as never)
-              }>
-              <View style={styles.row}>
-                {/* Left Avatar + Glowing Medal Rank Badge */}
+                medal && { borderColor: `${theme[medal.color]}66` },
+              ]}>
+              {/* Primary tappable social profile row (NO nested Pressables inside!) */}
+              <Pressable
+                onPress={() =>
+                  router.push({ pathname: '/student/[id]', params: { id: row.student.id } } as never)
+                }
+                accessibilityRole="button"
+                accessibilityLabel={`Xem hồ sơ ${row.student.name}, hạng ${row.rank}, ${formatPoints(row.points)} điểm`}
+                style={({ pressed }) => [styles.rowMainPress, pressed && styles.pressedSoft]}>
+                {/* Avatar + Subtle Top 1/2/3 Medal or Rank Badge */}
                 <View style={styles.avatarWrap}>
-                  <Avatar name={row.student.name} size={54} ring={Boolean(medal)} />
+                  <Avatar name={row.student.name} size={48} ring={Boolean(medal)} />
                   <View
                     style={[
                       styles.rankBadge,
-                      medal ? styles.rankBadgeMedal : null,
                       {
                         backgroundColor: medal ? theme[medal.soft] : theme.backgroundElement,
                         borderColor: medal ? theme[medal.color] : theme.card,
-                        shadowColor: medal ? theme[medal.color] : 'transparent',
                       },
                     ]}>
                     {medal ? (
                       <View style={styles.medalInner}>
-                        <Ionicons name={medal.icon} size={10} color={theme[medal.color]} />
+                        <Ionicons name={medal.icon} size={9.5} color={theme[medal.color]} />
                         <Text style={[styles.medalRankNum, { color: theme[medal.color] }]}>
                           {row.rank}
                         </Text>
@@ -1089,7 +1270,7 @@ export default function StudentsScreen() {
                   </View>
                 </View>
 
-                {/* Center Body: Name, Group & Officer Pills, Progress Bar */}
+                {/* Center Social Identity & Pills */}
                 <View style={styles.body}>
                   <View style={styles.nameLine}>
                     <Text style={[styles.name, { color: theme.text }]} numberOfLines={1}>
@@ -1098,70 +1279,60 @@ export default function StudentsScreen() {
                     {medal ? (
                       <View
                         style={[
-                          styles.topCrownPill,
-                          { backgroundColor: theme[medal.soft], borderColor: theme[medal.color] },
+                          styles.topMedalTag,
+                          { backgroundColor: theme[medal.soft] },
                         ]}>
-                        <Text style={[styles.topCrownText, { color: theme[medal.color] }]}>
+                        <Text style={[styles.topMedalTagText, { color: theme[medal.color] }]}>
                           {medal.label}
                         </Text>
                       </View>
                     ) : null}
                   </View>
 
-                  <Text style={{ color: theme.textSecondary, fontSize: 11.5 }} numberOfLines={1}>
-                    {[
-                      `ID: ${row.student.code}`,
-                      seat ? `Bàn H${seat.row}·G${seat.col}` : null,
-                      `${stats.total} ghi nhận`,
-                      isPaid ? 'Đã đóng quỹ' : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </Text>
-
-                  {/* Group, Multi-Position Officer & Diligence Pills */}
-                  <View style={styles.metaBadges}>
-                    <Badge
-                      label={row.student.group?.trim() || 'Chưa phân tổ'}
-                      color={'accentText'}
-                      soft={'accentSoft'}
-                    />
-                    {studentPositions.map((posTitle) => {
-                      const meta = getOfficerPositionMeta(posTitle);
-                      return (
-                        <Badge
-                          key={posTitle}
-                          label={posTitle}
-                          color={meta?.color ?? 'purple'}
-                          soft={meta ? softToneOf(meta.color) : 'purpleSoft'}
-                          icon={(meta?.icon ?? 'star') as keyof typeof Ionicons.glyphMap}
-                        />
-                      );
-                    })}
-                    {diligence !== null ? (
-                      <Badge
-                        label={`CC ${diligence}%`}
-                        color={diligence >= 90 ? 'success' : diligence >= 75 ? 'warning' : 'danger'}
-                        soft={
-                          diligence >= 90
-                            ? 'successSoft'
-                            : diligence >= 75
-                              ? 'warningSoft'
-                              : 'dangerSoft'
-                        }
-                      />
-                    ) : null}
-                    {att.dutyTotal > 0 ? (
-                      <Badge
-                        label={`TN ${att.dutyCompleted}/${att.dutyTotal}`}
-                        color={att.dutyMissed > 0 ? 'warning' : 'success'}
-                        soft={att.dutyMissed > 0 ? 'warningSoft' : 'successSoft'}
-                        icon={'leaf-outline'}
-                      />
-                    ) : null}
+                  {/* Group Dot + ID + Seat + Diligence */}
+                  <View style={styles.metaInlineRow}>
+                    <View style={[styles.groupDot, { backgroundColor: dotColor }]} />
+                    <Text
+                      style={[styles.metaSubtext, { color: theme.textSecondary }]}
+                      numberOfLines={1}>
+                      {[
+                        row.student.group?.trim() || 'Chưa phân tổ',
+                        `ID: ${row.student.code}`,
+                        seat ? `H${seat.row}·G${seat.col}` : null,
+                        diligence !== null ? `CC ${diligence}%` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </Text>
                   </View>
 
-                  {/* Smooth Gradient Progress Bar */}
+                  {/* Officer Position Pills & Duty Indicator */}
+                  {studentPositions.length > 0 || att.dutyTotal > 0 ? (
+                    <View style={styles.metaBadges}>
+                      {studentPositions.map((posTitle) => {
+                        const meta = getOfficerPositionMeta(posTitle);
+                        return (
+                          <Badge
+                            key={posTitle}
+                            label={posTitle}
+                            color={meta?.color ?? 'purple'}
+                            soft={meta ? softToneOf(meta.color) : 'purpleSoft'}
+                            icon={(meta?.icon ?? 'star') as IoniconName}
+                          />
+                        );
+                      })}
+                      {att.dutyTotal > 0 ? (
+                        <Badge
+                          label={`TN ${att.dutyCompleted}/${att.dutyTotal}`}
+                          color={att.dutyMissed > 0 ? 'warning' : 'success'}
+                          soft={att.dutyMissed > 0 ? 'warningSoft' : 'successSoft'}
+                          icon="leaf-outline"
+                        />
+                      ) : null}
+                    </View>
+                  ) : null}
+
+                  {/* Minimalist Slim Progress Bar */}
                   <View
                     style={[
                       styles.progressTrack,
@@ -1169,9 +1340,7 @@ export default function StudentsScreen() {
                     ]}>
                     <LinearGradient
                       colors={
-                        medal
-                          ? [theme[medal.color], gradient[1]]
-                          : [gradient[0], gradient[1]]
+                        medal ? [theme[medal.color], gradient[1]] : [gradient[0], gradient[1]]
                       }
                       start={{ x: 0, y: 0 }}
                       end={{ x: 1, y: 0 }}
@@ -1180,102 +1349,102 @@ export default function StudentsScreen() {
                   </View>
                 </View>
 
-                {/* Right Column: Score Pill, +2đ Quick Reward & GVCN Quick Position Toggle */}
-                <View style={styles.rightCol}>
+                {/* Right-Aligned Soft Point Pill + Subtle Chevron */}
+                <View style={styles.rightScoreCluster}>
                   <View
                     style={[
-                      styles.pointsPill,
+                      styles.softPointsPill,
                       {
                         backgroundColor: medal ? theme[medal.soft] : theme.accentSoft,
-                        borderColor: medal ? theme[medal.color] : theme.border,
                       },
                     ]}>
                     <Text
                       style={[
-                        styles.points,
+                        styles.softPointsText,
                         { color: medal ? theme[medal.color] : theme.accentText },
                       ]}>
-                      {formatPoints(row.points)}
-                    </Text>
-                    <Text
-                      style={[
-                        styles.pointsUnit,
-                        { color: medal ? theme[medal.color] : theme.accentText },
-                      ]}>
-                      điểm
+                      {formatScoreBadge(row.points)}
                     </Text>
                   </View>
-                  {canEditClass ? (
-                    <Pressable
-                      onPress={(e) => {
-                        e.stopPropagation?.();
-                        quickReward(
-                          row.student.id,
-                          'Phát biểu & tích cực xây dựng bài',
-                          2,
-                          'study',
-                          'activity',
-                          'class',
-                        );
-                        showToast(`Đã thưởng nhanh +2đ cho ${row.student.name}! ⚡`);
-                      }}
-                      hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Thưởng nhanh +2 điểm cho ${row.student.name}`}
-                      style={({ pressed }) => [
-                        styles.quickPlus,
-                        {
-                          backgroundColor: theme.successSoft,
-                          borderColor: theme.success,
-                        },
-                        pressed && { opacity: 0.72, transform: [{ scale: 0.96 }] },
-                      ]}>
-                      <Ionicons name="flash" size={10} color={theme.success} />
-                      <Text style={[styles.quickPlusText, { color: theme.success }]}>+2đ</Text>
-                    </Pressable>
-                  ) : null}
-                  {canAssignPositions ? (
-                    <Pressable
-                      onPress={(e) => {
-                        e.stopPropagation?.();
-                        setPositionRowId((cur) =>
-                          cur === row.student.id ? null : row.student.id,
-                        );
-                      }}
-                      hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Phân công chức vụ Ban cán sự cho ${row.student.name}`}
-                      accessibilityState={{ expanded: posExpanded }}
-                      style={({ pressed }) => [
-                        styles.quickPlus,
-                        {
-                          backgroundColor: posExpanded ? theme.purple : theme.purpleSoft,
-                          borderColor: theme.purple,
-                        },
-                        pressed && { opacity: 0.72, transform: [{ scale: 0.96 }] },
-                      ]}>
-                      <Ionicons
-                        name={posExpanded ? 'chevron-up' : 'shield-checkmark-outline'}
-                        size={10}
-                        color={posExpanded ? '#FFFFFF' : theme.purple}
-                      />
-                      <Text
-                        style={[
-                          styles.quickPlusText,
-                          { color: posExpanded ? '#FFFFFF' : theme.purple },
-                        ]}>
-                        Chức vụ
-                      </Text>
-                    </Pressable>
-                  ) : null}
+                  <Ionicons name="chevron-forward" size={16} color={theme.textMuted} />
                 </View>
-              </View>
+              </Pressable>
 
-              {/* Inline GVCN-Only Multi-Position & Custom Position Editor Drawer */}
+              {/* Sibling GVCN Quick Actions Bar (Zero Nested Pressable!) */}
+              {canEditClass || canAssignPositions ? (
+                <View style={[styles.rowActionBar, { borderTopColor: theme.border }]}>
+                  <Text style={[styles.rowMetaFoot, { color: theme.textMuted }]} numberOfLines={1}>
+                    {`${stats.total} ghi nhận · ${isPaid ? 'Đã đóng quỹ ✓' : 'Chưa đóng quỹ'}`}
+                  </Text>
+                  <View style={styles.rowActionBtns}>
+                    {canEditClass ? (
+                      <Pressable
+                        onPress={() => {
+                          quickReward(
+                            row.student.id,
+                            'Phát biểu & tích cực xây dựng bài',
+                            2,
+                            'study',
+                            'activity',
+                            'class',
+                          );
+                          showToast(`Đã thưởng nhanh +2đ cho ${row.student.name}! ⚡`);
+                        }}
+                        hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Thưởng nhanh +2 điểm cho ${row.student.name}`}
+                        style={({ pressed }) => [
+                          styles.inlineQuickPill,
+                          {
+                            backgroundColor: theme.successSoft,
+                            borderColor: `${theme.success}44`,
+                          },
+                          pressed && styles.pressedSoft,
+                        ]}>
+                        <Ionicons name="flash" size={11} color={theme.success} />
+                        <Text style={[styles.inlineQuickPillText, { color: theme.success }]}>
+                          +2đ
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    {canAssignPositions ? (
+                      <Pressable
+                        onPress={() =>
+                          setPositionRowId((cur) => (cur === row.student.id ? null : row.student.id))
+                        }
+                        hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Phân công chức vụ Ban cán sự cho ${row.student.name}`}
+                        accessibilityState={{ expanded: posExpanded }}
+                        style={({ pressed }) => [
+                          styles.inlineQuickPill,
+                          {
+                            backgroundColor: posExpanded ? theme.purple : theme.purpleSoft,
+                            borderColor: `${theme.purple}44`,
+                          },
+                          pressed && styles.pressedSoft,
+                        ]}>
+                        <Ionicons
+                          name={posExpanded ? 'chevron-up' : 'shield-checkmark-outline'}
+                          size={11}
+                          color={posExpanded ? '#FFFFFF' : theme.purple}
+                        />
+                        <Text
+                          style={[
+                            styles.inlineQuickPillText,
+                            { color: posExpanded ? '#FFFFFF' : theme.purple },
+                          ]}>
+                          Chức vụ
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                </View>
+              ) : null}
+
+              {/* Inline GVCN-Only Multi-Position & Custom Position Editor Drawer (Sibling View) */}
               {posExpanded ? (
-                <Pressable
-                  onPress={(e) => e.stopPropagation?.()}
-                  style={[styles.posDrawer, { borderColor: theme.border }]}>
+                <View style={[styles.posDrawer, { borderColor: theme.border }]}>
                   <Text style={[styles.posDrawerLabel, { color: theme.textSecondary }]}>
                     Đa chức vụ & Chức vụ tự ghi (Chỉ GVCN)
                   </Text>
@@ -1304,14 +1473,14 @@ export default function StudentsScreen() {
                   />
                   <View style={styles.posDrawerBtns}>
                     <Button
-                      label={'Đóng'}
-                      variant={'ghost'}
-                      size={'sm'}
+                      label="Đóng"
+                      variant="ghost"
+                      size="sm"
                       style={styles.flex}
                       onPress={() => setPositionRowId(null)}
                     />
                   </View>
-                </Pressable>
+                </View>
               ) : null}
             </Card>
           );
@@ -1330,15 +1499,405 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.three,
   },
   listHeader: {
-    gap: Spacing.three,
-    marginBottom: Spacing.three,
+    gap: 12,
+    marginBottom: 12,
   },
   listFooter: {
-    marginTop: Spacing.three,
+    marginTop: 12,
   },
-  itemGap: { height: Spacing.three },
+  itemGap: { height: 10 },
   flex: { flex: 1 },
-  rowCard: { gap: Spacing.two + 2 },
+
+  /* --- Social Directory Header --- */
+  dirHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.two,
+    flexWrap: 'wrap',
+  },
+  dirTitleBlock: {
+    flex: 1,
+    minWidth: 180,
+    gap: 2,
+  },
+  titleWithCount: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  dirTitle: {
+    fontSize: 23,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+    flexShrink: 1,
+  },
+  countPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 2.5,
+    borderRadius: Radius.pill,
+  },
+  countPillText: {
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  dirSubtitle: {
+    fontSize: 12.5,
+    fontWeight: '500',
+  },
+  quickActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  primaryActionPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: Radius.pill,
+  },
+  primaryActionPillText: {
+    fontSize: 12.5,
+    fontWeight: '800',
+  },
+  softActionPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 11,
+    paddingVertical: 7.5,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  softActionPillText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+
+  /* --- Summary Strip & Admin Links --- */
+  summaryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  miniStatsStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: Radius.md,
+    borderWidth: 1,
+    paddingVertical: 9,
+  },
+  miniStatCell: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 1.5,
+  },
+  miniStatVal: {
+    fontSize: 16,
+    fontWeight: '800',
+    letterSpacing: -0.3,
+  },
+  miniStatLab: {
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  miniStatDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: 24,
+  },
+  adminPillsRow: {
+    flexDirection: 'row',
+    gap: Spacing.two,
+    marginTop: 8,
+  },
+  adminLinkPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  adminLinkText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+
+  /* --- Search Pill & Filter Rails --- */
+  filterStack: {
+    gap: 9,
+  },
+  searchPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    paddingHorizontal: 14,
+    minHeight: 44,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '500',
+    paddingVertical: 9,
+    ...({ outlineStyle: 'none' } as object),
+  },
+  pillRail: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingRight: Spacing.two,
+  },
+  groupPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  groupDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
+  groupPillText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  compactChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 6.5,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  compactChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  railDivider: {
+    width: 1,
+    height: 18,
+    marginHorizontal: 2,
+  },
+
+  /* --- Compact Social Profile Card (Student & Subject Teacher Views) --- */
+  compactProfileCard: {
+    padding: 0,
+    overflow: 'hidden',
+  },
+  slimCover: {
+    height: 54,
+    paddingHorizontal: Spacing.three,
+    paddingTop: 10,
+    alignItems: 'flex-end',
+    justifyContent: 'flex-start',
+    overflow: 'hidden',
+  },
+  slimCoverOrb: {
+    position: 'absolute',
+    width: 120,
+    height: 120,
+    borderRadius: 60,
+    top: -54,
+    left: -24,
+    backgroundColor: 'rgba(255,255,255,0.14)',
+  },
+  coverTagPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: 'rgba(15, 23, 42, 0.28)',
+    borderColor: 'rgba(255,255,255,0.2)',
+    borderWidth: 1,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: Radius.pill,
+  },
+  coverTagText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+  },
+  compactProfileBody: {
+    paddingHorizontal: Spacing.three,
+    paddingBottom: Spacing.three,
+    gap: 11,
+  },
+  compactAvatarRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 12,
+  },
+  compactAvatarShell: {
+    marginTop: -26,
+    borderRadius: 999,
+    borderWidth: 3,
+    padding: 1,
+  },
+  compactProfileName: {
+    fontSize: 18,
+    fontWeight: '800',
+    letterSpacing: -0.3,
+    paddingTop: 6,
+  },
+  badgeWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 5,
+    marginTop: 4,
+  },
+  ctaRow: {
+    flexDirection: 'row',
+    gap: Spacing.two,
+  },
+
+  /* --- Social Profile List Cards --- */
+  rowCard: {
+    padding: 12,
+    gap: 10,
+  },
+  rowMainPress: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  avatarWrap: {
+    width: 48,
+    height: 48,
+  },
+  rankBadge: {
+    position: 'absolute',
+    right: -5,
+    bottom: -3,
+    minWidth: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
+  },
+  medalInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 1.5,
+  },
+  medalRankNum: {
+    fontSize: 9.5,
+    fontWeight: '900',
+  },
+  rankText: {
+    fontSize: 9.5,
+    fontWeight: '800',
+  },
+  body: {
+    flex: 1,
+    gap: 3,
+  },
+  nameLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  name: {
+    fontSize: 15,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+    flexShrink: 1,
+  },
+  topMedalTag: {
+    paddingHorizontal: 6.5,
+    paddingVertical: 1.5,
+    borderRadius: Radius.pill,
+  },
+  topMedalTagText: {
+    fontSize: 9.5,
+    fontWeight: '800',
+  },
+  metaInlineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  metaSubtext: {
+    fontSize: 12,
+    fontWeight: '500',
+    flexShrink: 1,
+  },
+  metaBadges: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 5,
+    marginTop: 2,
+  },
+  progressTrack: {
+    height: 3.5,
+    borderRadius: Radius.pill,
+    overflow: 'hidden',
+    marginTop: 3,
+  },
+  progressFill: {
+    height: '100%',
+    borderRadius: Radius.pill,
+  },
+  rightScoreCluster: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  softPointsPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: Radius.pill,
+  },
+  softPointsText: {
+    fontSize: 13,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+  },
+  rowActionBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  rowMetaFoot: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  rowActionBtns: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  inlineQuickPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3.5,
+    paddingHorizontal: 10,
+    paddingVertical: 4.5,
+    borderRadius: Radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  inlineQuickPillText: {
+    fontSize: 11,
+    fontWeight: '800',
+  },
   posDrawer: {
     gap: Spacing.two,
     paddingTop: Spacing.two + 2,
@@ -1350,347 +1909,31 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 0.4,
   },
-  posWrapChips: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
-  posDrawerBtns: { flexDirection: 'row', gap: Spacing.two },
-  ctaRow: { flexDirection: 'row', gap: Spacing.two },
-  chips: { gap: Spacing.two, paddingRight: Spacing.two },
-  bentoStrip: {
+  posDrawerBtns: {
     flexDirection: 'row',
     gap: Spacing.two,
   },
-  bentoItem: {
-    flex: 1,
-    paddingVertical: Spacing.three,
-    paddingHorizontal: Spacing.two + 4,
-    borderRadius: Radius.lg,
-    borderWidth: 1,
-    alignItems: 'flex-start',
-    gap: 4,
-    overflow: 'hidden',
-  },
-  bentoGlow: {
-    position: 'absolute',
-    width: 72,
-    height: 72,
-    borderRadius: 36,
-    top: -24,
-    right: -24,
-    opacity: 0.65,
-  },
-  bentoIconWrap: {
-    width: 34,
-    height: 34,
-    borderRadius: Radius.sm,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 2,
-  },
-  bentoValue: {
-    fontSize: 21,
-    fontWeight: '900',
-    letterSpacing: -0.5,
-  },
-  bentoLabel: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  controlDeck: {
-    gap: Spacing.three,
-    padding: Spacing.three,
-  },
-  deckSection: {
-    gap: 6,
-  },
-  deckLabelRow: {
+
+  /* --- Public Roster, Teachers Strip & Privacy Card --- */
+  memberRowCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
+    gap: 11,
+    padding: 12,
   },
-  deckLabel: {
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 0.7,
+  teacherStripCard: {
+    gap: 9,
+    padding: 12,
   },
-  segmentedBar: {
-    flexDirection: 'row',
-    padding: 4,
-    borderRadius: Radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: 4,
-  },
-  segmentBtn: {
-    flex: 1,
-    minHeight: 38,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    paddingVertical: 8,
-    borderRadius: Radius.sm,
-  },
-  segmentBtnActive: {
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  segmentText: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  segmentTextActive: {
-    fontWeight: '900',
-  },
-  myHero: {
-    padding: Spacing.four,
-    borderRadius: Radius.xl,
-    gap: Spacing.three,
-    overflow: 'hidden',
-  },
-  myBubbleA: {
-    position: 'absolute',
-    width: 200,
-    height: 200,
-    borderRadius: 100,
-    top: -85,
-    right: -45,
-    backgroundColor: 'rgba(255,255,255,0.15)',
-  },
-  myBubbleB: {
-    position: 'absolute',
-    width: 130,
-    height: 130,
-    borderRadius: 65,
-    bottom: -55,
-    left: -30,
-    backgroundColor: 'rgba(255,255,255,0.11)',
-  },
-  myBubbleC: {
-    position: 'absolute',
-    width: 80,
-    height: 80,
-    borderRadius: 40,
-    top: 40,
-    left: '45%',
-    backgroundColor: 'rgba(255,255,255,0.06)',
-  },
-  myHeroStatusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: Spacing.two,
-  },
-  frostedTag: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(255,255,255,0.18)',
-    borderColor: 'rgba(255,255,255,0.28)',
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: Radius.pill,
-  },
-  frostedTagText: {
-    color: '#FFFFFF',
-    fontSize: 10,
-    fontWeight: '900',
-    letterSpacing: 0.6,
-  },
-  myHeroTop: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three },
-  idPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(0,0,0,0.24)',
-    borderColor: 'rgba(253,230,138,0.35)',
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: Radius.pill,
-  },
-  idPillText: { color: '#FDE68A', fontSize: 11, fontWeight: '900', letterSpacing: 0.4 },
-  myHeroName: {
-    color: '#FFFFFF',
-    fontSize: 22,
-    fontWeight: '900',
-    letterSpacing: -0.4,
-  },
-  myMetaPillWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-    marginTop: 6,
-  },
-  myMetaChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(255,255,255,0.16)',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: Radius.pill,
-  },
-  myMetaChipText: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  myMetaChipGold: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(0,0,0,0.25)',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: Radius.pill,
-  },
-  myMetaChipGoldText: {
-    color: '#FDE68A',
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  myStatsBar: { flexDirection: 'row', gap: Spacing.two },
-  myStatBox: {
-    flex: 1,
-    backgroundColor: 'rgba(255,255,255,0.18)',
-    borderColor: 'rgba(255,255,255,0.28)',
-    borderWidth: 1,
-    borderRadius: Radius.md,
-    paddingVertical: 10,
-    paddingHorizontal: 4,
-    alignItems: 'center',
-    gap: 2,
-  },
-  myStatIconCircle: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: 'rgba(0,0,0,0.16)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 2,
-  },
-  myStatVal: { color: '#FFFFFF', fontSize: 17, fontWeight: '900' },
-  myStatLab: { color: 'rgba(255,255,255,0.88)', fontSize: 10, fontWeight: '700' },
-  myHeroBtns: { flexDirection: 'row', gap: Spacing.two },
-  heroWhiteBtn: {
-    flex: 1,
-    minHeight: 44,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    backgroundColor: '#FFFFFF',
-    paddingVertical: 12,
-    borderRadius: Radius.md,
-  },
-  heroWhiteBtnText: { fontSize: 13, fontWeight: '900' },
-  heroGlassBtn: {
-    flex: 1,
-    minHeight: 44,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    backgroundColor: 'rgba(255,255,255,0.22)',
-    borderColor: 'rgba(255,255,255,0.34)',
-    borderWidth: 1,
-    paddingVertical: 12,
-    borderRadius: Radius.md,
-  },
-  heroGlassBtnText: { color: '#FFFFFF', fontSize: 13, fontWeight: '800' },
-  privacyCard: { borderWidth: 1, gap: Spacing.two },
-  privacyHead: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.two + 2 },
-  privacyIcon: {
-    width: 38,
-    height: 38,
-    borderRadius: Radius.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  privacyTitle: { fontSize: 14, fontWeight: '900', marginBottom: 3 },
-  row: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three },
-  avatarWrap: { width: 54, height: 54 },
-  rankBadge: {
-    position: 'absolute',
-    right: -6,
-    bottom: -4,
-    minWidth: 22,
-    height: 22,
-    borderRadius: 11,
-    borderWidth: 1.5,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 5,
-  },
-  rankBadgeMedal: {
-    shadowOpacity: 0.45,
-    shadowRadius: 6,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 4,
-  },
-  medalInner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 2,
-  },
-  medalRankNum: {
-    fontSize: 10,
-    fontWeight: '900',
-  },
-  rankText: { fontSize: 10, fontWeight: '800' },
-  body: { flex: 1, gap: 4 },
-  nameLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  name: { fontSize: 15.5, fontWeight: '800', flexShrink: 1 },
-  topCrownPill: {
-    paddingHorizontal: 7,
-    paddingVertical: 1.5,
-    borderRadius: Radius.pill,
-    borderWidth: 1,
-  },
-  topCrownText: {
-    fontSize: 9,
-    fontWeight: '900',
-    letterSpacing: 0.4,
-  },
-  metaBadges: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 1 },
-  progressTrack: {
-    height: 5,
-    borderRadius: Radius.pill,
-    overflow: 'hidden',
-    marginTop: 3,
-  },
-  progressFill: {
-    height: '100%',
-    borderRadius: Radius.pill,
-  },
-  rightCol: { alignItems: 'center', gap: 6 },
-  pointsPill: {
-    alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: Radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    minWidth: 58,
-  },
-  points: { fontSize: 17, fontWeight: '900', lineHeight: 20 },
-  pointsUnit: { fontSize: 10, fontWeight: '700', opacity: 0.85 },
-  quickPlus: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: Radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  quickPlusText: { fontSize: 10.5, fontWeight: '900' },
-  memberRowCard: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two + 2 },
-  teacherStripCard: { gap: Spacing.two },
   teacherStripHead: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  teacherStripTitle: { fontSize: 13.5, fontWeight: '800' },
+  teacherStripTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
   teacherMiniPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1700,5 +1943,33 @@ const styles = StyleSheet.create({
     borderRadius: Radius.pill,
     borderWidth: StyleSheet.hairlineWidth,
   },
-  teacherMiniName: { fontSize: 12, fontWeight: '800', maxWidth: 130 },
+  teacherMiniName: {
+    fontSize: 12,
+    fontWeight: '700',
+    maxWidth: 130,
+  },
+  privacyCard: {
+    borderWidth: 1,
+    gap: Spacing.two,
+  },
+  privacyHead: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  privacyIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  privacyTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    marginBottom: 2,
+  },
+  pressedSoft: {
+    opacity: 0.72,
+  },
 });

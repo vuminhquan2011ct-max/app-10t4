@@ -1,12 +1,14 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
 import { memo, useMemo } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { Radius, type ThemeColor } from '@/constants/theme';
-import { useTheme } from '@/hooks/use-theme';
+import { useBrandGradient, useTheme } from '@/hooks/use-theme';
 import { isValidIsoDate, parseIsoDate, todayIso } from '@/lib/date';
 import type { ClassHealthReport, LivePeriodStatus } from '@/lib/intelligence';
+import { useSaved } from '@/store/saved-store';
 import type { Announcement, ClassTask } from '@/types/models';
 
 type IoniconName = keyof typeof Ionicons.glyphMap;
@@ -23,6 +25,7 @@ type SocialStoriesRailProps = {
   coins: number;
   claimableMissionCount: number;
   canClaimLoginReward: boolean;
+  savedCount?: number;
 };
 
 type StoryTile = {
@@ -32,6 +35,7 @@ type StoryTile = {
   icon: IoniconName;
   ringColor: ThemeColor;
   softColor: ThemeColor;
+  gradientColors?: [string, string];
   highlight?: boolean;
   route: string;
   params?: Record<string, string>;
@@ -76,8 +80,8 @@ function computeNextExamDays(
 }
 
 /**
- * Instagram-style horizontal Stories / Highlights rail surfacing live class status
- * and 1-tap shortcuts to the 8 core class hubs.
+ * Instagram-style horizontal Stories / Highlights rail surfacing live class status,
+ * active `LinearGradient` highlight rings, Saved Vault pill, and 1-tap hub shortcuts.
  */
 export const SocialStoriesRail = memo(function SocialStoriesRail({
   livePeriod,
@@ -91,11 +95,17 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
   coins,
   claimableMissionCount,
   canClaimLoginReward,
+  savedCount,
 }: SocialStoriesRailProps) {
   const theme = useTheme();
+  const brandGradient = useBrandGradient();
+  const { count: storeSavedCount } = useSaved();
+  const effectiveSavedCount = savedCount ?? storeSavedCount;
 
   const stories = useMemo<StoryTile[]>(() => {
     const nextExam = computeNextExamDays(announcements, tasks, doneTaskIds);
+    const hasUrgentExam = nextExam.daysLeft !== null && nextExam.daysLeft <= 3;
+    const hasUpcomingExam = nextExam.daysLeft !== null && nextExam.daysLeft <= 10;
     const examBadge =
       nextExam.daysLeft === null
         ? 'Lịch thi'
@@ -121,6 +131,11 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
           ? 'Quà!'
           : `${coins} xu`;
 
+    const savedBadge =
+      effectiveSavedCount > 0
+        ? `${effectiveSavedCount > 99 ? '99+' : effectiveSavedCount} mục`
+        : 'Kho lưu';
+
     return [
       {
         id: 'live-period',
@@ -139,6 +154,12 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
             : livePeriod.state === 'next'
               ? 'accentSoft'
               : 'backgroundElement',
+        gradientColors:
+          livePeriod.state === 'live'
+            ? [theme.success, theme.accent]
+            : livePeriod.state === 'next'
+              ? brandGradient
+              : undefined,
         highlight: livePeriod.state === 'live',
         route: '/schedule',
       },
@@ -147,11 +168,14 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
         label: 'Đếm ngược',
         badge: examBadge,
         icon: 'school-outline',
-        ringColor:
-          nextExam.daysLeft !== null && nextExam.daysLeft <= 3 ? 'danger' : 'warning',
-        softColor:
-          nextExam.daysLeft !== null && nextExam.daysLeft <= 3 ? 'dangerSoft' : 'warningSoft',
-        highlight: nextExam.daysLeft !== null && nextExam.daysLeft <= 3,
+        ringColor: hasUrgentExam ? 'danger' : 'warning',
+        softColor: hasUrgentExam ? 'dangerSoft' : 'warningSoft',
+        gradientColors: hasUrgentExam
+          ? [theme.danger, theme.warning]
+          : hasUpcomingExam
+            ? [theme.warning, theme.accent]
+            : undefined,
+        highlight: hasUrgentExam,
         route: nextExam.route,
       },
       {
@@ -161,7 +185,19 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
         icon: 'images-outline',
         ringColor: 'accent',
         softColor: 'accentSoft',
+        gradientColors: brandGradient,
         route: '/gallery',
+      },
+      {
+        id: 'saved-vault',
+        label: 'Đã lưu',
+        badge: savedBadge,
+        icon: effectiveSavedCount > 0 ? 'bookmark' : 'bookmark-outline',
+        ringColor: 'purple',
+        softColor: 'purpleSoft',
+        gradientColors: effectiveSavedCount > 0 ? [theme.accent, theme.purple] : undefined,
+        highlight: effectiveSavedCount > 0,
+        route: '/saved',
       },
       {
         id: 'missions-stickers',
@@ -171,6 +207,10 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
         ringColor: claimableMissionCount > 0 || canClaimLoginReward ? 'warning' : 'purple',
         softColor:
           claimableMissionCount > 0 || canClaimLoginReward ? 'warningSoft' : 'purpleSoft',
+        gradientColors:
+          claimableMissionCount > 0 || canClaimLoginReward
+            ? [theme.warning, theme.purple]
+            : undefined,
         highlight: claimableMissionCount > 0 || canClaimLoginReward,
         route: '/creative',
         params: { tab: 'missions' },
@@ -224,6 +264,13 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
     coins,
     claimableMissionCount,
     canClaimLoginReward,
+    effectiveSavedCount,
+    theme.success,
+    theme.accent,
+    theme.danger,
+    theme.warning,
+    theme.purple,
+    brandGradient,
   ]);
 
   return (
@@ -246,18 +293,32 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
             accessibilityLabel={`${story.label}, ${story.badge}`}
             style={({ pressed }) => [styles.item, pressed && styles.pressed]}>
             <View style={styles.ringWrap}>
-              <View
-                style={[
-                  styles.ringOuter,
-                  {
-                    borderColor: ringHex,
-                    backgroundColor: theme.card,
-                  },
-                ]}>
-                <View style={[styles.ringInner, { backgroundColor: softHex }]}>
-                  <Ionicons name={story.icon} size={22} color={ringHex} />
+              {story.gradientColors ? (
+                <LinearGradient
+                  colors={story.gradientColors}
+                  start={{ x: 0, y: 0 }}
+                  end={{ x: 1, y: 1 }}
+                  style={styles.ringGradient}>
+                  <View style={[styles.ringGap, { backgroundColor: theme.background }]}>
+                    <View style={[styles.ringInner, { backgroundColor: softHex }]}>
+                      <Ionicons name={story.icon} size={22} color={ringHex} />
+                    </View>
+                  </View>
+                </LinearGradient>
+              ) : (
+                <View
+                  style={[
+                    styles.ringOuter,
+                    {
+                      borderColor: theme.border,
+                      backgroundColor: theme.background,
+                    },
+                  ]}>
+                  <View style={[styles.ringInner, { backgroundColor: softHex }]}>
+                    <Ionicons name={story.icon} size={21} color={ringHex} />
+                  </View>
                 </View>
-              </View>
+              )}
               <View
                 style={[
                   styles.microBadge,
@@ -276,7 +337,12 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
                 </Text>
               </View>
             </View>
-            <Text style={[styles.label, { color: theme.textSecondary }]} numberOfLines={1}>
+            <Text
+              style={[
+                styles.label,
+                { color: story.highlight ? theme.text : theme.textSecondary },
+              ]}
+              numberOfLines={1}>
               {story.label}
             </Text>
           </Pressable>
@@ -288,54 +354,71 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
 
 const styles = StyleSheet.create({
   rail: {
-    gap: 12,
+    gap: 11,
     paddingHorizontal: 2,
     paddingVertical: 2,
   },
   item: {
-    width: 68,
+    width: 70,
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
   },
   ringWrap: {
     position: 'relative',
     alignItems: 'center',
     paddingBottom: 6,
   },
-  ringOuter: {
-    width: 58,
-    height: 58,
+  ringGradient: {
+    width: 62,
+    height: 62,
+    borderRadius: 31,
+    padding: 2.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ringGap: {
+    width: '100%',
+    height: '100%',
     borderRadius: 29,
-    borderWidth: 2,
-    padding: 3,
+    padding: 2.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ringOuter: {
+    width: 62,
+    height: 62,
+    borderRadius: 31,
+    borderWidth: 1.5,
+    padding: 3.5,
     alignItems: 'center',
     justifyContent: 'center',
   },
   ringInner: {
     width: '100%',
     height: '100%',
-    borderRadius: 25,
+    borderRadius: 26,
     alignItems: 'center',
     justifyContent: 'center',
   },
   microBadge: {
     position: 'absolute',
     bottom: 0,
-    paddingHorizontal: 6,
+    paddingHorizontal: 6.5,
     paddingVertical: 1.5,
     borderRadius: Radius.pill,
     borderWidth: 1,
-    maxWidth: 66,
+    maxWidth: 68,
   },
   microBadgeText: {
     fontSize: 9.5,
     fontWeight: '800',
-    letterSpacing: -0.1,
+    letterSpacing: -0.15,
   },
   label: {
     fontSize: 11,
-    fontWeight: '600',
+    fontWeight: '700',
     textAlign: 'center',
+    letterSpacing: -0.1,
   },
   pressed: {
     opacity: 0.78,

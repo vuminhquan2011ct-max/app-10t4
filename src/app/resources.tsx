@@ -1,18 +1,20 @@
 /**
  * Study Vault & Exam Prep Resources Hub (Kho Tài liệu & Đề cương Lớp 10T4).
+ *
+ * Crisp modern social archive with diacritic-insensitive search, subject & type
+ * filter pills, Google Drive direct file upload, strict `sanitizeHttpUrl` link
+ * validation, and 1-tap Bookmarks synced with the Personal Archive Vault (`/saved`).
  */
 
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { LinearGradient } from 'expo-linear-gradient';
+import * as Haptics from 'expo-haptics';
 import { router } from 'expo-router';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Linking, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { PageHeader } from '@/components/page-header';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import { Chip } from '@/components/ui/chip';
 import {
   DriveAttachmentList,
   type DriveAttachmentItem,
@@ -28,13 +30,13 @@ import { OptionPicker } from '@/components/ui/option-picker';
 import { Screen } from '@/components/ui/screen';
 import { TextField } from '@/components/ui/text-field';
 import { useToast } from '@/components/ui/toast';
-import { Radius, Shadow, Spacing } from '@/constants/theme';
+import { Radius, Spacing } from '@/constants/theme';
 import {
   RESOURCE_SUBJECT_PRESETS,
   RESOURCE_TYPES,
   RESOURCE_TYPE_LIST,
 } from '@/constants/utilities-meta';
-import { useBrandGradient, useTheme } from '@/hooks/use-theme';
+import { useTheme } from '@/hooks/use-theme';
 import {
   DRIVE_CONFIG,
   extractDriveFileIdFromUrl,
@@ -44,9 +46,11 @@ import {
 import { saveUploadedFilesToGallery } from '@/lib/drive-gallery';
 import { shareOrCopyText } from '@/lib/export';
 import { stripVietnamese } from '@/lib/intelligence';
+import { sanitizeHttpUrl } from '@/lib/url-safety';
 import { useAuth } from '@/store/auth-store';
 import { useClassStore } from '@/store/class-store';
 import { useDecor } from '@/store/decor-store';
+import { useSaved } from '@/store/saved-store';
 import type { ClassResource, ResourceType } from '@/types/models';
 
 function inferResourceType(file: UploadedDriveFile): ResourceType {
@@ -56,6 +60,13 @@ function inferResourceType(file: UploadedDriveFile): ResourceType {
   if (/(bai.?tap|de.?thi|kiem.?tra|exercise)/i.test(lower)) return 'exercise';
   if (/\.(pdf|doc|docx|xls|xlsx|txt|md)$/i.test(lower)) return 'outline';
   return 'link';
+}
+
+function normalizeSafeHttpUrl(rawUrl: string): string | undefined {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  const candidate = /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  return sanitizeHttpUrl(candidate);
 }
 
 export default function ResourcesScreen() {
@@ -78,8 +89,13 @@ export default function ResourcesScreen() {
     deleteUploadedFileEverywhere,
     pullNow,
   } = useClassStore();
+  const {
+    count: totalSavedCount,
+    isSaved,
+    toggleSaved,
+    removeSaved,
+  } = useSaved();
   const theme = useTheme();
-  const gradient = useBrandGradient();
   const decor = useDecor();
   const { showToast } = useToast();
 
@@ -108,11 +124,24 @@ export default function ResourcesScreen() {
     };
   }, []);
 
+  const isResourceBookmarked = useCallback(
+    (resourceId: string) => isSaved('resource', resourceId),
+    [isSaved],
+  );
+
   const savedCount = useMemo(
-    () => resources.filter((r) => Boolean(savedResourceIds[r.id])).length,
-    [resources, savedResourceIds],
+    () => resources.filter((r) => isResourceBookmarked(r.id)).length,
+    [resources, isResourceBookmarked],
   );
   const pinnedCount = useMemo(() => resources.filter((r) => r.pinned).length, [resources]);
+
+  const distinctSubjectCount = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of resources) {
+      if (r.subject.trim()) set.add(r.subject.trim());
+    }
+    return set.size;
+  }, [resources]);
 
   const subjects = useMemo(() => {
     const set = new Set<string>(RESOURCE_SUBJECT_PRESETS);
@@ -129,21 +158,58 @@ export default function ResourcesScreen() {
         subjectFilter === 'all'
           ? true
           : subjectFilter === 'saved'
-            ? Boolean(savedResourceIds[item.id])
+            ? isResourceBookmarked(item.id)
             : item.subject.trim() === subjectFilter;
       const matchType = typeFilter === 'all' || item.type === typeFilter;
+      const typeLabel = RESOURCE_TYPES[item.type]?.label ?? '';
       const matchQ =
         !q ||
-        stripVietnamese(`${item.title} ${item.subject} ${item.description ?? ''} ${item.author}`).includes(
-          q,
-        );
+        stripVietnamese(
+          `${item.title} ${item.subject} ${typeLabel} ${item.description ?? ''} ${item.author}`,
+        ).includes(q);
       return matchSub && matchType && matchQ;
     });
-  }, [resources, subjectFilter, typeFilter, query, savedResourceIds]);
+  }, [resources, subjectFilter, typeFilter, query, isResourceBookmarked]);
+
+  const hasActiveFilters =
+    subjectFilter !== 'all' || typeFilter !== 'all' || Boolean(query.trim());
 
   const openUrl = (rawUrl: string) => {
-    const target = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-    Linking.openURL(target).catch(() => showToast('Không thể mở liên kết này', 'warning'));
+    const safe = normalizeSafeHttpUrl(rawUrl);
+    if (!safe) {
+      showToast('Liên kết tài liệu không hợp lệ hoặc không an toàn', 'warning');
+      return;
+    }
+    Linking.openURL(safe).catch(() => showToast('Không thể mở liên kết này', 'warning'));
+  };
+
+  const handleToggleBookmark = (item: ClassResource) => {
+    const meta = RESOURCE_TYPES[item.type] ?? RESOURCE_TYPES.link;
+    const safeUrl = normalizeSafeHttpUrl(item.url);
+    const savedNow = toggleSaved({
+      kind: 'resource',
+      refId: item.id,
+      title: item.title,
+      subtitle: `${item.subject} · ${meta.label}`,
+      preview: item.description?.trim() || undefined,
+      author: item.author,
+      url: safeUrl,
+      route: '/resources',
+      tag: 'study',
+    });
+    if (Boolean(savedResourceIds[item.id]) !== savedNow) {
+      toggleResourceSaved(item.id);
+    }
+    if (savedNow) {
+      decor.recordMissionProgress('save_resource', 1);
+    }
+    if (Platform.OS !== 'web') {
+      Haptics.selectionAsync().catch(() => {});
+    }
+    showToast(
+      savedNow ? 'Đã lưu tài liệu vào Kho Đã Lưu' : 'Đã bỏ lưu tài liệu',
+      savedNow ? 'success' : 'info',
+    );
   };
 
   const uploaderDisplayName =
@@ -180,7 +246,9 @@ export default function ResourcesScreen() {
     }
     setType(inferResourceType(first));
     if (!description.trim() && first.sizeBytes > 0) {
-      setDescription(`Tệp lưu trên Google Drive ${DRIVE_CONFIG.folderName} (${formatBytes(first.sizeBytes)})`);
+      setDescription(
+        `Tệp lưu trên Google Drive ${DRIVE_CONFIG.folderName} (${formatBytes(first.sizeBytes)})`,
+      );
     }
     setUploadedPreview({
       id: first.id,
@@ -250,6 +318,7 @@ export default function ResourcesScreen() {
     }
     setConfirmDeleteId(null);
     removeResource(item.id);
+    removeSaved('resource', item.id);
     showToast('Đã xoá tài liệu khỏi Kho lớp, Drive & Excel!', 'warning');
   };
 
@@ -262,12 +331,17 @@ export default function ResourcesScreen() {
       showToast('Hãy nhập tiêu đề và đường link tài liệu', 'warning');
       return;
     }
+    const safeUrl = normalizeSafeHttpUrl(url);
+    if (!safeUrl) {
+      showToast('Đường link tài liệu phải là liên kết http:// hoặc https:// hợp lệ', 'warning');
+      return;
+    }
     try {
       await addResource({
         title,
         subject,
         type,
-        url,
+        url: safeUrl,
         description,
         pinned: canEditClass ? pinned : false,
       });
@@ -288,39 +362,143 @@ export default function ResourcesScreen() {
     <Screen withTabBar={false} onRefresh={pullNow}>
       <PageHeader
         title={'Kho Tài liệu & Đề cương'}
-        subtitle={`Thư viện học tập chung của lớp ${classInfo.name}`}
+        subtitle={`Thư viện học tập lớp ${classInfo.name}`}
         rightIcon={composerOpen ? 'close' : 'add'}
         rightLabel={composerOpen ? 'Đóng' : 'Đóng góp'}
         onRightPress={() => setComposerOpen((v) => !v)}
       />
 
-      {/* Vault Hero */}
+      {/* Crisp Social Study Archive Overview Strip */}
       <FadeIn index={0}>
-        <LinearGradient
-          colors={gradient}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={[styles.hero, Shadow.floating, { shadowColor: gradient[0], shadowOpacity: 0.28 }]}>
-          <View style={styles.bubble} />
-          <View style={styles.flex}>
-            <Text style={styles.heroEyebrow}>THƯ VIỆN SỐ 10T4</Text>
-            <Text style={styles.heroTitle}>{`${resources.length} tài liệu học tập`}</Text>
-            <Text style={styles.heroSub}>
-              {`${pinnedCount} đề cương ghim quan trọng · ${savedCount} mục bạn đã lưu ⭐`}
-            </Text>
+        <Card style={styles.overviewCard}>
+          <View style={styles.overviewHead}>
+            <View style={styles.overviewIdentity}>
+              <View style={[styles.libraryIcon, { backgroundColor: theme.accentSoft }]}>
+                <Ionicons name="library-outline" size={20} color={theme.accent} />
+              </View>
+              <View style={styles.flex}>
+                <Text style={[styles.overviewTitle, { color: theme.text }]} numberOfLines={1}>
+                  {`Thư viện học tập ${classInfo.name}`}
+                </Text>
+                <Text style={[styles.overviewSub, { color: theme.textMuted }]} numberOfLines={1}>
+                  {`${resources.length} tài liệu · ${pinnedCount} đề cương ghim · Đồng bộ Drive`}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.overviewActions}>
+              <Pressable
+                onPress={() => router.push('/saved' as never)}
+                accessibilityRole="button"
+                accessibilityLabel="Mở Kho Đã Lưu"
+                style={({ pressed }) => [
+                  styles.vaultPill,
+                  { backgroundColor: theme.accentSoft, borderColor: `${theme.accent}35` },
+                  pressed && styles.pressed,
+                ]}>
+                <Ionicons name="bookmark" size={13.5} color={theme.accentText} />
+                <Text style={[styles.vaultPillText, { color: theme.accentText }]}>
+                  {totalSavedCount > 0 ? `Kho Đã Lưu (${totalSavedCount})` : 'Kho Đã Lưu'}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => router.push('/gallery' as never)}
+                accessibilityRole="button"
+                accessibilityLabel="Mở Kho Ảnh và File Drive"
+                style={({ pressed }) => [
+                  styles.secondaryPill,
+                  { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+                  pressed && styles.pressed,
+                ]}>
+                <Ionicons name="cloud-outline" size={13.5} color={theme.textSecondary} />
+                <Text style={[styles.secondaryPillText, { color: theme.textSecondary }]}>
+                  {`Drive ${DRIVE_CONFIG.folderName} →`}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+
+          <View style={styles.metricsRow}>
             <Pressable
-              onPress={() => router.push('/gallery' as never)}
-              style={styles.heroDrivePill}>
-              <Ionicons name="cloud-upload-outline" size={13} color="#FFFFFF" />
-              <Text style={styles.heroDriveText}>
-                {`Mở Kho Ảnh & File Drive ${DRIVE_CONFIG.folderName} →`}
+              onPress={() => setSubjectFilter('all')}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.metricTile,
+                {
+                  backgroundColor:
+                    subjectFilter === 'all' ? theme.accentSoft : theme.backgroundElement,
+                  borderColor:
+                    subjectFilter === 'all' ? `${theme.accent}55` : 'transparent',
+                },
+                pressed && styles.pressed,
+              ]}>
+              <Text
+                style={[
+                  styles.metricVal,
+                  { color: subjectFilter === 'all' ? theme.accentText : theme.text },
+                ]}>
+                {resources.length}
+              </Text>
+              <Text
+                style={[
+                  styles.metricLab,
+                  { color: subjectFilter === 'all' ? theme.accentText : theme.textMuted },
+                ]}>
+                Tài liệu
+              </Text>
+            </Pressable>
+
+            <View
+              style={[
+                styles.metricTile,
+                { backgroundColor: theme.backgroundElement, borderColor: 'transparent' },
+              ]}>
+              <Text style={[styles.metricVal, { color: theme.text }]}>{pinnedCount}</Text>
+              <Text style={[styles.metricLab, { color: theme.textMuted }]}>Đã ghim</Text>
+            </View>
+
+            <View
+              style={[
+                styles.metricTile,
+                { backgroundColor: theme.backgroundElement, borderColor: 'transparent' },
+              ]}>
+              <Text style={[styles.metricVal, { color: theme.text }]}>{distinctSubjectCount}</Text>
+              <Text style={[styles.metricLab, { color: theme.textMuted }]}>Môn học</Text>
+            </View>
+
+            <Pressable
+              onPress={() =>
+                setSubjectFilter((cur) => (cur === 'saved' ? 'all' : 'saved'))
+              }
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.metricTile,
+                {
+                  backgroundColor:
+                    subjectFilter === 'saved' ? theme.accentSoft : theme.backgroundElement,
+                  borderColor:
+                    subjectFilter === 'saved' ? `${theme.accent}55` : 'transparent',
+                },
+                pressed && styles.pressed,
+              ]}>
+              <Text
+                style={[
+                  styles.metricVal,
+                  { color: subjectFilter === 'saved' ? theme.accentText : theme.text },
+                ]}>
+                {savedCount}
+              </Text>
+              <Text
+                style={[
+                  styles.metricLab,
+                  { color: subjectFilter === 'saved' ? theme.accentText : theme.textMuted },
+                ]}>
+                Đã lưu
               </Text>
             </Pressable>
           </View>
-          <View style={styles.heroIcon}>
-            <Ionicons name="library" size={28} color="#FFFFFF" />
-          </View>
-        </LinearGradient>
+        </Card>
       </FadeIn>
 
       {/* Composer */}
@@ -397,7 +575,9 @@ export default function ResourcesScreen() {
                 onPress={() => setPinned((v) => !v)}
                 style={[styles.pinRow, { backgroundColor: theme.backgroundElement }]}>
                 <Ionicons name={pinned ? 'pin' : 'pin-outline'} size={18} color={theme.accent} />
-                <Text style={[styles.pinText, { color: theme.text }]}>Ghim lên đầu kho tài liệu</Text>
+                <Text style={[styles.pinText, { color: theme.text }]}>
+                  Ghim lên đầu kho tài liệu
+                </Text>
                 <Ionicons
                   name={pinned ? 'checkmark-circle' : 'ellipse-outline'}
                   size={20}
@@ -410,63 +590,177 @@ export default function ResourcesScreen() {
         </FadeIn>
       ) : null}
 
-      {/* Search */}
+      {/* Prominent Rounded Pill Search Bar */}
       <FadeIn index={1}>
-        <TextField
-          icon={'search'}
-          placeholder={'Tìm đề cương, tên môn, slide...'}
-          value={query}
-          onChangeText={setQuery}
-        />
+        <View
+          style={[
+            styles.searchPill,
+            { backgroundColor: theme.card, borderColor: theme.border },
+          ]}>
+          <Ionicons name="search" size={18} color={theme.textMuted} />
+          <TextInput
+            value={query}
+            onChangeText={setQuery}
+            placeholder={'Tìm đề cương, môn học, bài giảng, người chia sẻ...'}
+            placeholderTextColor={theme.textMuted}
+            style={[styles.searchInput, { color: theme.text }]}
+          />
+          {query.length > 0 ? (
+            <Pressable
+              onPress={() => setQuery('')}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Xoá tìm kiếm">
+              <Ionicons name="close-circle" size={18} color={theme.textMuted} />
+            </Pressable>
+          ) : null}
+        </View>
       </FadeIn>
 
-      {/* Subject filter */}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
-        {subjects.map((sub) => (
-          <Chip
-            key={sub}
-            label={
-              sub === 'all' ? 'Tất cả môn' : sub === 'saved' ? `Đã lưu (${savedCount})` : sub
-            }
-            icon={sub === 'saved' ? 'star' : undefined}
-            selected={subjectFilter === sub}
-            onPress={() => setSubjectFilter(sub)}
-          />
-        ))}
+      {/* Subject Filter Pills (including `Đã lưu`) */}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.chips}>
+        {subjects.map((sub) => {
+          const active = subjectFilter === sub;
+          const isSavedChip = sub === 'saved';
+          return (
+            <Pressable
+              key={sub}
+              onPress={() => setSubjectFilter(sub)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              style={({ pressed }) => [
+                styles.filterPill,
+                {
+                  backgroundColor: active ? theme.accent : theme.card,
+                  borderColor: active ? theme.accent : theme.border,
+                },
+                pressed && styles.pressed,
+              ]}>
+              {isSavedChip ? (
+                <Ionicons
+                  name={active ? 'bookmark' : 'bookmark-outline'}
+                  size={13}
+                  color={active ? theme.accentOnFill : theme.textSecondary}
+                />
+              ) : null}
+              <Text
+                style={[
+                  styles.filterPillText,
+                  { color: active ? theme.accentOnFill : theme.textSecondary },
+                ]}>
+                {sub === 'all'
+                  ? 'Tất cả môn'
+                  : isSavedChip
+                    ? `Đã lưu${savedCount > 0 ? ` (${savedCount})` : ''}`
+                    : sub}
+              </Text>
+            </Pressable>
+          );
+        })}
       </ScrollView>
 
-      {/* Type filter */}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
-        <Chip label={'Mọi định dạng'} selected={typeFilter === 'all'} onPress={() => setTypeFilter('all')} />
-        {RESOURCE_TYPE_LIST.map((t) => (
-          <Chip
-            key={t}
-            label={RESOURCE_TYPES[t].label}
-            icon={RESOURCE_TYPES[t].icon}
-            selected={typeFilter === t}
-            onPress={() => setTypeFilter(t)}
-          />
-        ))}
+      {/* Type Filter Pills */}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.chips}>
+        <Pressable
+          onPress={() => setTypeFilter('all')}
+          accessibilityRole="button"
+          accessibilityState={{ selected: typeFilter === 'all' }}
+          style={({ pressed }) => [
+            styles.subPill,
+            {
+              backgroundColor:
+                typeFilter === 'all' ? theme.accentSoft : theme.backgroundElement,
+            },
+            pressed && styles.pressed,
+          ]}>
+          <Text
+            style={[
+              styles.subPillText,
+              { color: typeFilter === 'all' ? theme.accentText : theme.textSecondary },
+            ]}>
+            Mọi định dạng
+          </Text>
+        </Pressable>
+        {RESOURCE_TYPE_LIST.map((t) => {
+          const meta = RESOURCE_TYPES[t];
+          const active = typeFilter === t;
+          return (
+            <Pressable
+              key={t}
+              onPress={() => setTypeFilter(t)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              style={({ pressed }) => [
+                styles.subPill,
+                {
+                  backgroundColor: active ? theme[meta.soft] : theme.backgroundElement,
+                },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons
+                name={meta.icon}
+                size={12.5}
+                color={active ? theme[meta.color] : theme.textMuted}
+              />
+              <Text
+                style={[
+                  styles.subPillText,
+                  { color: active ? theme[meta.color] : theme.textSecondary },
+                ]}>
+                {meta.label}
+              </Text>
+            </Pressable>
+          );
+        })}
       </ScrollView>
 
       {/* Resource List */}
       {visible.length === 0 ? (
-        <EmptyState
-          icon={'folder-open-outline'}
-          title={'Chưa có tài liệu phù hợp'}
-          message={'Thử bỏ bộ lọc hoặc bấm "Đóng góp" để chia sẻ đề cương hay cho cả lớp.'}
-        />
+        <View style={styles.emptyWrap}>
+          <EmptyState
+            icon={subjectFilter === 'saved' ? 'bookmark-outline' : 'folder-open-outline'}
+            title={
+              subjectFilter === 'saved'
+                ? 'Chưa có tài liệu nào được lưu'
+                : 'Chưa có tài liệu phù hợp'
+            }
+            message={
+              subjectFilter === 'saved'
+                ? 'Chạm biểu tượng dấu trang trên bất kỳ tài liệu nào để lưu nhanh vào Kho Đã Lưu.'
+                : 'Thử bỏ bộ lọc hoặc bấm "Đóng góp" để chia sẻ đề cương hay cho cả lớp.'
+            }
+          />
+          {hasActiveFilters ? (
+            <Button
+              label={'Đặt lại bộ lọc'}
+              variant={'soft'}
+              size={'sm'}
+              icon={'refresh-outline'}
+              onPress={() => {
+                setQuery('');
+                setSubjectFilter('all');
+                setTypeFilter('all');
+              }}
+            />
+          ) : null}
+        </View>
       ) : (
         visible.map((item, idx) => {
           const meta = RESOURCE_TYPES[item.type] ?? RESOURCE_TYPES.link;
-          const saved = Boolean(savedResourceIds[item.id]);
+          const bookmarked = isResourceBookmarked(item.id);
 
           return (
             <FadeIn key={item.id} index={Math.min(idx + 2, 8)}>
               <Card
                 style={[
                   styles.resCard,
-                  item.pinned && { borderColor: theme.accent, borderWidth: 1.5 },
+                  item.pinned && { borderColor: `${theme.accent}66`, borderWidth: 1.2 },
                 ]}>
                 <View style={styles.resHead}>
                   <View style={[styles.typeIcon, { backgroundColor: theme[meta.soft] }]}>
@@ -475,24 +769,45 @@ export default function ResourcesScreen() {
                   <View style={styles.flex}>
                     <Text style={[styles.resTitle, { color: theme.text }]}>{item.title}</Text>
                     <View style={styles.badgeRow}>
-                      <Badge label={item.subject} color={'purple'} soft={'purpleSoft'} />
-                      <Badge label={meta.label} color={meta.color} soft={meta.soft} />
+                      <View style={[styles.softPill, { backgroundColor: theme.purpleSoft }]}>
+                        <Text style={[styles.softPillText, { color: theme.purple }]}>
+                          {item.subject}
+                        </Text>
+                      </View>
+                      <View style={[styles.softPill, { backgroundColor: theme[meta.soft] }]}>
+                        <Text style={[styles.softPillText, { color: theme[meta.color] }]}>
+                          {meta.label}
+                        </Text>
+                      </View>
                       {item.pinned ? (
-                        <Badge label={'Ghim'} color={'gold'} soft={'goldSoft'} icon={'pin'} />
+                        <View style={[styles.softPill, { backgroundColor: theme.goldSoft }]}>
+                          <Ionicons name="pin" size={10.5} color={theme.gold} />
+                          <Text style={[styles.softPillText, { color: theme.gold }]}>Ghim</Text>
+                        </View>
                       ) : null}
                     </View>
                   </View>
+
                   <Pressable
-                    onPress={() => {
-                      toggleResourceSaved(item.id);
-                      if (!saved) decor.recordMissionProgress('save_resource', 1);
-                      showToast(saved ? 'Đã bỏ lưu tài liệu' : 'Đã lưu vào mục Yêu thích ⭐', 'info');
-                    }}
-                    hitSlop={8}>
+                    onPress={() => handleToggleBookmark(item)}
+                    hitSlop={8}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      bookmarked ? `Bỏ lưu ${item.title}` : `Lưu ${item.title} vào Kho Đã Lưu`
+                    }
+                    style={({ pressed }) => [
+                      styles.bookmarkBtn,
+                      {
+                        backgroundColor: bookmarked
+                          ? theme.accentSoft
+                          : theme.backgroundElement,
+                      },
+                      pressed && styles.pressed,
+                    ]}>
                     <Ionicons
-                      name={saved ? 'star' : 'star-outline'}
-                      size={22}
-                      color={saved ? theme.gold : theme.textMuted}
+                      name={bookmarked ? 'bookmark' : 'bookmark-outline'}
+                      size={17}
+                      color={bookmarked ? theme.accent : theme.textSecondary}
                     />
                   </Pressable>
                 </View>
@@ -504,30 +819,53 @@ export default function ResourcesScreen() {
                 ) : null}
 
                 <View style={[styles.resFooter, { borderColor: theme.border }]}>
-                  <Text style={{ color: theme.textMuted, fontSize: 11, flex: 1 }} numberOfLines={1}>
-                    {'Chia sẻ bởi ' + item.author}
+                  <Text style={{ color: theme.textMuted, fontSize: 12, flex: 1 }} numberOfLines={1}>
+                    {`Chia sẻ bởi ${item.author}`}
                   </Text>
                   <View style={styles.footerBtns}>
                     <Pressable
                       onPress={async () => {
-                        const res = await shareOrCopyText(item.url, item.title);
-                        showToast(res === 'copied' ? 'Đã sao chép đường link!' : 'Đã mở chia sẻ!');
+                        const safe = normalizeSafeHttpUrl(item.url) ?? item.url;
+                        const res = await shareOrCopyText(safe, item.title);
+                        showToast(
+                          res === 'copied' ? 'Đã sao chép đường link!' : 'Đã mở chia sẻ!',
+                        );
                       }}
-                      style={[styles.miniBtn, { backgroundColor: theme.backgroundElement }]}>
+                      accessibilityRole="button"
+                      accessibilityLabel={`Chia sẻ hoặc sao chép ${item.title}`}
+                      style={({ pressed }) => [
+                        styles.miniBtn,
+                        { backgroundColor: theme.backgroundElement },
+                        pressed && styles.pressed,
+                      ]}>
                       <Ionicons name="copy-outline" size={14} color={theme.textSecondary} />
                     </Pressable>
                     <Pressable
                       onPress={() => openUrl(item.url)}
-                      style={[styles.openBtn, { backgroundColor: theme.accentSoft }]}>
+                      style={({ pressed }) => [
+                        styles.openBtn,
+                        { backgroundColor: theme.accentSoft },
+                        pressed && styles.pressed,
+                      ]}>
                       <Ionicons name="open-outline" size={14} color={theme.accentText} />
-                      <Text style={{ color: theme.accentText, fontSize: 12, fontWeight: '800' }}>
+                      <Text style={{ color: theme.accentText, fontSize: 12, fontWeight: '700' }}>
                         Mở ngay
                       </Text>
                     </Pressable>
                     {canEditClass ? (
                       <Pressable
                         onPress={() => togglePinResource(item.id)}
-                        style={[styles.miniBtn, { backgroundColor: theme.backgroundElement }]}>
+                        accessibilityRole="button"
+                        accessibilityLabel={item.pinned ? 'Bỏ ghim tài liệu' : 'Ghim tài liệu'}
+                        style={({ pressed }) => [
+                          styles.miniBtn,
+                          {
+                            backgroundColor: item.pinned
+                              ? theme.accentSoft
+                              : theme.backgroundElement,
+                          },
+                          pressed && styles.pressed,
+                        ]}>
                         <Ionicons
                           name={item.pinned ? 'pin' : 'pin-outline'}
                           size={14}
@@ -544,10 +882,11 @@ export default function ResourcesScreen() {
                             ? `Xác nhận xoá ${item.title}`
                             : `Xoá ${item.title}`
                         }
-                        style={[
+                        style={({ pressed }) => [
                           confirmDeleteId === item.id
                             ? [styles.confirmDeleteBtn, { backgroundColor: theme.danger }]
                             : [styles.miniBtn, { backgroundColor: theme.dangerSoft }],
+                          pressed && styles.pressed,
                         ]}>
                         <Ionicons
                           name={confirmDeleteId === item.id ? 'trash' : 'trash-outline'}
@@ -571,51 +910,140 @@ export default function ResourcesScreen() {
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
-  hero: {
+  flex: { flex: 1, minWidth: 0 },
+  pressed: { opacity: 0.8, transform: [{ scale: 0.985 }] },
+
+  /* Overview Strip */
+  overviewCard: {
+    gap: 12,
+    padding: 14,
+  },
+  overviewHead: {
+    gap: 10,
+  },
+  overviewIdentity: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.three,
-    padding: Spacing.four,
-    borderRadius: Radius.xl,
-    overflow: 'hidden',
+    gap: 10,
   },
-  bubble: {
-    position: 'absolute',
-    width: 180,
-    height: 180,
-    borderRadius: 90,
-    top: -70,
-    right: -40,
-    backgroundColor: 'rgba(255,255,255,0.14)',
-  },
-  heroEyebrow: { color: 'rgba(255,255,255,0.8)', fontSize: 10, fontWeight: '800', letterSpacing: 1 },
-  heroTitle: { color: '#FFFFFF', fontSize: 24, fontWeight: '900', letterSpacing: -0.5, marginTop: 2 },
-  heroSub: { color: 'rgba(255,255,255,0.9)', fontSize: 12, marginTop: 3 },
-  heroDrivePill: {
-    alignSelf: 'flex-start',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    marginTop: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: Radius.pill,
-    backgroundColor: 'rgba(255,255,255,0.2)',
-    borderColor: 'rgba(255,255,255,0.34)',
-    borderWidth: 1,
-  },
-  heroDriveText: { color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' },
-  heroIcon: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    backgroundColor: 'rgba(255,255,255,0.2)',
+  libraryIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  composer: { gap: Spacing.two + 2 },
-  compTitle: { fontSize: 16, fontWeight: '900' },
+  overviewTitle: {
+    fontSize: 15.5,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+  },
+  overviewSub: {
+    fontSize: 12,
+    fontWeight: '500',
+    marginTop: 2,
+  },
+  overviewActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  vaultPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    height: 34,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  vaultPillText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  secondaryPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    height: 34,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  secondaryPillText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  metricsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  metricTile: {
+    flex: 1,
+    borderRadius: Radius.md,
+    borderWidth: 1,
+    paddingVertical: 9,
+    paddingHorizontal: 6,
+    alignItems: 'center',
+    gap: 1,
+  },
+  metricVal: {
+    fontSize: 16,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  metricLab: {
+    fontSize: 11,
+    fontWeight: '600',
+  },
+
+  /* Search & Filter Pills */
+  searchPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    height: 44,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 14,
+    paddingVertical: 0,
+    ...({ outlineStyle: 'none' } as object),
+  },
+  chips: { gap: 7, paddingRight: Spacing.two },
+  filterPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 13,
+    height: 35,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  filterPillText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  subPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    height: 30,
+    borderRadius: Radius.pill,
+  },
+  subPillText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+
+  /* Composer */
+  composer: { gap: Spacing.two + 2, padding: 14 },
+  compTitle: { fontSize: 15.5, fontWeight: '800' },
   pinRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -624,18 +1052,45 @@ const styles = StyleSheet.create({
     borderRadius: Radius.md,
   },
   pinText: { flex: 1, fontSize: 13, fontWeight: '700' },
-  chips: { gap: Spacing.two, paddingRight: Spacing.two },
-  resCard: { gap: Spacing.two + 2 },
-  resHead: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.two + 2 },
-  typeIcon: { width: 42, height: 42, borderRadius: Radius.md, alignItems: 'center', justifyContent: 'center' },
-  resTitle: { fontSize: 15, fontWeight: '800', lineHeight: 21 },
+
+  /* Resource Social Cards */
+  emptyWrap: {
+    alignItems: 'center',
+    gap: Spacing.two,
+  },
+  resCard: { gap: 10, padding: 14 },
+  resHead: { flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
+  typeIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  resTitle: { fontSize: 15, fontWeight: '800', lineHeight: 21, letterSpacing: -0.2 },
   badgeRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 5 },
-  resDesc: { fontSize: 13, lineHeight: 19 },
+  softPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: Radius.pill,
+  },
+  softPillText: { fontSize: 11, fontWeight: '700' },
+  bookmarkBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  resDesc: { fontSize: 13.5, lineHeight: 20 },
   resFooter: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.two,
-    paddingTop: Spacing.two + 2,
+    paddingTop: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   footerBtns: { flexDirection: 'row', alignItems: 'center', gap: 6 },
@@ -654,13 +1109,13 @@ const styles = StyleSheet.create({
     height: 32,
     borderRadius: Radius.pill,
   },
-  confirmDeleteText: { color: '#FFFFFF', fontSize: 11.5, fontWeight: '900' },
+  confirmDeleteText: { color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' },
   openBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
     paddingHorizontal: 12,
-    paddingVertical: 7,
+    height: 32,
     borderRadius: Radius.pill,
   },
 });

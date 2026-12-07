@@ -1,9 +1,10 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { router } from 'expo-router';
 import { useCallback, useMemo, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { MascotAvatar } from '@/components/assistant/mascot-avatar';
+import { useCommandPalette } from '@/components/command-palette';
 import { ExamCountdownStrip } from '@/components/exam-countdown-strip';
 import { LiveRecentPhotosStrip } from '@/components/live-recent-photos-strip';
 import { SocialComposerCard } from '@/components/social/social-composer-card';
@@ -13,6 +14,10 @@ import {
   type SocialFeedFilter,
 } from '@/components/social/social-feed-post';
 import { SocialOverviewPanels } from '@/components/social/social-overview-panels';
+import {
+  SocialPhotoLightbox,
+  type LightboxPhotoItem,
+} from '@/components/social/social-photo-lightbox';
 import { SocialStoriesRail } from '@/components/social/social-stories-rail';
 import { SocialTopBar } from '@/components/social/social-top-bar';
 import { SocialUtilitiesGrid } from '@/components/social/social-utilities-grid';
@@ -22,12 +27,13 @@ import { Screen } from '@/components/ui/screen';
 import { SectionErrorBoundary } from '@/components/ui/section-error-boundary';
 import { useToast } from '@/components/ui/toast';
 import { MASCOTS } from '@/constants/decor-meta';
-import { Radius, Spacing } from '@/constants/theme';
+import { Radius, Shadow, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { computeClassHealth, getLivePeriodStatus } from '@/lib/intelligence';
 import { useAuth } from '@/store/auth-store';
 import { useClassStore } from '@/store/class-store';
 import { useDecor } from '@/store/decor-store';
+import { useSaved } from '@/store/saved-store';
 
 type HomeViewTab = 'feed' | 'analytics' | 'utilities';
 
@@ -37,11 +43,18 @@ const HOME_TABS: { key: HomeViewTab; label: string; icon: keyof typeof Ionicons.
   { key: 'utilities', label: 'Tiện ích', icon: 'grid-outline' },
 ];
 
-const FEED_FILTERS: { key: SocialFeedFilter; label: string }[] = [
+const FEED_FILTERS: {
+  key: SocialFeedFilter;
+  label: string;
+  icon?: keyof typeof Ionicons.glyphMap;
+}[] = [
   { key: 'all', label: 'Tất cả' },
+  { key: 'pinned', label: 'Đã ghim', icon: 'pin-outline' },
   { key: 'announcement', label: 'Thông báo' },
-  { key: 'entry', label: 'Thành tích' },
   { key: 'kudos', label: 'Kudos' },
+  { key: 'entry', label: 'Điểm' },
+  { key: 'poll', label: 'Bình chọn' },
+  { key: 'saved', label: 'Đã lưu', icon: 'bookmark-outline' },
 ];
 
 const INITIAL_FEED_COUNT = 12;
@@ -107,12 +120,15 @@ export default function DashboardScreen() {
   const theme = useTheme();
   const { showToast } = useToast();
   const decor = useDecor();
+  const { openPalette } = useCommandPalette();
+  const { count: savedCount, isSaved } = useSaved();
   const activeMascot = MASCOTS[decor.mascotId] ?? MASCOTS.foxy;
 
   const [homeTab, setHomeTab] = useState<HomeViewTab>('feed');
   const [feedFilter, setFeedFilter] = useState<SocialFeedFilter>('all');
   const [visibleCount, setVisibleCount] = useState(INITIAL_FEED_COUNT);
   const [mountTimeMs, setMountTimeMs] = useState(() => Date.now());
+  const [lightboxPhoto, setLightboxPhoto] = useState<LightboxPhotoItem | null>(null);
 
   const health = useMemo(() => computeClassHealth(store), [store]);
   const livePeriod = useMemo(() => getLivePeriodStatus(schedule), [schedule]);
@@ -152,8 +168,9 @@ export default function DashboardScreen() {
         kudos,
         entries,
         filter: feedFilter,
+        isSaved,
       }),
-    [announcements, polls, kudos, entries, feedFilter],
+    [announcements, polls, kudos, entries, feedFilter, isSaved],
   );
 
   const visibleFeedItems = useMemo(
@@ -216,6 +233,14 @@ export default function DashboardScreen() {
     setVisibleCount(INITIAL_FEED_COUNT);
   }, []);
 
+  const handleOpenPhoto = useCallback((photo: LightboxPhotoItem) => {
+    setLightboxPhoto(photo);
+  }, []);
+
+  const handleClosePhoto = useCallback(() => {
+    setLightboxPhoto(null);
+  }, []);
+
   const primaryCreateRoute = canPostAnnouncements ? '/announcements' : '/entry-form';
 
   return (
@@ -227,9 +252,53 @@ export default function DashboardScreen() {
         avatarUrl={auth.profile?.avatarUrl ?? null}
         avatarFrame={decor.avatarFrame}
         unreadCount={unreadAnnouncementsCount + (isTeacher ? auth.pendingMembersCount : 0)}
+        savedCount={savedCount}
       />
 
-      {/* 2. Instagram-Style Stories / Highlights Rail */}
+      {/* 2. Prominent 1-Tap Social Search Bar (Sibling Pressables — zero nesting) */}
+      <View
+        style={[
+          styles.searchPillWrap,
+          Shadow.card,
+          { backgroundColor: theme.card, borderColor: theme.border },
+        ]}>
+        <Pressable
+          onPress={() => openPalette()}
+          accessibilityRole="search"
+          accessibilityLabel="Tìm kiếm học sinh, thông báo, ảnh Drive, tài liệu"
+          style={({ pressed }) => [styles.searchMainTrigger, pressed && styles.pressedSoft]}>
+          <View style={[styles.searchIconBadge, { backgroundColor: theme.accentSoft }]}>
+            <Ionicons name="search-outline" size={16} color={theme.accent} />
+          </View>
+          <Text style={[styles.searchPlaceholder, { color: theme.textMuted }]} numberOfLines={1}>
+            Tìm học sinh, thông báo, ảnh Drive, tài liệu...
+          </Text>
+          {Platform.OS === 'web' ? (
+            <View
+              style={[
+                styles.kbdBadge,
+                { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+              ]}>
+              <Text style={[styles.kbdText, { color: theme.textSecondary }]}>⌘K</Text>
+            </View>
+          ) : null}
+        </Pressable>
+
+        <Pressable
+          onPress={() => openPalette()}
+          accessibilityRole="button"
+          accessibilityLabel="Mở bộ lọc tìm kiếm nhanh"
+          hitSlop={4}
+          style={({ pressed }) => [
+            styles.searchFilterBtn,
+            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            pressed && styles.pressed,
+          ]}>
+          <Ionicons name="options-outline" size={16} color={theme.textSecondary} />
+        </Pressable>
+      </View>
+
+      {/* 3. Instagram-Style Stories / Highlights Rail */}
       <SocialStoriesRail
         livePeriod={livePeriod}
         announcements={announcements}
@@ -242,9 +311,10 @@ export default function DashboardScreen() {
         coins={decor.coins}
         claimableMissionCount={decor.claimableMissionCount}
         canClaimLoginReward={decor.canClaimLoginReward}
+        savedCount={savedCount}
       />
 
-      {/* 3. Quick Social Composer Card */}
+      {/* 4. Quick Social Composer Card */}
       <SocialComposerCard
         displayName={displayName}
         avatarUrl={auth.profile?.avatarUrl ?? null}
@@ -254,7 +324,7 @@ export default function DashboardScreen() {
         canRecordBonus={canRecordBonus}
       />
 
-      {/* 4. Minimal 3-Pill View Switcher */}
+      {/* 5. Minimal 3-Pill View Switcher */}
       <View
         style={[
           styles.segmentedBar,
@@ -295,7 +365,7 @@ export default function DashboardScreen() {
         })}
       </View>
 
-      {/* 5A. Tab 1 — Unified Social Feed (`Bảng tin`) */}
+      {/* 6A. Tab 1 — Unified Social Feed (`Bảng tin`) */}
       {homeTab === 'feed' ? (
         <View style={styles.feedStack}>
           {/* Subtle Priority Alert Strips */}
@@ -389,17 +459,27 @@ export default function DashboardScreen() {
             <LiveRecentPhotosStrip />
           </SectionErrorBoundary>
 
-          {/* Minimal Feed Filter Row */}
+          {/* Enhanced Horizontal Feed Filter Strip */}
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.filterRow}>
             {FEED_FILTERS.map((f) => {
               const active = feedFilter === f.key;
+              const isSavedChip = f.key === 'saved';
+              const chipIcon =
+                isSavedChip && active
+                  ? 'bookmark'
+                  : f.key === 'pinned' && active
+                    ? 'pin'
+                    : f.icon;
+
               return (
                 <Pressable
                   key={f.key}
                   onPress={() => handleSelectFilter(f.key)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
                   style={({ pressed }) => [
                     styles.filterPill,
                     {
@@ -408,6 +488,13 @@ export default function DashboardScreen() {
                     },
                     pressed && styles.pressed,
                   ]}>
+                  {chipIcon ? (
+                    <Ionicons
+                      name={chipIcon}
+                      size={13}
+                      color={active ? theme.accentText : theme.textMuted}
+                    />
+                  ) : null}
                   <Text
                     style={[
                       styles.filterText,
@@ -415,28 +502,97 @@ export default function DashboardScreen() {
                     ]}>
                     {f.label}
                   </Text>
+                  {isSavedChip && savedCount > 0 ? (
+                    <View
+                      style={[
+                        styles.filterCountPill,
+                        {
+                          backgroundColor: active ? theme.accent : theme.backgroundElement,
+                        },
+                      ]}>
+                      <Text
+                        style={[
+                          styles.filterCountText,
+                          { color: active ? theme.accentOnFill : theme.textSecondary },
+                        ]}>
+                        {savedCount > 99 ? '99+' : String(savedCount)}
+                      </Text>
+                    </View>
+                  ) : null}
                 </Pressable>
               );
             })}
           </ScrollView>
 
+          {/* 1-Tap Personal Archive Banner when filtering by Đã lưu */}
+          {feedFilter === 'saved' ? (
+            <Pressable
+              onPress={() => router.push('/saved' as never)}
+              accessibilityRole="button"
+              accessibilityLabel="Mở toàn bộ Kho Lưu Trữ"
+              style={({ pressed }) => [
+                styles.savedVaultBanner,
+                { backgroundColor: theme.accentSoft, borderColor: theme.accent },
+                pressed && styles.pressed,
+              ]}>
+              <View style={[styles.savedVaultIcon, { backgroundColor: theme.accent }]}>
+                <Ionicons name="bookmark" size={14} color={theme.accentOnFill} />
+              </View>
+              <View style={styles.flex}>
+                <Text style={[styles.savedVaultTitle, { color: theme.accentText }]} numberOfLines={1}>
+                  Mở toàn bộ Kho Lưu Trữ →
+                </Text>
+                <Text style={[styles.savedVaultSub, { color: theme.textSecondary }]} numberOfLines={1}>
+                  {savedCount > 0
+                    ? `${savedCount} mục đã lưu gồm thông báo, ảnh Drive & tài liệu`
+                    : 'Xem tất cả thông báo, ảnh Drive & tài liệu đã đánh dấu'}
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={theme.accentText} />
+            </Pressable>
+          ) : null}
+
           {/* Unified Chronological Social Stream */}
           {visibleFeedItems.length === 0 ? (
             <Card style={styles.emptyCard}>
               <View style={[styles.emptyIcon, { backgroundColor: theme.backgroundElement }]}>
-                <Ionicons name="chatbubbles-outline" size={26} color={theme.textMuted} />
+                <Ionicons
+                  name={
+                    feedFilter === 'saved'
+                      ? 'bookmark-outline'
+                      : feedFilter === 'pinned'
+                        ? 'pin-outline'
+                        : 'chatbubbles-outline'
+                  }
+                  size={26}
+                  color={theme.textMuted}
+                />
               </View>
               <Text style={[styles.emptyTitle, { color: theme.text }]}>
-                {feedFilter === 'all'
-                  ? `Bảng tin lớp ${classInfo.name} đang yên tĩnh`
-                  : 'Chưa có bài viết thuộc mục này'}
+                {feedFilter === 'saved'
+                  ? 'Chưa có bài viết bảng tin nào được lưu'
+                  : feedFilter === 'pinned'
+                    ? 'Chưa có thông báo nào được ghim'
+                    : feedFilter === 'all'
+                      ? `Bảng tin lớp ${classInfo.name} đang yên tĩnh`
+                      : 'Chưa có bài viết thuộc mục này'}
               </Text>
               <Text style={[styles.emptySub, { color: theme.textSecondary }]}>
-                {feedFilter === 'all'
-                  ? 'Hãy mở màn bằng một thông báo mới, lời khen Kudos hoặc ghi nhận điểm thi đua.'
-                  : 'Thử chuyển về Tất cả hoặc đăng nội dung mới cho cả lớp nhé.'}
+                {feedFilter === 'saved'
+                  ? 'Nhấn biểu tượng đánh dấu ở cuối mỗi bài viết để lưu nhanh vào Kho Lưu Trữ cá nhân.'
+                  : feedFilter === 'all'
+                    ? 'Hãy mở màn bằng một thông báo mới, lời khen Kudos hoặc ghi nhận điểm thi đua.'
+                    : 'Thử chuyển về Tất cả hoặc đăng nội dung mới cho cả lớp nhé.'}
               </Text>
               <View style={styles.emptyBtns}>
+                {feedFilter === 'saved' ? (
+                  <Button
+                    label="Mở toàn bộ Kho Lưu Trữ →"
+                    size="sm"
+                    icon="bookmark-outline"
+                    onPress={() => router.push('/saved' as never)}
+                  />
+                ) : null}
                 {feedFilter !== 'all' ? (
                   <Button
                     label="Xem tất cả"
@@ -445,19 +601,23 @@ export default function DashboardScreen() {
                     onPress={() => handleSelectFilter('all')}
                   />
                 ) : null}
-                <Button
-                  label={canPostAnnouncements ? 'Đăng thông báo' : 'Ghi điểm ngay'}
-                  size="sm"
-                  icon={canPostAnnouncements ? 'megaphone-outline' : 'add-circle-outline'}
-                  onPress={() => router.push(primaryCreateRoute as never)}
-                />
-                <Button
-                  label="Gửi Kudos"
-                  size="sm"
-                  variant="soft"
-                  icon="heart-outline"
-                  onPress={() => router.push('/kudos' as never)}
-                />
+                {feedFilter !== 'saved' ? (
+                  <>
+                    <Button
+                      label={canPostAnnouncements ? 'Đăng thông báo' : 'Ghi điểm ngay'}
+                      size="sm"
+                      icon={canPostAnnouncements ? 'megaphone-outline' : 'add-circle-outline'}
+                      onPress={() => router.push(primaryCreateRoute as never)}
+                    />
+                    <Button
+                      label="Gửi Kudos"
+                      size="sm"
+                      variant="soft"
+                      icon="heart-outline"
+                      onPress={() => router.push('/kudos' as never)}
+                    />
+                  </>
+                ) : null}
               </View>
             </Card>
           ) : (
@@ -476,6 +636,7 @@ export default function DashboardScreen() {
                   onAcknowledgeAnnouncement={toggleAnnouncementAcknowledge}
                   onClapKudos={handleClapKudos}
                   onVotePoll={handleVotePoll}
+                  onOpenPhoto={handleOpenPhoto}
                 />
               ))}
 
@@ -497,7 +658,7 @@ export default function DashboardScreen() {
         </View>
       ) : null}
 
-      {/* 5B. Tab 2 — Clean Analytics & Leaderboard (`Thống kê`) */}
+      {/* 6B. Tab 2 — Clean Analytics & Leaderboard (`Thống kê`) */}
       {homeTab === 'analytics' ? (
         <SocialOverviewPanels
           classInfo={classInfo}
@@ -536,14 +697,74 @@ export default function DashboardScreen() {
         />
       ) : null}
 
-      {/* 5C. Tab 3 — Quick Access Utilities Grid (`Tiện ích`) */}
+      {/* 6C. Tab 3 — Quick Access Utilities Grid (`Tiện ích`) */}
       {homeTab === 'utilities' ? <SocialUtilitiesGrid canViewAll={canViewAll} /> : null}
+
+      {/* Fullscreen Social Photo Lightbox for Announcement Drive Images */}
+      <SocialPhotoLightbox
+        photo={lightboxPhoto}
+        visible={Boolean(lightboxPhoto)}
+        onClose={handleClosePhoto}
+      />
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
+  searchPillWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingLeft: 6,
+    paddingRight: 6,
+    paddingVertical: 5,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  searchMainTrigger: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    paddingVertical: 2,
+    paddingRight: 4,
+  },
+  searchIconBadge: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  searchPlaceholder: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  kbdBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 7,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 0,
+  },
+  kbdText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    letterSpacing: 0.2,
+  },
+  searchFilterBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
   segmentedBar: {
     flexDirection: 'row',
     padding: 4,
@@ -611,7 +832,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 1,
   },
   filterPill: {
-    paddingHorizontal: 13,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
     paddingVertical: 6.5,
     borderRadius: Radius.pill,
     borderWidth: 1,
@@ -619,6 +843,45 @@ const styles = StyleSheet.create({
   filterText: {
     fontSize: 12.5,
     fontWeight: '700',
+  },
+  filterCountPill: {
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 5,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterCountText: {
+    fontSize: 10,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  savedVaultBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: Radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  savedVaultIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  savedVaultTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  savedVaultSub: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    marginTop: 1,
   },
   emptyCard: {
     alignItems: 'center',
@@ -665,5 +928,8 @@ const styles = StyleSheet.create({
   },
   pressed: {
     opacity: 0.8,
+  },
+  pressedSoft: {
+    opacity: 0.88,
   },
 });

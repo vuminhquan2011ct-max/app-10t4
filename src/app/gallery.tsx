@@ -1,16 +1,17 @@
 /**
- * Kho Ảnh & File Google Drive `K8T4_app` (/gallery).
+ * Kho Ảnh & File Google Drive `K8T4_app` (/gallery) — Social Media Archive Hub.
  *
  * - Both Students (`student`) and Teachers (`teacher` / `subject_teacher` / `editor`)
  *   can upload photos, videos, PDFs, Office slides, exercises, and archives.
  * - Instant (<50ms) optimistic previews on pick, client-side image compression,
  *   concurrent uploads (concurrency=3), cached `expo-image` (`lh3` CDN + fallback),
- *   and sub-second cross-device updates via Supabase Realtime Broadcast + `postgres_changes`.
+ *   sub-second cross-device updates via Supabase Realtime Broadcast + `postgres_changes`,
+ *   instant diacritic-insensitive search, album filtering, and 1-tap Bookmarks (`/saved`).
  */
 
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { LinearGradient } from 'expo-linear-gradient';
-import { useFocusEffect } from 'expo-router';
+import * as Haptics from 'expo-haptics';
+import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -23,6 +24,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -32,7 +34,6 @@ import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import { Chip } from '@/components/ui/chip';
 import { ConfirmActionButton } from '@/components/ui/confirm-action-button';
 import { DriveImage } from '@/components/ui/drive-attachment-list';
 import {
@@ -47,12 +48,12 @@ import { Screen } from '@/components/ui/screen';
 import { SkeletonCard } from '@/components/ui/skeleton';
 import { TextField } from '@/components/ui/text-field';
 import { useToast } from '@/components/ui/toast';
-import { MaxContentWidth, Radius, Shadow, Spacing, type ThemeColor } from '@/constants/theme';
-import { useBrandGradient, useIsDark, useTheme } from '@/hooks/use-theme';
-import { sanitizeHttpUrl } from '@/lib/url-safety';
+import { MaxContentWidth, Radius, Spacing, type ThemeColor } from '@/constants/theme';
+import { useIsDark, useTheme } from '@/hooks/use-theme';
 import {
   DRIVE_CONFIG,
   DRIVE_FOLDER_URL,
+  buildDriveThumbnailUrl,
   formatBytes,
   formatUploaderRoleLabel,
   getFileVisualMeta,
@@ -82,16 +83,19 @@ import {
   shareOrCopyText,
 } from '@/lib/export';
 import { stripVietnamese } from '@/lib/intelligence';
+import { sanitizeHttpUrl } from '@/lib/url-safety';
 import { useAuth } from '@/store/auth-store';
 import { useClassStore } from '@/store/class-store';
+import { useSaved } from '@/store/saved-store';
 
+type AlbumFilter = 'all' | 'timetable' | 'class_photo' | 'document' | 'saved';
 type RoleFilter = 'all' | 'teachers' | 'students';
-type TypeFilter = 'all' | DriveMediaKind;
+type IoniconName = keyof typeof Ionicons.glyphMap;
 
 function roleBadgeStyle(role: DriveUploaderRole): {
   color: ThemeColor;
   soft: ThemeColor;
-  icon: keyof typeof Ionicons.glyphMap;
+  icon: IoniconName;
 } {
   if (role === 'teacher') {
     return { color: 'danger', soft: 'dangerSoft', icon: 'shield-checkmark' };
@@ -103,6 +107,19 @@ function roleBadgeStyle(role: DriveUploaderRole): {
     return { color: 'warning', soft: 'warningSoft', icon: 'star' };
   }
   return { color: 'accentText', soft: 'accentSoft', icon: 'school' };
+}
+
+function getMediaSaveRefId(item: Pick<DriveMediaItem, 'id' | 'driveFileId'>): string {
+  return item.driveFileId || item.id;
+}
+
+function getMediaPreviewUrl(item: DriveMediaItem): string | undefined {
+  const direct = sanitizeHttpUrl(item.imageUrl);
+  if (direct) return direct;
+  if (item.itemType === 'photo' && item.driveFileId) {
+    return sanitizeHttpUrl(buildDriveThumbnailUrl(item.driveFileId, 800));
+  }
+  return undefined;
 }
 
 const GALLERY_PAGE_SIZE = 24;
@@ -124,9 +141,15 @@ export default function GalleryScreen() {
     currentStudent,
     deleteUploadedFileEverywhere,
   } = useClassStore();
+  const {
+    items: savedVaultItems,
+    count: totalSavedCount,
+    isSaved,
+    toggleSaved,
+    removeSaved,
+  } = useSaved();
   const theme = useTheme();
   const isDark = useIsDark();
-  const gradient = useBrandGradient();
   const insets = useSafeAreaInsets();
   const { showToast } = useToast();
   const [refreshing, setRefreshing] = useState(false);
@@ -163,6 +186,7 @@ export default function GalleryScreen() {
   const bannerError = actionError || syncError;
 
   // Composer state (`null` tracks the signed-in account name automatically)
+  const [composerOptionsOpen, setComposerOptionsOpen] = useState(false);
   const [uploaderNameDraft, setUploaderNameDraft] = useState<string | null>(null);
   const uploaderName = uploaderNameDraft ?? defaultUploaderName;
   const [caption, setCaption] = useState('');
@@ -179,8 +203,8 @@ export default function GalleryScreen() {
 
   // Filters & search
   const [query, setQuery] = useState('');
+  const [albumFilter, setAlbumFilter] = useState<AlbumFilter>('all');
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
-  const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
   const [previewItem, setPreviewItem] = useState<DriveMediaItem | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [exportingExcel, setExportingExcel] = useState(false);
@@ -208,9 +232,39 @@ export default function GalleryScreen() {
   const stats = useMemo(() => computeDriveStorageStats(items), [items]);
   const driveReady = isDriveUploadConfigured();
 
+  const albumCounts = useMemo(() => {
+    let timetable = 0;
+    let classPhoto = 0;
+    let documents = 0;
+    let saved = 0;
+    for (const item of items) {
+      if (isTimetablePhotoItem(item)) {
+        timetable += 1;
+      } else if (item.itemType === 'photo') {
+        classPhoto += 1;
+      } else {
+        documents += 1;
+      }
+      if (isSaved('photo', getMediaSaveRefId(item))) {
+        saved += 1;
+      }
+    }
+    return { timetable, classPhoto, documents, saved };
+  }, [items, isSaved]);
+
   const filteredItems = useMemo(() => {
     const q = stripVietnamese(query);
     return items.filter((item) => {
+      if (albumFilter === 'timetable' && !isTimetablePhotoItem(item)) return false;
+      if (
+        albumFilter === 'class_photo' &&
+        (item.itemType !== 'photo' || isTimetablePhotoItem(item))
+      ) {
+        return false;
+      }
+      if (albumFilter === 'document' && item.itemType === 'photo') return false;
+      if (albumFilter === 'saved' && !isSaved('photo', getMediaSaveRefId(item))) return false;
+
       if (roleFilter === 'teachers') {
         if (item.uploaderRole !== 'teacher' && item.uploaderRole !== 'subject_teacher') {
           return false;
@@ -221,15 +275,45 @@ export default function GalleryScreen() {
         }
       }
 
-      if (typeFilter !== 'all' && item.itemType !== typeFilter) return false;
-
       if (!q) return true;
       const hay = stripVietnamese(
         `${item.fileName} ${item.caption} ${item.uploaderName} ${item.uploaderSubject ?? ''} ${DRIVE_MEDIA_CATEGORIES[item.category].label}`,
       );
       return hay.includes(q);
     });
-  }, [items, roleFilter, typeFilter, query]);
+  }, [items, albumFilter, roleFilter, query, isSaved]);
+
+  const handleToggleSaveItem = useCallback(
+    (item: DriveMediaItem) => {
+      if (item.pending) return;
+      const refId = getMediaSaveRefId(item);
+      const previewUrl = getMediaPreviewUrl(item);
+      const title = item.caption?.trim() || item.fileName;
+      const savedNow = toggleSaved({
+        kind: 'photo',
+        refId,
+        title,
+        subtitle: item.uploaderName,
+        preview:
+          title !== item.fileName
+            ? item.fileName
+            : formatUploaderRoleLabel(item.uploaderRole, item.uploaderSubject),
+        author: item.uploaderName,
+        imageUrl: previewUrl,
+        url: sanitizeHttpUrl(item.driveUrl),
+        route: '/gallery',
+        tag: 'media',
+      });
+      if (Platform.OS !== 'web') {
+        Haptics.selectionAsync().catch(() => {});
+      }
+      showToast(
+        savedNow ? 'Đã lưu vào Kho Đã Lưu' : 'Đã bỏ lưu khỏi Kho Đã Lưu',
+        savedNow ? 'success' : 'info',
+      );
+    },
+    [toggleSaved, showToast],
+  );
 
   const handleSelectionStart = useCallback(
     (pending: PendingUploadPreview[]) => {
@@ -419,6 +503,7 @@ export default function GalleryScreen() {
         showToast(errMsg, 'danger');
         return;
       }
+      removeSaved('photo', getMediaSaveRefId(item));
       if (previewItem?.id === item.id) setPreviewItem(null);
       showToast(
         res.permanentlyDeleted
@@ -489,7 +574,7 @@ export default function GalleryScreen() {
     Linking.openURL(safe).catch(() => showToast('Không thể mở liên kết tệp', 'warning'));
   };
 
-  const filterKey = `${query}|${roleFilter}|${typeFilter}`;
+  const filterKey = `${query}|${albumFilter}|${roleFilter}`;
   const [pageState, setPageState] = useState({ key: filterKey, limit: GALLERY_PAGE_SIZE });
   const visibleLimit = pageState.key === filterKey ? pageState.limit : GALLERY_PAGE_SIZE;
   const pagedItems = filteredItems.slice(0, visibleLimit);
@@ -497,140 +582,340 @@ export default function GalleryScreen() {
   const isInitialLoading = loading && items.length === 0;
   const listData = isInitialLoading ? [] : pagedItems;
 
+  const hasActiveFilters = albumFilter !== 'all' || roleFilter !== 'all' || Boolean(query.trim());
   const myRoleBadge = roleBadgeStyle(memberRole);
+  const flatListExtraData = `${deletingId ?? ''}|${savedVaultItems.length}|${savedVaultItems[0]?.id ?? ''}`;
+
+  const previewSaved = previewItem ? isSaved('photo', getMediaSaveRefId(previewItem)) : false;
 
   const listHeader = (
     <View style={styles.listHeader}>
       <PageHeader
-        title={`Kho Ảnh & File ${classInfo.name}`}
-        subtitle={`Chuyển thẳng dữ liệu sang Google Drive · ${DRIVE_CONFIG.folderName}`}
+        title={`Kho Ảnh & Lưu Trữ ${classInfo.name}`}
+        subtitle={`Google Drive · ${DRIVE_CONFIG.folderName}`}
         rightIcon={'grid-outline'}
         rightLabel={exportingExcel ? 'Đang xuất...' : 'Xuất Excel'}
         onRightPress={() => void handleExportExcel()}
       />
 
-      {/* Google Drive K8T4_app Cloud Storage Hero */}
+      {/* Sleek Social Storage & Archive Overview Strip (100% useTheme(), zero heavy gradients) */}
       <FadeIn index={0}>
-        <LinearGradient
-          colors={gradient}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={[styles.hero, Shadow.floating, { shadowColor: gradient[0], shadowOpacity: 0.3 }]}>
-          <View style={styles.heroOrbA} />
-          <View style={styles.heroOrbB} />
-
-          <View style={styles.heroTopRow}>
-            <View style={styles.drivePill}>
-              <View
-                style={[
-                  styles.statusDot,
-                  { backgroundColor: driveReady ? '#34D399' : '#FDE047' },
-                ]}
-              />
-              <Text style={styles.drivePillText}>
-                {`GOOGLE DRIVE · ${DRIVE_CONFIG.folderName} · TRỰC TIẾP`}
-              </Text>
+        <Card style={styles.overviewCard}>
+          <View style={styles.overviewHead}>
+            <View style={styles.overviewIdentity}>
+              <View style={[styles.driveIconWell, { backgroundColor: theme.accentSoft }]}>
+                <Ionicons name="cloud-done-outline" size={20} color={theme.accent} />
+              </View>
+              <View style={styles.flex}>
+                <View style={styles.driveStatusRow}>
+                  <View
+                    style={[
+                      styles.statusDot,
+                      { backgroundColor: driveReady ? theme.success : theme.warning },
+                    ]}
+                  />
+                  <Text style={[styles.overviewTitle, { color: theme.text }]} numberOfLines={1}>
+                    {`Lưu trữ Drive · ${DRIVE_CONFIG.folderName}`}
+                  </Text>
+                </View>
+                <Text style={[styles.overviewSub, { color: theme.textMuted }]} numberOfLines={1}>
+                  {stats.totalBytes > 0
+                    ? `${formatBytes(stats.totalBytes)} đã đồng bộ · Học sinh & Thầy Cô dùng chung`
+                    : 'Đồng bộ ảnh & tài liệu trực tiếp cho cả lớp'}
+                </Text>
+              </View>
             </View>
-            <Pressable
-              onPress={openDriveFolder}
-              style={({ pressed }) => [styles.openFolderBtn, pressed && styles.pressed]}>
-              <Ionicons name="folder-open" size={13} color="#FFFFFF" />
-              <Text style={styles.openFolderText}>Mở thư mục Drive →</Text>
-            </Pressable>
+
+            <View style={styles.overviewActions}>
+              <Pressable
+                onPress={() => router.push('/saved' as never)}
+                accessibilityRole="button"
+                accessibilityLabel="Mở Kho Đã Lưu"
+                style={({ pressed }) => [
+                  styles.savedVaultPill,
+                  { backgroundColor: theme.accentSoft, borderColor: `${theme.accent}35` },
+                  pressed && styles.pressed,
+                ]}>
+                <Ionicons name="bookmark" size={13.5} color={theme.accentText} />
+                <Text style={[styles.savedVaultPillText, { color: theme.accentText }]}>
+                  {totalSavedCount > 0 ? `Kho Đã Lưu (${totalSavedCount})` : 'Kho Đã Lưu'}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={openDriveFolder}
+                accessibilityRole="button"
+                accessibilityLabel="Mở thư mục Google Drive"
+                style={({ pressed }) => [
+                  styles.driveFolderPill,
+                  { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+                  pressed && styles.pressed,
+                ]}>
+                <Ionicons name="folder-open-outline" size={13.5} color={theme.textSecondary} />
+                <Text style={[styles.driveFolderPillText, { color: theme.textSecondary }]}>
+                  Drive ↗
+                </Text>
+              </Pressable>
+            </View>
           </View>
 
-          <Text style={styles.heroTitle}>Học sinh & Thầy Cô cùng chia sẻ</Text>
-          <Text style={styles.heroSub}>
-            {`Ảnh được tự động tối ưu tốc độ cao, hiển thị tức thì và đồng bộ trực tiếp tới mọi thiết bị qua thư mục Google Drive "${DRIVE_CONFIG.folderName}".`}
-          </Text>
-
-          <View style={styles.kpiRow}>
-            <View style={styles.kpiBox}>
-              <Text style={styles.kpiVal}>{stats.totalCount}</Text>
-              <Text style={styles.kpiLab}>Tổng tệp</Text>
-            </View>
-            <View style={styles.kpiBox}>
-              <Text style={styles.kpiVal}>{stats.photoCount}</Text>
-              <Text style={styles.kpiLab}>Ảnh lớp</Text>
-            </View>
-            <View style={styles.kpiBox}>
-              <Text style={styles.kpiVal}>{stats.documentCount + stats.videoCount}</Text>
-              <Text style={styles.kpiLab}>File & Video</Text>
-            </View>
-            <View style={styles.kpiBox}>
-              <Text style={styles.kpiVal}>
-                {stats.totalBytes > 0 ? formatBytes(stats.totalBytes) : 'Drive GB'}
-              </Text>
-              <Text style={styles.kpiLab}>Đã chuyển</Text>
-            </View>
+          <View style={styles.metricsRow}>
+            {(
+              [
+                {
+                  key: 'all' as AlbumFilter,
+                  label: 'Tổng tệp',
+                  value: stats.totalCount,
+                  icon: 'layers-outline' as IoniconName,
+                  tone: 'accentText' as ThemeColor,
+                },
+                {
+                  key: 'class_photo' as AlbumFilter,
+                  label: 'Ảnh lớp',
+                  value: stats.photoCount,
+                  icon: 'images-outline' as IoniconName,
+                  tone: 'success' as ThemeColor,
+                },
+                {
+                  key: 'document' as AlbumFilter,
+                  label: 'Tài liệu',
+                  value: stats.documentCount + stats.videoCount,
+                  icon: 'document-text-outline' as IoniconName,
+                  tone: 'purple' as ThemeColor,
+                },
+                {
+                  key: 'saved' as AlbumFilter,
+                  label: 'Đã lưu',
+                  value: albumCounts.saved,
+                  icon: 'bookmark-outline' as IoniconName,
+                  tone: 'warning' as ThemeColor,
+                },
+              ] as const
+            ).map((metric) => {
+              const selected = albumFilter === metric.key;
+              return (
+                <Pressable
+                  key={metric.key}
+                  onPress={() => setAlbumFilter(metric.key)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}
+                  accessibilityLabel={`${metric.label}: ${metric.value}`}
+                  style={({ pressed }) => [
+                    styles.metricTile,
+                    {
+                      backgroundColor: selected ? theme.accentSoft : theme.backgroundElement,
+                      borderColor: selected ? `${theme.accent}55` : 'transparent',
+                    },
+                    pressed && styles.pressed,
+                  ]}>
+                  <Text
+                    style={[
+                      styles.metricVal,
+                      { color: selected ? theme.accentText : theme.text },
+                    ]}>
+                    {metric.value}
+                  </Text>
+                  <Text
+                    style={[
+                      styles.metricLab,
+                      { color: selected ? theme.accentText : theme.textMuted },
+                    ]}
+                    numberOfLines={1}>
+                    {metric.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
           </View>
-        </LinearGradient>
+        </Card>
       </FadeIn>
 
-      {/* Unified Upload Composer for BOTH Students & Teachers */}
+      {/* Prominent Instant Search Bar (Rounded Pill, Diacritic-Insensitive) */}
       <FadeIn index={1}>
+        <View
+          style={[
+            styles.searchPill,
+            { backgroundColor: theme.card, borderColor: theme.border },
+          ]}>
+          <Ionicons name="search" size={18} color={theme.textMuted} />
+          <TextInput
+            value={query}
+            onChangeText={setQuery}
+            placeholder={'Tìm chú thích, tên tệp, người đăng...'}
+            placeholderTextColor={theme.textMuted}
+            style={[styles.searchInput, { color: theme.text }]}
+          />
+          {query.length > 0 ? (
+            <Pressable
+              onPress={() => setQuery('')}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Xoá tìm kiếm">
+              <Ionicons name="close-circle" size={18} color={theme.textMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+      </FadeIn>
+
+      {/* Clean Album Filter Pills */}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterStrip}>
+        {(
+          [
+            { key: 'all', label: `Tất cả (${stats.totalCount})`, icon: 'apps-outline' },
+            {
+              key: 'timetable',
+              label: `Thời khóa biểu${albumCounts.timetable > 0 ? ` (${albumCounts.timetable})` : ''}`,
+              icon: 'calendar-outline',
+            },
+            {
+              key: 'class_photo',
+              label: `Ảnh lớp (${albumCounts.classPhoto})`,
+              icon: 'images-outline',
+            },
+            {
+              key: 'document',
+              label: `Tài liệu (${albumCounts.documents})`,
+              icon: 'document-text-outline',
+            },
+            {
+              key: 'saved',
+              label: `Đã lưu${albumCounts.saved > 0 ? ` (${albumCounts.saved})` : ''}`,
+              icon: albumFilter === 'saved' ? 'bookmark' : 'bookmark-outline',
+            },
+          ] as { key: AlbumFilter; label: string; icon: IoniconName }[]
+        ).map((tab) => {
+          const active = albumFilter === tab.key;
+          return (
+            <Pressable
+              key={tab.key}
+              onPress={() => setAlbumFilter(tab.key)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              style={({ pressed }) => [
+                styles.albumPill,
+                {
+                  backgroundColor: active ? theme.accent : theme.card,
+                  borderColor: active ? theme.accent : theme.border,
+                },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons
+                name={tab.icon}
+                size={13.5}
+                color={active ? theme.accentOnFill : theme.textSecondary}
+              />
+              <Text
+                style={[
+                  styles.albumPillText,
+                  { color: active ? theme.accentOnFill : theme.textSecondary },
+                ]}>
+                {tab.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+
+      {/* Secondary Role Filter Pills */}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterStrip}>
+        {(
+          [
+            { key: 'all', label: 'Mọi người', icon: 'people-outline' },
+            {
+              key: 'teachers',
+              label: `Thầy / Cô (${stats.teacherCount})`,
+              icon: 'shield-checkmark-outline',
+            },
+            {
+              key: 'students',
+              label: `Học sinh (${stats.studentCount})`,
+              icon: 'school-outline',
+            },
+          ] as { key: RoleFilter; label: string; icon: IoniconName }[]
+        ).map((r) => {
+          const active = roleFilter === r.key;
+          return (
+            <Pressable
+              key={r.key}
+              onPress={() => setRoleFilter(r.key)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              style={({ pressed }) => [
+                styles.subPill,
+                {
+                  backgroundColor: active ? theme.accentSoft : theme.backgroundElement,
+                },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons
+                name={r.icon}
+                size={12.5}
+                color={active ? theme.accentText : theme.textMuted}
+              />
+              <Text
+                style={[
+                  styles.subPillText,
+                  { color: active ? theme.accentText : theme.textSecondary },
+                ]}>
+                {r.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+
+      {/* Crisp Unified Upload Composer for BOTH Students & Teachers */}
+      <FadeIn index={2}>
         <Card style={styles.composer}>
           <View style={styles.composerHead}>
             <View style={[styles.composerIcon, { backgroundColor: theme.accentSoft }]}>
-              <Ionicons name="cloud-upload" size={20} color={theme.accent} />
+              <Ionicons name="cloud-upload-outline" size={20} color={theme.accent} />
             </View>
             <View style={styles.flex}>
               <Text style={[styles.composerTitle, { color: theme.text }]}>
-                {`Tải ảnh / file lên Drive ${DRIVE_CONFIG.folderName}`}
+                {`Đăng ảnh / tệp lên Drive ${DRIVE_CONFIG.folderName}`}
               </Text>
-              <Text style={{ color: theme.textSecondary, fontSize: 12 }}>
-                Tự nén ảnh siêu nhanh · Tải song song nhiều tệp · Hiện ngay không cần tải lại
+              <Text style={{ color: theme.textMuted, fontSize: 12 }} numberOfLines={1}>
+                Tự nén ảnh siêu nhanh · Đồng bộ tức thì mọi thiết bị
               </Text>
             </View>
-          </View>
-
-          <View style={styles.roleStrip}>
-            <Badge
-              label={formatUploaderRoleLabel(memberRole, subjectName)}
-              color={myRoleBadge.color}
-              soft={myRoleBadge.soft}
-              icon={myRoleBadge.icon}
-            />
-            {currentStudent?.code ? (
-              <Badge
-                label={`ID: ${currentStudent.code}`}
-                color={'purple'}
-                soft={'purpleSoft'}
-                icon={'id-card-outline'}
+            <Pressable
+              onPress={() => setComposerOptionsOpen((v) => !v)}
+              accessibilityRole="button"
+              accessibilityLabel="Tuỳ chọn đăng tải"
+              style={({ pressed }) => [
+                styles.optionsTogglePill,
+                {
+                  backgroundColor: composerOptionsOpen
+                    ? theme.accentSoft
+                    : theme.backgroundElement,
+                },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons
+                name="options-outline"
+                size={14}
+                color={composerOptionsOpen ? theme.accentText : theme.textSecondary}
               />
-            ) : null}
-            <Badge
-              label={`Thư mục: ${DRIVE_CONFIG.folderName}`}
-              color={'success'}
-              soft={'successSoft'}
-              icon={'cloud-done-outline'}
-            />
+              <Text
+                style={[
+                  styles.optionsToggleText,
+                  { color: composerOptionsOpen ? theme.accentText : theme.textSecondary },
+                ]}>
+                {composerOptionsOpen ? 'Thu gọn' : 'Tuỳ chọn'}
+              </Text>
+            </Pressable>
           </View>
 
           <TextField
-            label={'Người đăng (tự động nhận diện theo tài khoản)'}
-            icon={'person-outline'}
-            placeholder={'VD: Minh Quân / Thầy Ngô Vũ Hảo / Cô Minh Anh...'}
-            value={uploaderName}
-            onChangeText={setUploaderNameDraft}
-          />
-
-          <OptionPicker
-            label={'Phân loại nội dung'}
-            layout={'row'}
-            options={DRIVE_MEDIA_CATEGORY_LIST.map((cat) => ({
-              value: cat,
-              label: DRIVE_MEDIA_CATEGORIES[cat].label,
-              icon: DRIVE_MEDIA_CATEGORIES[cat].icon,
-            }))}
-            value={category}
-            onChange={setCategory}
-          />
-
-          <TextField
-            label={'Chú thích / Tên môn học / Nội dung (tuỳ chọn)'}
             icon={'chatbox-ellipses-outline'}
-            placeholder={'VD: Ảnh dã ngoại 10T4, Đề cương Toán chương 2, Bài thuyết trình nhóm 3...'}
+            placeholder={'Thêm chú thích / môn học (VD: Ảnh dã ngoại 10T4, Đề cương Toán...)'}
             value={caption}
             onChangeText={setCaption}
           />
@@ -651,89 +936,142 @@ export default function GalleryScreen() {
             onLargeFileDetected={(name, size) => {
               setLargeName(name);
               setLargeSizeMb((size / (1024 * 1024)).toFixed(1));
+              setComposerOptionsOpen(true);
               setLargePanelOpen(true);
             }}
           />
 
-          {/* Large-File (25MB -> Multi-GB) Direct Google Drive K8T4_app Panel */}
-          <Pressable
-            onPress={() => setLargePanelOpen((v) => !v)}
-            style={[
-              styles.largeToggle,
-              { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-            ]}>
-            <Ionicons name="rocket-outline" size={16} color={theme.purple} />
-            <Text style={[styles.largeToggleText, { color: theme.text }]}>
-              {`File siêu lớn (> 25 MB / hàng GB)? Tải thẳng vào ${DRIVE_CONFIG.folderName} & gắn link`}
-            </Text>
-            <Ionicons
-              name={largePanelOpen ? 'chevron-up' : 'chevron-down'}
-              size={16}
-              color={theme.textMuted}
-            />
-          </Pressable>
-
-          {largePanelOpen ? (
-            <View
-              style={[
-                styles.largeBox,
-                { backgroundColor: theme.backgroundElement, borderColor: `${theme.purple}55` },
-              ]}>
-              <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 18 }}>
-                {`Với video kỷ yếu hoặc file nén nặng hàng trăm MB – nhiều GB, bấm nút bên dưới để thả trực tiếp vào thư mục Google Drive "${DRIVE_CONFIG.folderName}" ở tốc độ tối đa, rồi dán link chia sẻ vào đây để cả lớp cùng xem:`}
-              </Text>
-              <Button
-                label={`1. Mở thư mục Google Drive ${DRIVE_CONFIG.folderName}`}
-                icon={'folder-open'}
-                variant={'soft'}
-                size={'sm'}
-                onPress={openDriveFolder}
-              />
-              <TextField
-                label={'2. Dán link tệp từ Google Drive'}
-                icon={'link-outline'}
-                placeholder={'https://drive.google.com/file/d/.../view'}
-                value={largeUrl}
-                onChangeText={setLargeUrl}
-                autoCapitalize={'none'}
-              />
-              <View style={styles.inlineInputs}>
-                <View style={styles.flex}>
-                  <TextField
-                    label={'Tên hiển thị của file'}
-                    placeholder={'VD: Video Ky Yeu 10T4.mp4'}
-                    value={largeName}
-                    onChangeText={setLargeName}
+          {composerOptionsOpen ? (
+            <View style={[styles.optionsBox, { borderTopColor: theme.border }]}>
+              <View style={styles.roleStrip}>
+                <Badge
+                  label={formatUploaderRoleLabel(memberRole, subjectName)}
+                  color={myRoleBadge.color}
+                  soft={myRoleBadge.soft}
+                  icon={myRoleBadge.icon}
+                />
+                {currentStudent?.code ? (
+                  <Badge
+                    label={`ID: ${currentStudent.code}`}
+                    color={'purple'}
+                    soft={'purpleSoft'}
+                    icon={'id-card-outline'}
                   />
-                </View>
-                <View style={{ width: 112 }}>
-                  <TextField
-                    label={'Dung lượng (MB)'}
-                    placeholder={'VD: 520'}
-                    value={largeSizeMb}
-                    onChangeText={setLargeSizeMb}
-                    keyboardType={'decimal-pad'}
-                  />
-                </View>
+                ) : null}
+                <Badge
+                  label={`Thư mục: ${DRIVE_CONFIG.folderName}`}
+                  color={'success'}
+                  soft={'successSoft'}
+                  icon={'cloud-done-outline'}
+                />
               </View>
+
+              <TextField
+                label={'Người đăng (tự động nhận diện theo tài khoản)'}
+                icon={'person-outline'}
+                placeholder={'VD: Minh Quân / Thầy Ngô Vũ Hảo / Cô Minh Anh...'}
+                value={uploaderName}
+                onChangeText={setUploaderNameDraft}
+              />
+
               <OptionPicker
-                label={'Định dạng tệp lớn'}
-                columns={3}
-                options={[
-                  { value: 'video', label: 'Video', icon: 'videocam-outline' },
-                  { value: 'document', label: 'Tài liệu / ZIP', icon: 'document-outline' },
-                  { value: 'photo', label: 'Ảnh gốc', icon: 'image-outline' },
-                ]}
-                value={largeKind}
-                onChange={setLargeKind}
+                label={'Phân loại nội dung'}
+                layout={'row'}
+                options={DRIVE_MEDIA_CATEGORY_LIST.map((cat) => ({
+                  value: cat,
+                  label: DRIVE_MEDIA_CATEGORIES[cat].label,
+                  icon: DRIVE_MEDIA_CATEGORIES[cat].icon,
+                }))}
+                value={category}
+                onChange={setCategory}
               />
-              <Button
-                label={savingLarge ? 'Đang lưu...' : `Lưu vào kho lớp (${DRIVE_CONFIG.folderName})`}
-                icon={'checkmark-circle'}
-                size={'sm'}
-                disabled={savingLarge}
-                onPress={handleAttachLargeDriveFile}
-              />
+
+              {/* Large-File (25MB -> Multi-GB) Direct Google Drive K8T4_app Panel */}
+              <Pressable
+                onPress={() => setLargePanelOpen((v) => !v)}
+                style={[
+                  styles.largeToggle,
+                  { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+                ]}>
+                <Ionicons name="rocket-outline" size={16} color={theme.purple} />
+                <Text style={[styles.largeToggleText, { color: theme.text }]}>
+                  {`File siêu lớn (> 25 MB / hàng GB)? Gắn link Drive ${DRIVE_CONFIG.folderName}`}
+                </Text>
+                <Ionicons
+                  name={largePanelOpen ? 'chevron-up' : 'chevron-down'}
+                  size={16}
+                  color={theme.textMuted}
+                />
+              </Pressable>
+
+              {largePanelOpen ? (
+                <View
+                  style={[
+                    styles.largeBox,
+                    {
+                      backgroundColor: theme.backgroundElement,
+                      borderColor: `${theme.purple}44`,
+                    },
+                  ]}>
+                  <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 18 }}>
+                    {`Với video kỷ yếu hoặc file nén nặng hàng trăm MB – nhiều GB, tải trực tiếp vào thư mục Google Drive "${DRIVE_CONFIG.folderName}" rồi dán link chia sẻ vào đây:`}
+                  </Text>
+                  <Button
+                    label={`1. Mở thư mục Google Drive ${DRIVE_CONFIG.folderName}`}
+                    icon={'folder-open'}
+                    variant={'soft'}
+                    size={'sm'}
+                    onPress={openDriveFolder}
+                  />
+                  <TextField
+                    label={'2. Dán link tệp từ Google Drive'}
+                    icon={'link-outline'}
+                    placeholder={'https://drive.google.com/file/d/.../view'}
+                    value={largeUrl}
+                    onChangeText={setLargeUrl}
+                    autoCapitalize={'none'}
+                  />
+                  <View style={styles.inlineInputs}>
+                    <View style={styles.flex}>
+                      <TextField
+                        label={'Tên hiển thị của file'}
+                        placeholder={'VD: Video Ky Yeu 10T4.mp4'}
+                        value={largeName}
+                        onChangeText={setLargeName}
+                      />
+                    </View>
+                    <View style={{ width: 112 }}>
+                      <TextField
+                        label={'Dung lượng (MB)'}
+                        placeholder={'VD: 520'}
+                        value={largeSizeMb}
+                        onChangeText={setLargeSizeMb}
+                        keyboardType={'decimal-pad'}
+                      />
+                    </View>
+                  </View>
+                  <OptionPicker
+                    label={'Định dạng tệp lớn'}
+                    columns={3}
+                    options={[
+                      { value: 'video', label: 'Video', icon: 'videocam-outline' },
+                      { value: 'document', label: 'Tài liệu / ZIP', icon: 'document-outline' },
+                      { value: 'photo', label: 'Ảnh gốc', icon: 'image-outline' },
+                    ]}
+                    value={largeKind}
+                    onChange={setLargeKind}
+                  />
+                  <Button
+                    label={
+                      savingLarge ? 'Đang lưu...' : `Lưu vào kho lớp (${DRIVE_CONFIG.folderName})`
+                    }
+                    icon={'checkmark-circle'}
+                    size={'sm'}
+                    disabled={savingLarge}
+                    onPress={handleAttachLargeDriveFile}
+                  />
+                </View>
+              ) : null}
             </View>
           ) : null}
 
@@ -751,70 +1089,6 @@ export default function GalleryScreen() {
           ) : null}
         </Card>
       </FadeIn>
-
-      {/* Search & Role/Type Filters */}
-      <FadeIn index={2}>
-        <Card style={styles.filterCard}>
-          <TextField
-            icon={'search'}
-            placeholder={'Tìm tên ảnh, tài liệu, người đăng, môn học...'}
-            value={query}
-            onChangeText={setQuery}
-          />
-
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.chips}>
-            <Chip
-              label={`Tất cả (${stats.totalCount})`}
-              selected={roleFilter === 'all'}
-              onPress={() => setRoleFilter('all')}
-            />
-            <Chip
-              label={`Thầy / Cô (${stats.teacherCount})`}
-              icon={'shield-checkmark-outline'}
-              selected={roleFilter === 'teachers'}
-              onPress={() => setRoleFilter('teachers')}
-            />
-            <Chip
-              label={`Học sinh (${stats.studentCount})`}
-              icon={'school-outline'}
-              selected={roleFilter === 'students'}
-              onPress={() => setRoleFilter('students')}
-            />
-          </ScrollView>
-
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.chips}>
-            <Chip
-              label={'Mọi định dạng'}
-              selected={typeFilter === 'all'}
-              onPress={() => setTypeFilter('all')}
-            />
-            <Chip
-              label={`Album ảnh (${stats.photoCount})`}
-              icon={'images-outline'}
-              selected={typeFilter === 'photo'}
-              onPress={() => setTypeFilter('photo')}
-            />
-            <Chip
-              label={`Tài liệu / File (${stats.documentCount})`}
-              icon={'document-text-outline'}
-              selected={typeFilter === 'document'}
-              onPress={() => setTypeFilter('document')}
-            />
-            <Chip
-              label={`Video (${stats.videoCount})`}
-              icon={'videocam-outline'}
-              selected={typeFilter === 'video'}
-              onPress={() => setTypeFilter('video')}
-            />
-          </ScrollView>
-        </Card>
-      </FadeIn>
     </View>
   );
 
@@ -828,11 +1102,36 @@ export default function GalleryScreen() {
       <SkeletonCard lines={3} showAvatar />
     </View>
   ) : (
-    <EmptyState
-      icon={'cloud-upload-outline'}
-      title={'Chưa có ảnh hoặc tệp phù hợp'}
-      message={`Cả Học sinh và Thầy/Cô đều có thể tải ảnh, đề cương, bài tập hoặc video lên thư mục Google Drive "${DRIVE_CONFIG.folderName}" ở khung phía trên!`}
-    />
+    <View style={styles.emptyWrap}>
+      <EmptyState
+        icon={albumFilter === 'saved' ? 'bookmark-outline' : 'cloud-upload-outline'}
+        title={
+          albumFilter === 'saved'
+            ? 'Chưa có ảnh hoặc tệp nào được lưu'
+            : 'Chưa có ảnh hoặc tệp phù hợp'
+        }
+        message={
+          albumFilter === 'saved'
+            ? 'Chạm biểu tượng dấu trang trên bất kỳ ảnh hoặc tệp nào để lưu nhanh vào Kho Đã Lưu.'
+            : hasActiveFilters
+              ? 'Thử đổi bộ lọc album hoặc xoá từ khoá tìm kiếm nhé.'
+              : `Cả Học sinh và Thầy/Cô đều có thể tải ảnh, đề cương, bài tập hoặc video lên thư mục Google Drive "${DRIVE_CONFIG.folderName}" ở khung phía trên!`
+        }
+      />
+      {hasActiveFilters ? (
+        <Button
+          label={'Đặt lại bộ lọc'}
+          variant={'soft'}
+          size={'sm'}
+          icon={'refresh-outline'}
+          onPress={() => {
+            setQuery('');
+            setAlbumFilter('all');
+            setRoleFilter('all');
+          }}
+        />
+      ) : null}
+    </View>
   );
 
   const listFooter =
@@ -854,6 +1153,7 @@ export default function GalleryScreen() {
 
   const renderMediaItem = ({ item }: { item: DriveMediaItem }) => {
     const isPhoto = item.itemType === 'photo';
+    const isTkb = isTimetablePhotoItem(item);
     const roleMeta = roleBadgeStyle(item.uploaderRole);
     const catMeta = DRIVE_MEDIA_CATEGORIES[item.category] ?? DRIVE_MEDIA_CATEGORIES.other;
     const fileVisual = getFileVisualMeta(item.fileName, item.mimeType);
@@ -864,6 +1164,7 @@ export default function GalleryScreen() {
       | 'warningSoft'
       | 'purpleSoft';
     const deletable = canDeleteItem(item);
+    const bookmarked = isSaved('photo', getMediaSaveRefId(item));
 
     return (
       <Card
@@ -871,22 +1172,24 @@ export default function GalleryScreen() {
           styles.itemCard,
           item.pending && { borderColor: theme.accent, borderWidth: 1.2 },
         ]}>
-        {/* Header: Avatar + Uploader + Role Badge + Timestamp */}
+        {/* Header: Avatar + Uploader + Role Badge + 1-Tap Bookmark */}
         <View style={styles.itemHead}>
-          <Avatar name={item.uploaderName} size={36} />
+          <Avatar name={item.uploaderName} size={38} />
           <View style={styles.flex}>
             <View style={styles.uploaderRow}>
               <Text style={[styles.uploaderName, { color: theme.text }]} numberOfLines={1}>
                 {item.uploaderName}
               </Text>
-              <Badge
-                label={formatUploaderRoleLabel(item.uploaderRole, item.uploaderSubject)}
-                color={roleMeta.color}
-                soft={roleMeta.soft}
-                icon={roleMeta.icon}
-              />
+              <View style={[styles.softPill, { backgroundColor: theme[roleMeta.soft] }]}>
+                <Ionicons name={roleMeta.icon} size={11} color={theme[roleMeta.color]} />
+                <Text
+                  style={[styles.softPillText, { color: theme[roleMeta.color] }]}
+                  numberOfLines={1}>
+                  {formatUploaderRoleLabel(item.uploaderRole, item.uploaderSubject)}
+                </Text>
+              </View>
             </View>
-            <Text style={{ color: theme.textMuted, fontSize: 11.5, fontWeight: '600' }}>
+            <Text style={{ color: theme.textMuted, fontSize: 11.5, fontWeight: '500' }} numberOfLines={1}>
               {item.pending
                 ? `Đang đồng bộ nhanh lên Google Drive ${item.folderName}...`
                 : [
@@ -904,38 +1207,62 @@ export default function GalleryScreen() {
                     .join(' · ')}
             </Text>
           </View>
+
+          {!item.pending ? (
+            <Pressable
+              onPress={() => handleToggleSaveItem(item)}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={
+                bookmarked ? `Bỏ lưu ${item.fileName}` : `Lưu ${item.fileName} vào Kho Đã Lưu`
+              }
+              style={({ pressed }) => [
+                styles.bookmarkBtn,
+                {
+                  backgroundColor: bookmarked ? theme.accentSoft : theme.backgroundElement,
+                },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons
+                name={bookmarked ? 'bookmark' : 'bookmark-outline'}
+                size={17}
+                color={bookmarked ? theme.accent : theme.textSecondary}
+              />
+            </Pressable>
+          ) : null}
         </View>
 
-        {/* Category + Status Badges */}
+        {/* Clean Category + Status Pills */}
         <View style={styles.metaBadges}>
-          <Badge
-            label={catMeta.label}
-            color={catMeta.color}
-            soft={catMeta.soft}
-            icon={catMeta.icon}
-          />
-          {item.sizeBytes > 0 ? (
-            <Badge
-              label={formatBytes(item.sizeBytes)}
-              color={'textSecondary'}
-              soft={'backgroundElement'}
-              icon={'server-outline'}
+          <View
+            style={[
+              styles.softPill,
+              { backgroundColor: isTkb ? theme.accentSoft : theme[catMeta.soft] },
+            ]}>
+            <Ionicons
+              name={isTkb ? 'calendar-outline' : catMeta.icon}
+              size={11.5}
+              color={isTkb ? theme.accentText : theme[catMeta.color]}
             />
-          ) : null}
+            <Text
+              style={[
+                styles.softPillText,
+                { color: isTkb ? theme.accentText : theme[catMeta.color] },
+              ]}>
+              {isTkb ? 'Thời khóa biểu' : catMeta.label}
+            </Text>
+          </View>
+
           {item.pending ? (
-            <Badge
-              label={'Đang tải lên...'}
-              color={'accentText'}
-              soft={'accentSoft'}
-              icon={'cloud-upload-outline'}
-            />
+            <View style={[styles.softPill, { backgroundColor: theme.accentSoft }]}>
+              <Ionicons name="cloud-upload-outline" size={11.5} color={theme.accentText} />
+              <Text style={[styles.softPillText, { color: theme.accentText }]}>Đang tải lên...</Text>
+            </View>
           ) : item.localOnly ? (
-            <Badge
-              label={'Lưu cục bộ'}
-              color={'warning'}
-              soft={'warningSoft'}
-              icon={'phone-portrait-outline'}
-            />
+            <View style={[styles.softPill, { backgroundColor: theme.warningSoft }]}>
+              <Ionicons name="phone-portrait-outline" size={11.5} color={theme.warning} />
+              <Text style={[styles.softPillText, { color: theme.warning }]}>Lưu cục bộ</Text>
+            </View>
           ) : null}
         </View>
 
@@ -948,6 +1275,8 @@ export default function GalleryScreen() {
           <Pressable
             disabled={Boolean(item.pending)}
             onPress={() => setPreviewItem(item)}
+            accessibilityRole="button"
+            accessibilityLabel={`Xem ảnh ${item.caption || item.fileName}`}
             style={({ pressed }) => [
               styles.photoFrame,
               { backgroundColor: theme.backgroundElement, borderColor: theme.border },
@@ -1013,16 +1342,22 @@ export default function GalleryScreen() {
           <View style={[styles.itemFooter, { borderColor: theme.border }]}>
             <Pressable
               onPress={() => openLink(item.driveUrl)}
-              style={[styles.footerPill, { backgroundColor: theme.accentSoft }]}>
+              style={({ pressed }) => [
+                styles.footerPill,
+                { backgroundColor: theme.accentSoft },
+                pressed && styles.pressed,
+              ]}>
               <Ionicons name="open-outline" size={14} color={theme.accentText} />
-              <Text style={[styles.footerPillText, { color: theme.accentText }]}>
-                Mở trên Drive
-              </Text>
+              <Text style={[styles.footerPillText, { color: theme.accentText }]}>Mở Drive</Text>
             </Pressable>
 
             <Pressable
               onPress={() => openLink(item.downloadUrl)}
-              style={[styles.footerPill, { backgroundColor: theme.successSoft }]}>
+              style={({ pressed }) => [
+                styles.footerPill,
+                { backgroundColor: theme.successSoft },
+                pressed && styles.pressed,
+              ]}>
               <Ionicons name="download-outline" size={14} color={theme.success} />
               <Text style={[styles.footerPillText, { color: theme.success }]}>Tải về</Text>
             </Pressable>
@@ -1034,7 +1369,13 @@ export default function GalleryScreen() {
                   res === 'copied' ? 'Đã sao chép link Google Drive!' : 'Đã mở chia sẻ link!',
                 );
               }}
-              style={[styles.footerIconBtn, { backgroundColor: theme.backgroundElement }]}>
+              accessibilityRole="button"
+              accessibilityLabel={`Sao chép link ${item.fileName}`}
+              style={({ pressed }) => [
+                styles.footerIconBtn,
+                { backgroundColor: theme.backgroundElement },
+                pressed && styles.pressed,
+              ]}>
               <Ionicons name="copy-outline" size={15} color={theme.textSecondary} />
             </Pressable>
 
@@ -1071,7 +1412,7 @@ export default function GalleryScreen() {
         ListEmptyComponent={listEmpty}
         ListFooterComponent={listFooter}
         ItemSeparatorComponent={ListItemGap}
-        extraData={deletingId ?? ''}
+        extraData={flatListExtraData}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -1109,18 +1450,52 @@ export default function GalleryScreen() {
           ]}>
           <Pressable style={StyleSheet.absoluteFill} onPress={() => setPreviewItem(null)} />
           {previewItem ? (
-            <View style={[styles.modalCard, { backgroundColor: theme.card, borderColor: theme.border }]}>
+            <View
+              style={[
+                styles.modalCard,
+                { backgroundColor: theme.card, borderColor: theme.border },
+              ]}>
               <View style={styles.modalHead}>
                 <View style={styles.flex}>
                   <Text style={[styles.modalTitle, { color: theme.text }]} numberOfLines={1}>
-                    {previewItem.fileName}
+                    {previewItem.caption?.trim() || previewItem.fileName}
                   </Text>
-                  <Text style={{ color: theme.textSecondary, fontSize: 12 }}>
+                  <Text style={{ color: theme.textSecondary, fontSize: 12 }} numberOfLines={1}>
                     {`${previewItem.uploaderName} · ${formatUploaderRoleLabel(previewItem.uploaderRole, previewItem.uploaderSubject)}`}
                   </Text>
                 </View>
+
+                <Pressable
+                  onPress={() => handleToggleSaveItem(previewItem)}
+                  accessibilityRole="button"
+                  accessibilityLabel={previewSaved ? 'Bỏ lưu ảnh' : 'Lưu ảnh vào Kho Đã Lưu'}
+                  style={({ pressed }) => [
+                    styles.modalBookmarkBtn,
+                    {
+                      backgroundColor: previewSaved
+                        ? theme.accentSoft
+                        : theme.backgroundElement,
+                    },
+                    pressed && styles.pressed,
+                  ]}>
+                  <Ionicons
+                    name={previewSaved ? 'bookmark' : 'bookmark-outline'}
+                    size={16}
+                    color={previewSaved ? theme.accent : theme.textSecondary}
+                  />
+                  <Text
+                    style={[
+                      styles.modalBookmarkText,
+                      { color: previewSaved ? theme.accentText : theme.textSecondary },
+                    ]}>
+                    {previewSaved ? 'Đã lưu' : 'Lưu'}
+                  </Text>
+                </Pressable>
+
                 <Pressable
                   onPress={() => setPreviewItem(null)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Đóng xem ảnh"
                   style={[styles.closeCircle, { backgroundColor: theme.backgroundElement }]}>
                   <Ionicons name="close" size={18} color={theme.text} />
                 </Pressable>
@@ -1132,7 +1507,7 @@ export default function GalleryScreen() {
                 localUri={previewItem.localPreviewUri}
                 width={1600}
                 contentFit="contain"
-                style={styles.modalImage}
+                style={[styles.modalImage, { backgroundColor: isDark ? '#0B1120' : '#0F172A' }]}
               />
 
               {previewItem.caption ? (
@@ -1192,10 +1567,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.three,
   },
   listHeader: {
-    gap: Spacing.three,
-    marginBottom: Spacing.three,
+    gap: 12,
+    marginBottom: 14,
   },
-  itemGap: { height: Spacing.three },
+  itemGap: { height: 12 },
   loadMoreWrap: {
     marginTop: Spacing.three,
     gap: Spacing.two,
@@ -1205,91 +1580,179 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
-  flex: { flex: 1 },
-  hero: {
-    padding: Spacing.four,
-    borderRadius: Radius.xl,
-    gap: Spacing.two + 2,
-    overflow: 'hidden',
+  emptyWrap: {
+    alignItems: 'center',
+    gap: Spacing.two,
   },
-  heroOrbA: {
-    position: 'absolute',
-    width: 190,
-    height: 190,
-    borderRadius: 95,
-    top: -75,
-    right: -45,
-    backgroundColor: 'rgba(255,255,255,0.14)',
+  flex: { flex: 1, minWidth: 0 },
+
+  /* Social Storage & Archive Overview Strip */
+  overviewCard: {
+    gap: 12,
+    padding: 14,
   },
-  heroOrbB: {
-    position: 'absolute',
-    width: 140,
-    height: 140,
-    borderRadius: 70,
-    bottom: -60,
-    left: -35,
-    backgroundColor: 'rgba(255,255,255,0.1)',
+  overviewHead: {
+    gap: 10,
   },
-  heroTopRow: {
+  overviewIdentity: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    flexWrap: 'wrap',
-    gap: 8,
+    gap: 10,
   },
-  drivePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: 'rgba(255,255,255,0.2)',
-    borderColor: 'rgba(255,255,255,0.34)',
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: Radius.pill,
-  },
-  statusDot: { width: 7, height: 7, borderRadius: 3.5 },
-  drivePillText: {
-    color: '#FFFFFF',
-    fontSize: 10.5,
-    fontWeight: '900',
-    letterSpacing: 0.6,
-  },
-  openFolderBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(0,0,0,0.24)',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: Radius.pill,
-  },
-  openFolderText: { color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' },
-  heroTitle: { color: '#FFFFFF', fontSize: 22, fontWeight: '900', letterSpacing: -0.4 },
-  heroSub: { color: 'rgba(255,255,255,0.92)', fontSize: 12.5, lineHeight: 18 },
-  kpiRow: { flexDirection: 'row', gap: 8, marginTop: 2 },
-  kpiBox: {
-    flex: 1,
-    backgroundColor: 'rgba(255,255,255,0.17)',
-    borderColor: 'rgba(255,255,255,0.26)',
-    borderWidth: 1,
-    borderRadius: Radius.md,
-    paddingVertical: 9,
-    paddingHorizontal: 6,
-    alignItems: 'center',
-  },
-  kpiVal: { color: '#FFFFFF', fontSize: 16, fontWeight: '900' },
-  kpiLab: { color: 'rgba(255,255,255,0.88)', fontSize: 10.5, fontWeight: '700', marginTop: 1 },
-  composer: { gap: Spacing.three },
-  composerHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two + 2 },
-  composerIcon: {
-    width: 42,
-    height: 42,
-    borderRadius: Radius.md,
+  driveIconWell: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  composerTitle: { fontSize: 16, fontWeight: '900' },
+  driveStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  statusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
+  overviewTitle: {
+    fontSize: 15,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+    flexShrink: 1,
+  },
+  overviewSub: {
+    fontSize: 12,
+    fontWeight: '500',
+    marginTop: 2,
+  },
+  overviewActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  savedVaultPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    height: 34,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  savedVaultPillText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  driveFolderPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    height: 34,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  driveFolderPillText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  metricsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  metricTile: {
+    flex: 1,
+    borderRadius: Radius.md,
+    borderWidth: 1,
+    paddingVertical: 9,
+    paddingHorizontal: 6,
+    alignItems: 'center',
+    gap: 1,
+  },
+  metricVal: {
+    fontSize: 16,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  metricLab: {
+    fontSize: 11,
+    fontWeight: '600',
+  },
+
+  /* Search Pill & Album Filter Strips */
+  searchPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    height: 44,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 14,
+    paddingVertical: 0,
+    ...({ outlineStyle: 'none' } as object),
+  },
+  filterStrip: {
+    gap: 7,
+    paddingRight: Spacing.two,
+  },
+  albumPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 13,
+    height: 35,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  albumPillText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  subPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    height: 30,
+    borderRadius: Radius.pill,
+  },
+  subPillText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+
+  /* Composer */
+  composer: { gap: 11, padding: 14 },
+  composerHead: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  composerIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  composerTitle: { fontSize: 14.5, fontWeight: '800', letterSpacing: -0.2 },
+  optionsTogglePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    height: 30,
+    borderRadius: Radius.pill,
+  },
+  optionsToggleText: { fontSize: 12, fontWeight: '700' },
+  optionsBox: {
+    gap: 10,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
   roleStrip: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   largeToggle: {
     flexDirection: 'row',
@@ -1316,20 +1779,39 @@ const styles = StyleSheet.create({
     borderRadius: Radius.md,
     borderWidth: 1,
   },
-  filterCard: { gap: Spacing.two + 2 },
-  chips: { gap: Spacing.two, paddingRight: Spacing.two },
+
+  /* Media Social Cards */
   skeletonList: { gap: Spacing.three },
   skeletonHint: { fontSize: 12.5, fontWeight: '700', textAlign: 'center' },
-  itemCard: { gap: Spacing.two + 2 },
-  itemHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two + 2 },
+  itemCard: { gap: 10, padding: 14 },
+  itemHead: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   uploaderRow: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-  uploaderName: { fontSize: 14.5, fontWeight: '900', flexShrink: 1 },
+  uploaderName: { fontSize: 14.5, fontWeight: '800', letterSpacing: -0.2, flexShrink: 1 },
+  softPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: Radius.pill,
+  },
+  softPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  bookmarkBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   metaBadges: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   caption: { fontSize: 14, lineHeight: 20, fontWeight: '600' },
   photoFrame: {
     width: '100%',
     height: 260,
-    borderRadius: Radius.lg,
+    borderRadius: Radius.md,
     borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
   },
@@ -1381,7 +1863,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    paddingTop: Spacing.two + 2,
+    paddingTop: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   footerPill: {
@@ -1390,11 +1872,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 5,
-    paddingVertical: 8,
+    height: 36,
     paddingHorizontal: 10,
     borderRadius: Radius.pill,
   },
-  footerPillText: { fontSize: 12.5, fontWeight: '800' },
+  footerPillText: { fontSize: 12.5, fontWeight: '700' },
   footerIconBtn: {
     width: 36,
     height: 36,
@@ -1415,6 +1897,8 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: '800',
   },
+
+  /* Preview Modal */
   modalBackdrop: {
     flex: 1,
     justifyContent: 'center',
@@ -1430,8 +1914,20 @@ const styles = StyleSheet.create({
     gap: Spacing.three,
     maxHeight: '90%',
   },
-  modalHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
-  modalTitle: { fontSize: 16, fontWeight: '900' },
+  modalHead: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  modalTitle: { fontSize: 15.5, fontWeight: '800' },
+  modalBookmarkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 11,
+    height: 34,
+    borderRadius: Radius.pill,
+  },
+  modalBookmarkText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
   closeCircle: {
     width: 34,
     height: 34,
@@ -1443,8 +1939,7 @@ const styles = StyleSheet.create({
     width: '100%',
     height: Platform.OS === 'web' ? 420 : 340,
     borderRadius: Radius.lg,
-    backgroundColor: '#0f172a',
   },
-  modalActions: { flexDirection: 'row', gap: Spacing.two },
-  pressed: { opacity: 0.85, transform: [{ scale: 0.985 }] },
+  modalActions: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  pressed: { opacity: 0.82, transform: [{ scale: 0.985 }] },
 });
