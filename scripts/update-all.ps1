@@ -3,6 +3,8 @@ param(
     [switch]$All,
     [switch]$Supabase,
     [switch]$Cloudflare,
+    [switch]$NoCloudflare,
+    [switch]$CloudflareOnly,
     [switch]$SkipChecks,
     [switch]$DryRun,
     [switch]$Auto,
@@ -176,33 +178,37 @@ $migrationsChanged = @($changedPaths | Where-Object { $_ -match "^supabase/migra
 $gasChanged = ($changedPaths | Where-Object { $_ -match "google-apps-script-k8t4-drive\.gs$" }).Count -gt 0
 
 $deploySupabase = $Supabase -or $All -or $functionsChanged
-$deployCloudflare = $Cloudflare -or $All
+$deployCloudflare = if ($NoCloudflare) { $false } else { $true }
 $forceEmptyVercelRebuild = $false
 
-if ($hasChanges) {
+if ($CloudflareOnly) {
+    $deploySupabase = $false
+    $deployCloudflare = $true
+} elseif ($hasChanges) {
     Write-Host "  Cac file thay doi chua luu Git ($($statusLines.Count) muc):" -ForegroundColor White
     $statusLines | Select-Object -First 20 | ForEach-Object { Write-Host "    $_" -ForegroundColor Gray }
     if ($statusLines.Count -gt 20) {
         Write-Host "    ... va $($statusLines.Count - 20) file khac" -ForegroundColor Gray
     }
 } elseif ($hasAhead) {
-    Write-Ok "Co $aheadCount commit dang cho day len GitHub/Vercel"
+    Write-Ok "Co $aheadCount commit dang cho day len GitHub"
 } else {
-    Write-Ok "Khong co file nao thay doi trong thu muc lam viec."
+    Write-Ok "Khong co file nao thay doi chua luu Git -> se build va cap nhat thang len Cloudflare."
     if (-not $All -and -not $Supabase -and -not $Cloudflare -and -not $DryRun -and -not $Auto) {
         Write-Host ""
         Write-Host "  Ban muon thuc hien thao tac nao?" -ForegroundColor White
-        Write-Host "    [1] Deploy lai 4 Supabase Edge Functions" -ForegroundColor Cyan
-        Write-Host "    [2] Build web (dist/) + Deploy Cloudflare (wrangler)" -ForegroundColor Cyan
-        Write-Host "    [3] Ep Vercel rebuild lai ban moi nhat" -ForegroundColor Cyan
+        Write-Host "    [1] Build web (dist/) + Deploy len Cloudflare ngay (mac dinh)" -ForegroundColor Cyan
+        Write-Host "    [2] Deploy lai 4 Supabase Edge Functions" -ForegroundColor Cyan
+        Write-Host "    [3] Cap nhat tat ca (Cloudflare + 4 Supabase Edge Functions)" -ForegroundColor Cyan
         Write-Host "    [0] Thoat" -ForegroundColor Gray
-        $choice = Read-Host "  Nhap lua chon (0-3, mac dinh 0)"
+        $choice = Read-Host "  Nhap lua chon (0-3, nhan Enter de chon 1)"
         switch ($choice.Trim()) {
-            "1" { $deploySupabase = $true }
-            "2" { $deployCloudflare = $true }
-            "3" { $forceEmptyVercelRebuild = $true }
+            ""  { $deployCloudflare = $true }
+            "1" { $deployCloudflare = $true }
+            "2" { $deployCloudflare = $false; $deploySupabase = $true }
+            "3" { $deployCloudflare = $true; $deploySupabase = $true }
             default {
-                Write-Host "  Da thoat. Khong co gi can cap nhat." -ForegroundColor Gray
+                Write-Host "  Da thoat." -ForegroundColor Gray
                 if ($PauseOnExit) { Read-Host "Nhan Enter de dong..." | Out-Null }
                 exit 0
             }
@@ -211,10 +217,10 @@ if ($hasChanges) {
 }
 
 Write-Host "  Ke hoach tu dong:" -ForegroundColor White
-Write-Host "    - Day GitHub -> Vercel tu deploy : $(if ($hasChanges -or $hasAhead -or $forceEmptyVercelRebuild) { 'CO' } else { 'Khong can' })" -ForegroundColor Gray
+Write-Host "    - Luu & Day len GitHub (main)    : $(if (-not $CloudflareOnly -and ($hasChanges -or $hasAhead)) { 'CO' } else { 'Da dong bo' })" -ForegroundColor Gray
+Write-Host "    - Build & Deploy len Cloudflare  : $(if ($deployCloudflare) { 'CO (npx wrangler deploy)' } else { 'Bo qua' })" -ForegroundColor Gray
 Write-Host "    - Deploy Supabase Edge Functions : $(if ($deploySupabase) { 'CO (4 functions)' } else { 'Khong thay doi' })" -ForegroundColor Gray
 Write-Host "    - SQL Migration moi              : $(if ($migrationsChanged.Count -gt 0) { $migrationsChanged -join ', ' } else { 'Khong co' })" -ForegroundColor Gray
-Write-Host "    - Build & Deploy Cloudflare      : $(if ($deployCloudflare) { 'CO' } else { 'Khong' })" -ForegroundColor Gray
 
 # ==============================================================================
 # BUOC 3: KIEM TRA TYPESCRIPT & TEST TU DONG
@@ -238,11 +244,11 @@ if ($DryRun) {
 }
 
 # ==============================================================================
-# BUOC 4: COMMIT & PUSH LEN GITHUB (VERCEL TU DONG DEPLOY)
+# BUOC 4: COMMIT & PUSH LEN GITHUB (SAO LUU MA NGUON)
 # ==============================================================================
-Write-Step "4/6" "Day ma nguon len GitHub -> Tu dong cap nhat Vercel"
+Write-Step "4/6" "Luu lich su & day ma nguon len GitHub"
 
-if ($hasChanges -or $forceEmptyVercelRebuild) {
+if (-not $CloudflareOnly -and ($hasChanges -or $forceEmptyVercelRebuild)) {
     $commitMsg = $Message.Trim()
     if (-not $commitMsg) {
         $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm"
@@ -281,12 +287,12 @@ if ($hasChanges -or $forceEmptyVercelRebuild) {
     }
 
     Run-Cmd "Day len GitHub (git push origin main)" { git push origin main }
-    Write-Ok "Da day len GitHub! Vercel se tu dong cap nhat https://app-10t4.vercel.app/ trong ~1-2 phut."
-} elseif ($hasAhead) {
+    Write-Ok "Da day ma nguon len GitHub (nhanh main)."
+} elseif (-not $CloudflareOnly -and $hasAhead) {
     Run-Cmd "Day $aheadCount commit len GitHub (git push origin main)" { git push origin main }
-    Write-Ok "Da day len GitHub! Vercel dang tu dong cap nhat."
+    Write-Ok "Da day len GitHub (nhanh main)."
 } else {
-    Write-Ok "GitHub/Vercel da o phien ban moi nhat"
+    Write-Ok "GitHub da o phien ban moi nhat"
 }
 
 # ==============================================================================
@@ -322,14 +328,14 @@ if ($migrationsChanged.Count -gt 0) {
 }
 
 # ==============================================================================
-# BUOC 6: TUY CHON CLOUDFLARE & GOOGLE APPS SCRIPT
+# BUOC 6: BUILD WEB SACH & DEPLOY LEN CLOUDFLARE + APPS SCRIPT
 # ==============================================================================
-Write-Step "6/6" "Kiem tra Cloudflare & Google Apps Script"
+Write-Step "6/6" "Build web sach (dist/) & Deploy len Cloudflare"
 
 if ($deployCloudflare) {
     Run-Cmd "Build ban web sach vao thu muc dist/" { npx expo export --platform web }
 
-    # Verify dist/ contains zero leaked Drive keys
+    # Verify dist/ contains zero leaked Drive keys & has CSP in _headers
     $distJs = Get-ChildItem -Path (Join-Path $ProjectRoot "dist") -Recurse -File -Filter "*.js"
     $distLeak = 0
     foreach ($jf in $distJs) {
@@ -346,12 +352,33 @@ if ($deployCloudflare) {
     if ($distLeak -gt 0) {
         Stop-WithError "PHAT HIEN KHOA LO TRONG THU MUC dist/! Da huy deploy Cloudflare."
     }
-    Write-Ok "Thu muc dist/ sach 100% khoa bi mat"
+    $headersPath = Join-Path $ProjectRoot "dist\_headers"
+    if (Test-Path $headersPath) {
+        $hdrTxt = [System.IO.File]::ReadAllText($headersPath, [System.Text.Encoding]::UTF8)
+        if ($hdrTxt.Contains("Content-Security-Policy")) {
+            Write-Ok "Thu muc dist/ sach 100% khoa bi mat & da co CSP trong dist/_headers"
+        } else {
+            Write-Warn "dist/_headers chua thay dong Content-Security-Policy"
+        }
+    } else {
+        Write-Ok "Thu muc dist/ sach 100% khoa bi mat"
+    }
+
+    # Auto-check Cloudflare Wrangler login; prompt browser login only once if not logged in
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $whoamiOut = (npx wrangler whoami 2>&1 | Out-String)
+    $whoamiExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($whoamiExit -ne 0 -or $whoamiOut -match "not authenticated") {
+        Write-Warn "May chua dang nhap Cloudflare Wrangler. Dang mo trinh duyet de dang nhap 1 lan..."
+        Run-Cmd "Dang nhap Cloudflare (npx wrangler login)" { npx wrangler login }
+    }
 
     Run-Cmd "Deploy dist/ len Cloudflare (npx wrangler deploy)" { npx wrangler deploy }
-    Write-Ok "Da deploy xong len Cloudflare!"
+    Write-Ok "Da cap nhat thanh cong len Cloudflare!"
 } else {
-    Write-Ok "Bo qua Cloudflare (dung 'npm run capnhat:full' neu muon day them len Cloudflare)"
+    Write-Ok "Bo qua Cloudflare (co co -NoCloudflare)"
 }
 
 if ($gasChanged) {
@@ -363,9 +390,8 @@ if ($gasChanged) {
     }
 }
 
-Write-Banner "HOAN TAT CAP NHAT THANH CONG 100%!"
-Write-Host "  Trang web live : https://app-10t4.vercel.app/" -ForegroundColor Green
-Write-Host "  Luu y          : Vercel thuong mat 1-2 phut de hoan tat ban build moi." -ForegroundColor Gray
+Write-Banner "HOAN TAT CAP NHAT LEN CLOUDFLARE THANH CONG 100%!"
+Write-Host "  Luu y bao mat  : Dam bao ten mien Cloudflare cua ban da co trong ALLOWED_ORIGINS tren Supabase." -ForegroundColor Gray
 Write-Host ""
 
 if ($PauseOnExit) {

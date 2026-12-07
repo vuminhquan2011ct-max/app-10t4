@@ -54,9 +54,10 @@
     "build:web": "expo export --platform web",
     "capnhat": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/update-all.ps1",
     "capnhat:nhanh": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/update-all.ps1 -Auto",
+    "capnhat:cf": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/update-all.ps1 -CloudflareOnly -Auto",
     "capnhat:full": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/update-all.ps1 -All",
-    "deploy:supabase": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/update-all.ps1 -Supabase -Auto",
-    "deploy": "expo export --platform web && npx netlify-cli deploy --dir=dist --prod"
+    "deploy:supabase": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/update-all.ps1 -Supabase -NoCloudflare -Auto",
+    "deploy": "expo export --platform web && npx wrangler deploy"
   },
   "private": true
 }
