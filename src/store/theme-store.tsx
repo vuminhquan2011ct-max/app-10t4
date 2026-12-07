@@ -25,7 +25,8 @@ import {
 } from '@/constants/theme';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 
-const THEME_STORAGE_KEY = 'class10t4:theme:v2-dongson';
+const LEGACY_THEME_STORAGE_KEY = 'class10t4:theme:v2-dongson';
+const THEME_STORAGE_KEY = 'class10t4:theme:v3-social';
 
 type StoredPrefs = {
   mode: ThemeMode;
@@ -87,11 +88,19 @@ export function ThemePreferenceProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true;
     AsyncStorage.getItem(THEME_STORAGE_KEY)
-      .then((raw) => {
-        if (!active || !raw) return;
-        const parsed = JSON.parse(raw) as Partial<StoredPrefs> | null;
-        if (parsed && isMode(parsed.mode)) setModeState(parsed.mode);
-        if (parsed && isAccent(parsed.accent)) setAccentState(parsed.accent);
+      .then(async (raw) => {
+        if (!active) return;
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<StoredPrefs> | null;
+          if (parsed && isMode(parsed.mode)) setModeState(parsed.mode);
+          if (parsed && isAccent(parsed.accent)) setAccentState(parsed.accent);
+          return;
+        }
+        // Migrate only light/dark preference from legacy Đông Sơn storage so returning users get the fresh Social UI blue accent
+        const legacyRaw = await AsyncStorage.getItem(LEGACY_THEME_STORAGE_KEY);
+        if (!active || !legacyRaw) return;
+        const legacy = JSON.parse(legacyRaw) as Partial<StoredPrefs> | null;
+        if (legacy && isMode(legacy.mode)) setModeState(legacy.mode);
       })
       .catch(() => {})
       .finally(() => {
