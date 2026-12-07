@@ -52,6 +52,10 @@
     "lint": "expo lint",
     "test": "node --test tests/core.test.mjs",
     "build:web": "expo export --platform web",
+    "capnhat": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/update-all.ps1",
+    "capnhat:nhanh": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/update-all.ps1 -Auto",
+    "capnhat:full": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/update-all.ps1 -All",
+    "deploy:supabase": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/update-all.ps1 -Supabase -Auto",
     "deploy": "expo export --platform web && npx netlify-cli deploy --dir=dist --prod"
   },
   "private": true
