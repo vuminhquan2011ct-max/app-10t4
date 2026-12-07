@@ -391,7 +391,7 @@ if ($gasChanged) {
 }
 
 Write-Banner "HOAN TAT CAP NHAT LEN CLOUDFLARE THANH CONG 100%!"
-Write-Host "  Luu y bao mat  : Dam bao ten mien Cloudflare cua ban da co trong ALLOWED_ORIGINS tren Supabase." -ForegroundColor Gray
+Write-Host "  Trang web live : https://app-10t4.lop10t4-fpt.workers.dev" -ForegroundColor Green
 Write-Host ""
 
 if ($PauseOnExit) {

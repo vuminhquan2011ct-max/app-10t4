@@ -6,6 +6,7 @@
  */
 
 export const DEFAULT_ALLOWED_ORIGINS: readonly string[] = [
+  'https://app-10t4.lop10t4-fpt.workers.dev',
   'https://app-10t4.vercel.app',
   'http://localhost:8081',
   'http://localhost:19006',
