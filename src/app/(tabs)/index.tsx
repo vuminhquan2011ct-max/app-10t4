@@ -1,10 +1,17 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { router } from 'expo-router';
 import { useCallback, useMemo, useState } from 'react';
-import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import {
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from 'react-native';
 
 import { MascotAvatar } from '@/components/assistant/mascot-avatar';
-import { useCommandPalette } from '@/components/command-palette';
 import { ExamCountdownStrip } from '@/components/exam-countdown-strip';
 import { LiveRecentPhotosStrip } from '@/components/live-recent-photos-strip';
 import { SocialComposerCard } from '@/components/social/social-composer-card';
@@ -18,12 +25,13 @@ import {
   SocialPhotoLightbox,
   type LightboxPhotoItem,
 } from '@/components/social/social-photo-lightbox';
+import { SocialRightRail } from '@/components/social/social-right-rail';
 import { SocialStoriesRail } from '@/components/social/social-stories-rail';
 import { SocialTopBar } from '@/components/social/social-top-bar';
 import { SocialUtilitiesGrid } from '@/components/social/social-utilities-grid';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import { Screen } from '@/components/ui/screen';
+import { DESKTOP_RIGHT_RAIL_BREAKPOINT, Screen } from '@/components/ui/screen';
 import { SectionErrorBoundary } from '@/components/ui/section-error-boundary';
 import { useToast } from '@/components/ui/toast';
 import { MASCOTS } from '@/constants/decor-meta';
@@ -35,10 +43,11 @@ import { useClassStore } from '@/store/class-store';
 import { useDecor } from '@/store/decor-store';
 import { useSaved } from '@/store/saved-store';
 
-type HomeViewTab = 'feed' | 'analytics' | 'utilities';
+type HomeViewTab = 'feed' | 'timetable' | 'analytics' | 'utilities';
 
 const HOME_TABS: { key: HomeViewTab; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
   { key: 'feed', label: 'Bảng tin', icon: 'newspaper-outline' },
+  { key: 'timetable', label: 'Thời khóa biểu', icon: 'calendar-outline' },
   { key: 'analytics', label: 'Thống kê', icon: 'stats-chart-outline' },
   { key: 'utilities', label: 'Tiện ích', icon: 'grid-outline' },
 ];
@@ -120,8 +129,8 @@ export default function DashboardScreen() {
   const theme = useTheme();
   const { showToast } = useToast();
   const decor = useDecor();
-  const { openPalette } = useCommandPalette();
   const { count: savedCount, isSaved } = useSaved();
+  const { width } = useWindowDimensions();
   const activeMascot = MASCOTS[decor.mascotId] ?? MASCOTS.foxy;
 
   const [homeTab, setHomeTab] = useState<HomeViewTab>('feed');
@@ -129,6 +138,10 @@ export default function DashboardScreen() {
   const [visibleCount, setVisibleCount] = useState(INITIAL_FEED_COUNT);
   const [mountTimeMs, setMountTimeMs] = useState(() => Date.now());
   const [lightboxPhoto, setLightboxPhoto] = useState<LightboxPhotoItem | null>(null);
+
+  const hasDesktopRightRail =
+    Platform.OS === 'web' && width >= DESKTOP_RIGHT_RAIL_BREAKPOINT;
+  const isCompactTabs = width < 480;
 
   const health = useMemo(() => computeClassHealth(store), [store]);
   const livePeriod = useMemo(() => getLivePeriodStatus(schedule), [schedule]);
@@ -241,11 +254,106 @@ export default function DashboardScreen() {
     setLightboxPhoto(null);
   }, []);
 
+  const handleOpenAnalyticsTab = useCallback(() => {
+    setHomeTab('analytics');
+  }, []);
+
+  const desktopRightRail = useMemo(
+    () =>
+      hasDesktopRightRail ? (
+        <SocialRightRail
+          className={classInfo.name}
+          ranking={ranking}
+          canViewAll={canViewAll}
+          currentStudentId={currentStudent?.id ?? null}
+          onOpenAnalyticsTab={handleOpenAnalyticsTab}
+        />
+      ) : undefined,
+    [
+      hasDesktopRightRail,
+      classInfo.name,
+      ranking,
+      canViewAll,
+      currentStudent?.id,
+      handleOpenAnalyticsTab,
+    ],
+  );
+
   const primaryCreateRoute = canPostAnnouncements ? '/announcements' : '/entry-form';
 
+  const quickTimetableHint = livePeriod.slot
+    ? `Tiết ${livePeriod.slot.period} · ${livePeriod.slot.subject}`
+    : 'TKB lớp · Lịch thi sắp tới';
+
+  const renderHomeTabs = () => {
+    const tabButtons = HOME_TABS.map((tab) => {
+      const active = homeTab === tab.key;
+      return (
+        <Pressable
+          key={tab.key}
+          onPress={() => setHomeTab(tab.key)}
+          accessibilityRole="tab"
+          accessibilityState={{ selected: active }}
+          style={({ pressed }) => [
+            styles.segmentBtn,
+            !isCompactTabs && styles.segmentBtnFluid,
+            active && {
+              backgroundColor: theme.accentSoft,
+              borderColor: theme.accent,
+              borderWidth: StyleSheet.hairlineWidth,
+            },
+            pressed && styles.pressed,
+          ]}>
+          <Ionicons
+            name={tab.icon}
+            size={15}
+            color={active ? theme.accent : theme.textMuted}
+          />
+          <Text
+            style={[
+              styles.segmentLabel,
+              { color: active ? theme.accentText : theme.textSecondary },
+            ]}
+            numberOfLines={1}>
+            {tab.label}
+          </Text>
+        </Pressable>
+      );
+    });
+
+    if (isCompactTabs) {
+      return (
+        <View
+          style={[
+            styles.segmentedBar,
+            Shadow.card,
+            { backgroundColor: theme.card, borderColor: theme.border },
+          ]}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.segmentedScrollRow}>
+            {tabButtons}
+          </ScrollView>
+        </View>
+      );
+    }
+
+    return (
+      <View
+        style={[
+          styles.segmentedBar,
+          Shadow.card,
+          { backgroundColor: theme.card, borderColor: theme.border },
+        ]}>
+        {tabButtons}
+      </View>
+    );
+  };
+
   return (
-    <Screen onRefresh={handleRefresh}>
-      {/* 1. Minimalist Social Top Bar */}
+    <Screen onRefresh={handleRefresh} rightRail={desktopRightRail}>
+      {/* 1. Crisp Social Header Bar (with built-in search trigger) */}
       <SocialTopBar
         className={classInfo.name}
         displayName={displayName}
@@ -255,50 +363,7 @@ export default function DashboardScreen() {
         savedCount={savedCount}
       />
 
-      {/* 2. Prominent 1-Tap Social Search Bar (Sibling Pressables — zero nesting) */}
-      <View
-        style={[
-          styles.searchPillWrap,
-          Shadow.card,
-          { backgroundColor: theme.card, borderColor: theme.border },
-        ]}>
-        <Pressable
-          onPress={() => openPalette()}
-          accessibilityRole="search"
-          accessibilityLabel="Tìm kiếm học sinh, thông báo, ảnh Drive, tài liệu"
-          style={({ pressed }) => [styles.searchMainTrigger, pressed && styles.pressedSoft]}>
-          <View style={[styles.searchIconBadge, { backgroundColor: theme.accentSoft }]}>
-            <Ionicons name="search-outline" size={16} color={theme.accent} />
-          </View>
-          <Text style={[styles.searchPlaceholder, { color: theme.textMuted }]} numberOfLines={1}>
-            Tìm học sinh, thông báo, ảnh Drive, tài liệu...
-          </Text>
-          {Platform.OS === 'web' ? (
-            <View
-              style={[
-                styles.kbdBadge,
-                { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-              ]}>
-              <Text style={[styles.kbdText, { color: theme.textSecondary }]}>⌘K</Text>
-            </View>
-          ) : null}
-        </Pressable>
-
-        <Pressable
-          onPress={() => openPalette()}
-          accessibilityRole="button"
-          accessibilityLabel="Mở bộ lọc tìm kiếm nhanh"
-          hitSlop={4}
-          style={({ pressed }) => [
-            styles.searchFilterBtn,
-            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-            pressed && styles.pressed,
-          ]}>
-          <Ionicons name="options-outline" size={16} color={theme.textSecondary} />
-        </Pressable>
-      </View>
-
-      {/* 3. Instagram-Style Stories / Highlights Rail */}
+      {/* 2. Vibrant Facebook / Instagram Visual Story Cards */}
       <SocialStoriesRail
         livePeriod={livePeriod}
         announcements={announcements}
@@ -314,7 +379,7 @@ export default function DashboardScreen() {
         savedCount={savedCount}
       />
 
-      {/* 4. Quick Social Composer Card */}
+      {/* 3. Facebook-Style Quick Social Composer */}
       <SocialComposerCard
         displayName={displayName}
         avatarUrl={auth.profile?.avatarUrl ?? null}
@@ -324,51 +389,39 @@ export default function DashboardScreen() {
         canRecordBonus={canRecordBonus}
       />
 
-      {/* 5. Minimal 3-Pill View Switcher */}
-      <View
-        style={[
-          styles.segmentedBar,
-          { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-        ]}>
-        {HOME_TABS.map((tab) => {
-          const active = homeTab === tab.key;
-          return (
-            <Pressable
-              key={tab.key}
-              onPress={() => setHomeTab(tab.key)}
-              accessibilityRole="tab"
-              accessibilityState={{ selected: active }}
-              style={({ pressed }) => [
-                styles.segmentBtn,
-                active && {
-                  backgroundColor: theme.card,
-                  borderColor: theme.border,
-                  borderWidth: StyleSheet.hairlineWidth,
-                },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons
-                name={tab.icon}
-                size={15}
-                color={active ? theme.accent : theme.textMuted}
-              />
-              <Text
-                style={[
-                  styles.segmentLabel,
-                  { color: active ? theme.text : theme.textSecondary },
-                ]}
-                numberOfLines={1}>
-                {tab.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
+      {/* 4. 4-Tab Social View Switcher (Bảng tin · Thời khóa biểu · Thống kê · Tiện ích) */}
+      {renderHomeTabs()}
 
-      {/* 6A. Tab 1 — Unified Social Feed (`Bảng tin`) */}
+      {/* 5A. Tab 1 — Instant Above-the-Fold Pure Social Feed (`Bảng tin`) */}
       {homeTab === 'feed' ? (
         <View style={styles.feedStack}>
-          {/* Subtle Priority Alert Strips */}
+          {/* Mobile / Tablet 40px Quick Timetable & Exam Pill Strip (Desktop uses Right Sticky Rail) */}
+          {!hasDesktopRightRail ? (
+            <Pressable
+              onPress={() => setHomeTab('timetable')}
+              accessibilityRole="button"
+              accessibilityLabel="Mở tab Thời khóa biểu và Lịch thi sắp tới"
+              style={({ pressed }) => [
+                styles.quickTkbStrip,
+                Shadow.card,
+                { backgroundColor: theme.card, borderColor: theme.border },
+                pressed && styles.pressed,
+              ]}>
+              <View style={[styles.quickTkbIcon, { backgroundColor: theme.accentSoft }]}>
+                <Ionicons name="calendar-outline" size={14} color={theme.accent} />
+              </View>
+              <Text style={[styles.quickTkbText, { color: theme.text }]} numberOfLines={1}>
+                {quickTimetableHint}
+              </Text>
+              <View style={[styles.quickTkbPill, { backgroundColor: theme.accentSoft }]}>
+                <Text style={[styles.quickTkbPillText, { color: theme.accentText }]}>
+                  Xem TKB →
+                </Text>
+              </View>
+            </Pressable>
+          ) : null}
+
+          {/* Priority Alert Strips */}
           {isTeacher && auth.pendingMembersCount > 0 ? (
             <Pressable
               onPress={() => router.push('/members' as never)}
@@ -449,16 +502,6 @@ export default function DashboardScreen() {
             </Card>
           ) : null}
 
-          {/* Upcoming Exam Countdown Strip (returns null when empty) */}
-          <SectionErrorBoundary compact title="Lịch kiểm tra sắp tới">
-            <ExamCountdownStrip />
-          </SectionErrorBoundary>
-
-          {/* Official Timetable Photo Board */}
-          <SectionErrorBoundary compact title="Bảng Thời Khóa Biểu">
-            <LiveRecentPhotosStrip />
-          </SectionErrorBoundary>
-
           {/* Enhanced Horizontal Feed Filter Strip */}
           <ScrollView
             horizontal
@@ -483,7 +526,7 @@ export default function DashboardScreen() {
                   style={({ pressed }) => [
                     styles.filterPill,
                     {
-                      backgroundColor: active ? theme.accentSoft : theme.card,
+                      backgroundColor: active ? theme.accent : theme.card,
                       borderColor: active ? theme.accent : theme.border,
                     },
                     pressed && styles.pressed,
@@ -492,13 +535,13 @@ export default function DashboardScreen() {
                     <Ionicons
                       name={chipIcon}
                       size={13}
-                      color={active ? theme.accentText : theme.textMuted}
+                      color={active ? theme.accentOnFill : theme.textMuted}
                     />
                   ) : null}
                   <Text
                     style={[
                       styles.filterText,
-                      { color: active ? theme.accentText : theme.textSecondary },
+                      { color: active ? theme.accentOnFill : theme.textSecondary },
                     ]}>
                     {f.label}
                   </Text>
@@ -507,7 +550,9 @@ export default function DashboardScreen() {
                       style={[
                         styles.filterCountPill,
                         {
-                          backgroundColor: active ? theme.accent : theme.backgroundElement,
+                          backgroundColor: active
+                            ? 'rgba(255, 255, 255, 0.22)'
+                            : theme.backgroundElement,
                         },
                       ]}>
                       <Text
@@ -539,10 +584,14 @@ export default function DashboardScreen() {
                 <Ionicons name="bookmark" size={14} color={theme.accentOnFill} />
               </View>
               <View style={styles.flex}>
-                <Text style={[styles.savedVaultTitle, { color: theme.accentText }]} numberOfLines={1}>
+                <Text
+                  style={[styles.savedVaultTitle, { color: theme.accentText }]}
+                  numberOfLines={1}>
                   Mở toàn bộ Kho Lưu Trữ →
                 </Text>
-                <Text style={[styles.savedVaultSub, { color: theme.textSecondary }]} numberOfLines={1}>
+                <Text
+                  style={[styles.savedVaultSub, { color: theme.textSecondary }]}
+                  numberOfLines={1}>
                   {savedCount > 0
                     ? `${savedCount} mục đã lưu gồm thông báo, ảnh Drive & tài liệu`
                     : 'Xem tất cả thông báo, ảnh Drive & tài liệu đã đánh dấu'}
@@ -579,7 +628,7 @@ export default function DashboardScreen() {
               </Text>
               <Text style={[styles.emptySub, { color: theme.textSecondary }]}>
                 {feedFilter === 'saved'
-                  ? 'Nhấn biểu tượng đánh dấu ở cuối mỗi bài viết để lưu nhanh vào Kho Lưu Trữ cá nhân.'
+                  ? 'Nhấn nút Lưu ở cuối mỗi bài viết để lưu nhanh vào Kho Lưu Trữ cá nhân.'
                   : feedFilter === 'all'
                     ? 'Hãy mở màn bằng một thông báo mới, lời khen Kudos hoặc ghi nhận điểm thi đua.'
                     : 'Thử chuyển về Tất cả hoặc đăng nội dung mới cho cả lớp nhé.'}
@@ -658,7 +707,108 @@ export default function DashboardScreen() {
         </View>
       ) : null}
 
-      {/* 6B. Tab 2 — Clean Analytics & Leaderboard (`Thống kê`) */}
+      {/* 5B. Tab 2 — Dedicated Timetable & Exam Hub (`Thời khóa biểu`) */}
+      {homeTab === 'timetable' ? (
+        <View style={styles.feedStack}>
+          {/* Live Period Highlight Card */}
+          <Card style={styles.livePeriodCard}>
+            <View style={styles.livePeriodHeader}>
+              <View style={[styles.livePeriodBadge, { backgroundColor: theme.accentSoft }]}>
+                <Ionicons
+                  name={livePeriod.state === 'live' ? 'radio' : 'time-outline'}
+                  size={13}
+                  color={livePeriod.state === 'live' ? theme.success : theme.accent}
+                />
+                <Text
+                  style={[
+                    styles.livePeriodBadgeText,
+                    { color: livePeriod.state === 'live' ? theme.success : theme.accentText },
+                  ]}>
+                  {livePeriod.badge}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => router.push('/schedule' as never)}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="Mở thời khóa biểu chi tiết">
+                <Text style={[styles.livePeriodLink, { color: theme.accentText }]}>
+                  Chi tiết tiết học →
+                </Text>
+              </Pressable>
+            </View>
+            <Text style={[styles.livePeriodTitle, { color: theme.text }]}>
+              {livePeriod.title}
+            </Text>
+            <Text style={[styles.livePeriodSub, { color: theme.textSecondary }]}>
+              {livePeriod.subtitle}
+            </Text>
+          </Card>
+
+          {/* Upcoming Exam Countdown Strip */}
+          <SectionErrorBoundary compact title="Lịch kiểm tra sắp tới">
+            <ExamCountdownStrip />
+          </SectionErrorBoundary>
+
+          {/* Official Timetable Photo Board */}
+          <SectionErrorBoundary compact title="Bảng Thời Khóa Biểu">
+            <LiveRecentPhotosStrip />
+          </SectionErrorBoundary>
+
+          {/* Direct Shortcuts to /schedule & /gallery */}
+          <View style={styles.timetableShortcutsRow}>
+            <Pressable
+              onPress={() => router.push('/schedule' as never)}
+              accessibilityRole="button"
+              accessibilityLabel="Mở Thời khóa biểu chi tiết"
+              style={({ pressed }) => [
+                styles.shortcutCard,
+                Shadow.card,
+                { backgroundColor: theme.card, borderColor: theme.border },
+                pressed && styles.pressed,
+              ]}>
+              <View style={[styles.shortcutIcon, { backgroundColor: theme.accentSoft }]}>
+                <Ionicons name="calendar" size={18} color={theme.accent} />
+              </View>
+              <View style={styles.flex}>
+                <Text style={[styles.shortcutTitle, { color: theme.text }]} numberOfLines={1}>
+                  Lịch học theo tuần
+                </Text>
+                <Text style={[styles.shortcutSub, { color: theme.textMuted }]} numberOfLines={1}>
+                  Xem từng tiết & môn học
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={theme.textMuted} />
+            </Pressable>
+
+            <Pressable
+              onPress={() => router.push('/gallery' as never)}
+              accessibilityRole="button"
+              accessibilityLabel="Mở Kho ảnh Drive lớp"
+              style={({ pressed }) => [
+                styles.shortcutCard,
+                Shadow.card,
+                { backgroundColor: theme.card, borderColor: theme.border },
+                pressed && styles.pressed,
+              ]}>
+              <View style={[styles.shortcutIcon, { backgroundColor: theme.purpleSoft }]}>
+                <Ionicons name="images" size={18} color={theme.purple} />
+              </View>
+              <View style={styles.flex}>
+                <Text style={[styles.shortcutTitle, { color: theme.text }]} numberOfLines={1}>
+                  Kho ảnh lớp Drive
+                </Text>
+                <Text style={[styles.shortcutSub, { color: theme.textMuted }]} numberOfLines={1}>
+                  Ảnh hoạt động & kỷ niệm
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={theme.textMuted} />
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {/* 5C. Tab 3 — Clean Analytics & Leaderboard (`Thống kê`) */}
       {homeTab === 'analytics' ? (
         <SocialOverviewPanels
           classInfo={classInfo}
@@ -697,7 +847,7 @@ export default function DashboardScreen() {
         />
       ) : null}
 
-      {/* 6C. Tab 3 — Quick Access Utilities Grid (`Tiện ích`) */}
+      {/* 5D. Tab 4 — Quick Access Utilities Grid (`Tiện ích`) */}
       {homeTab === 'utilities' ? <SocialUtilitiesGrid canViewAll={canViewAll} /> : null}
 
       {/* Fullscreen Social Photo Lightbox for Announcement Drive Images */}
@@ -712,82 +862,70 @@ export default function DashboardScreen() {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  searchPillWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingLeft: 6,
-    paddingRight: 6,
-    paddingVertical: 5,
-    borderRadius: Radius.pill,
-    borderWidth: 1,
-  },
-  searchMainTrigger: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 9,
-    paddingVertical: 2,
-    paddingRight: 4,
-  },
-  searchIconBadge: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-  },
-  searchPlaceholder: {
-    flex: 1,
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  kbdBadge: {
-    paddingHorizontal: 7,
-    paddingVertical: 3,
-    borderRadius: 7,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexShrink: 0,
-  },
-  kbdText: {
-    fontSize: 10.5,
-    fontWeight: '800',
-    letterSpacing: 0.2,
-  },
-  searchFilterBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-  },
   segmentedBar: {
     flexDirection: 'row',
     padding: 4,
-    borderRadius: Radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 16,
+    borderWidth: 1,
+    gap: 4,
+  },
+  segmentedScrollRow: {
+    flexGrow: 1,
+    flexDirection: 'row',
     gap: 4,
   },
   segmentBtn: {
-    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 9,
+    gap: 5,
+    paddingVertical: 8.5,
+    paddingHorizontal: 11,
+    borderRadius: 12,
+    flexShrink: 0,
+  },
+  segmentBtnFluid: {
+    flex: 1,
     paddingHorizontal: 8,
-    borderRadius: Radius.pill,
   },
   segmentLabel: {
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '800',
   },
   feedStack: {
     gap: Spacing.two + 4,
+  },
+  quickTkbStrip: {
+    height: 40,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    paddingHorizontal: 10,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  quickTkbIcon: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  quickTkbText: {
+    flex: 1,
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  quickTkbPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: Radius.pill,
+    flexShrink: 0,
+  },
+  quickTkbPillText: {
+    fontSize: 11,
+    fontWeight: '800',
   },
   alertStrip: {
     flexDirection: 'row',
@@ -835,8 +973,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 12,
-    paddingVertical: 6.5,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
     borderRadius: Radius.pill,
     borderWidth: 1,
   },
@@ -879,6 +1017,73 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   savedVaultSub: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    marginTop: 1,
+  },
+  livePeriodCard: {
+    padding: 15,
+    gap: 6,
+  },
+  livePeriodHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  livePeriodBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 3.5,
+    borderRadius: Radius.pill,
+  },
+  livePeriodBadgeText: {
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  livePeriodLink: {
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  livePeriodTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+    marginTop: 2,
+  },
+  livePeriodSub: {
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  timetableShortcutsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  shortcutCard: {
+    flex: 1,
+    minWidth: 210,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 13,
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  shortcutIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  shortcutTitle: {
+    fontSize: 13.5,
+    fontWeight: '800',
+  },
+  shortcutSub: {
     fontSize: 11.5,
     fontWeight: '600',
     marginTop: 1,
@@ -928,8 +1133,5 @@ const styles = StyleSheet.create({
   },
   pressed: {
     opacity: 0.8,
-  },
-  pressedSoft: {
-    opacity: 0.88,
   },
 });

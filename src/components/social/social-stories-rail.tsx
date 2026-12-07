@@ -4,8 +4,8 @@ import { router } from 'expo-router';
 import { memo, useMemo } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { Radius, type ThemeColor } from '@/constants/theme';
-import { useBrandGradient, useTheme } from '@/hooks/use-theme';
+import { Radius, Shadow } from '@/constants/theme';
+import { useBrandGradient, useIsDark } from '@/hooks/use-theme';
 import { isValidIsoDate, parseIsoDate, todayIso } from '@/lib/date';
 import type { ClassHealthReport, LivePeriodStatus } from '@/lib/intelligence';
 import { useSaved } from '@/store/saved-store';
@@ -28,15 +28,14 @@ type SocialStoriesRailProps = {
   savedCount?: number;
 };
 
-type StoryTile = {
+type VisualStoryCard = {
   id: string;
-  label: string;
-  badge: string;
+  title: string;
+  metric: string;
+  pill?: string;
   icon: IoniconName;
-  ringColor: ThemeColor;
-  softColor: ThemeColor;
-  gradientColors?: [string, string];
-  highlight?: boolean;
+  gradient: [string, string];
+  ringAccent: string;
   route: string;
   params?: Record<string, string>;
 };
@@ -80,8 +79,9 @@ function computeNextExamDays(
 }
 
 /**
- * Instagram-style horizontal Stories / Highlights rail surfacing live class status,
- * active `LinearGradient` highlight rings, Saved Vault pill, and 1-tap hub shortcuts.
+ * Facebook / Instagram-style vertical visual Story cards (`96×126`) with vibrant
+ * soft dual-stop gradient backdrops, top floating avatar/icon ring, bold live
+ * metric, and crisp bottom title for instant 1-tap navigation.
  */
 export const SocialStoriesRail = memo(function SocialStoriesRail({
   livePeriod,
@@ -97,158 +97,141 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
   canClaimLoginReward,
   savedCount,
 }: SocialStoriesRailProps) {
-  const theme = useTheme();
   const brandGradient = useBrandGradient();
+  const isDark = useIsDark();
   const { count: storeSavedCount } = useSaved();
   const effectiveSavedCount = savedCount ?? storeSavedCount;
 
-  const stories = useMemo<StoryTile[]>(() => {
+  const stories = useMemo<VisualStoryCard[]>(() => {
     const nextExam = computeNextExamDays(announcements, tasks, doneTaskIds);
     const hasUrgentExam = nextExam.daysLeft !== null && nextExam.daysLeft <= 3;
-    const hasUpcomingExam = nextExam.daysLeft !== null && nextExam.daysLeft <= 10;
-    const examBadge =
+
+    const examMetric =
       nextExam.daysLeft === null
         ? 'Lịch thi'
         : nextExam.daysLeft === 0
           ? 'Hôm nay'
           : nextExam.daysLeft === 1
-            ? 'Mai thi'
-            : `${nextExam.daysLeft}N nữa`;
+            ? 'Ngày mai'
+            : `${nextExam.daysLeft} ngày`;
 
-    const periodBadge =
-      livePeriod.state === 'live'
-        ? 'LIVE'
+    const periodMetric =
+      livePeriod.state === 'live' && livePeriod.slot
+        ? `Tiết ${livePeriod.slot.period}`
         : livePeriod.slot
           ? `Tiết ${livePeriod.slot.period}`
-          : 'TKB';
+          : 'TKB lớp';
 
-    const periodLabel = livePeriod.slot?.subject || 'Tiết học';
+    const periodTitle = livePeriod.slot?.subject || 'Tiết học';
 
-    const missionBadge =
+    const missionMetric =
       claimableMissionCount > 0
         ? `${claimableMissionCount} quà`
         : canClaimLoginReward
-          ? 'Quà!'
+          ? 'Nhận quà'
           : `${coins} xu`;
 
-    const savedBadge =
+    const savedMetric =
       effectiveSavedCount > 0
-        ? `${effectiveSavedCount > 99 ? '99+' : effectiveSavedCount} mục`
+        ? `${effectiveSavedCount > 99 ? '99+' : effectiveSavedCount} đã lưu`
         : 'Kho lưu';
 
     return [
       {
         id: 'live-period',
-        label: periodLabel,
-        badge: periodBadge,
-        icon: livePeriod.state === 'live' ? 'radio' : 'time-outline',
-        ringColor:
+        title: periodTitle,
+        metric: periodMetric,
+        pill: livePeriod.state === 'live' ? 'LIVE' : undefined,
+        icon: livePeriod.state === 'live' ? 'radio' : 'time',
+        gradient:
           livePeriod.state === 'live'
-            ? 'success'
-            : livePeriod.state === 'next'
-              ? 'accent'
-              : 'textMuted',
-        softColor:
-          livePeriod.state === 'live'
-            ? 'successSoft'
-            : livePeriod.state === 'next'
-              ? 'accentSoft'
-              : 'backgroundElement',
-        gradientColors:
-          livePeriod.state === 'live'
-            ? [theme.success, theme.accent]
-            : livePeriod.state === 'next'
-              ? brandGradient
-              : undefined,
-        highlight: livePeriod.state === 'live',
+            ? isDark
+              ? ['#047857', '#1D4ED8']
+              : ['#059669', '#2563EB']
+            : brandGradient,
+        ringAccent: '#FFFFFF',
         route: '/schedule',
       },
       {
         id: 'exam-countdown',
-        label: 'Đếm ngược',
-        badge: examBadge,
-        icon: 'school-outline',
-        ringColor: hasUrgentExam ? 'danger' : 'warning',
-        softColor: hasUrgentExam ? 'dangerSoft' : 'warningSoft',
-        gradientColors: hasUrgentExam
-          ? [theme.danger, theme.warning]
-          : hasUpcomingExam
-            ? [theme.warning, theme.accent]
-            : undefined,
-        highlight: hasUrgentExam,
+        title: 'Kiểm tra',
+        metric: examMetric,
+        pill: hasUrgentExam ? 'Gấp' : undefined,
+        icon: 'school',
+        gradient: hasUrgentExam
+          ? isDark
+            ? ['#B91C1C', '#C2410C']
+            : ['#EF4444', '#F97316']
+          : isDark
+            ? ['#B45309', '#BE185D']
+            : ['#F59E0B', '#EC4899'],
+        ringAccent: '#FEF3C7',
         route: nextExam.route,
       },
       {
         id: 'drive-photos',
-        label: 'Ảnh Drive',
-        badge: 'Kho ảnh',
-        icon: 'images-outline',
-        ringColor: 'accent',
-        softColor: 'accentSoft',
-        gradientColors: brandGradient,
+        title: 'Ảnh lớp',
+        metric: 'Kho ảnh',
+        icon: 'images',
+        gradient: isDark ? ['#1D4ED8', '#6D28D9'] : ['#2563EB', '#7C3AED'],
+        ringAccent: '#DBEAFE',
         route: '/gallery',
       },
       {
         id: 'saved-vault',
-        label: 'Đã lưu',
-        badge: savedBadge,
-        icon: effectiveSavedCount > 0 ? 'bookmark' : 'bookmark-outline',
-        ringColor: 'purple',
-        softColor: 'purpleSoft',
-        gradientColors: effectiveSavedCount > 0 ? [theme.accent, theme.purple] : undefined,
-        highlight: effectiveSavedCount > 0,
+        title: 'Kho Đã Lưu',
+        metric: savedMetric,
+        pill: effectiveSavedCount > 0 ? 'Lưu' : undefined,
+        icon: 'bookmark',
+        gradient: isDark ? ['#5B21B6', '#BE185D'] : ['#7C3AED', '#EC4899'],
+        ringAccent: '#F3E8FF',
         route: '/saved',
       },
       {
+        id: 'ai-insights',
+        title: `Hạng ${health.grade}`,
+        metric: `${health.score}đ`,
+        icon: 'analytics',
+        gradient: isDark ? ['#0E7490', '#3730A3'] : ['#06B6D4', '#4F46E5'],
+        ringAccent: '#CFFAFE',
+        route: '/insights',
+      },
+      {
         id: 'missions-stickers',
-        label: 'Nhiệm vụ',
-        badge: missionBadge,
-        icon: 'sparkles-outline',
-        ringColor: claimableMissionCount > 0 || canClaimLoginReward ? 'warning' : 'purple',
-        softColor:
-          claimableMissionCount > 0 || canClaimLoginReward ? 'warningSoft' : 'purpleSoft',
-        gradientColors:
-          claimableMissionCount > 0 || canClaimLoginReward
-            ? [theme.warning, theme.purple]
-            : undefined,
-        highlight: claimableMissionCount > 0 || canClaimLoginReward,
+        title: 'Nhiệm vụ',
+        metric: missionMetric,
+        pill: claimableMissionCount > 0 || canClaimLoginReward ? 'Quà!' : undefined,
+        icon: 'sparkles',
+        gradient: isDark ? ['#9333EA', '#C2410C'] : ['#A855F7', '#F97316'],
+        ringAccent: '#FEF3C7',
         route: '/creative',
         params: { tab: 'missions' },
       },
       {
         id: 'study-stamps',
-        label: 'Phát biểu',
-        badge: weeklySpeeches > 0 ? `${weeklySpeeches} ✦` : '+0,25đ',
-        icon: 'book-outline',
-        ringColor: 'success',
-        softColor: 'successSoft',
+        title: 'Phát biểu',
+        metric: weeklySpeeches > 0 ? `${weeklySpeeches} lượt` : '+0,25đ',
+        icon: 'book',
+        gradient: isDark ? ['#047857', '#0284C7'] : ['#10B981', '#0EA5E9'],
+        ringAccent: '#D1FAE5',
         route: '/study',
       },
       {
         id: 'attendance',
-        label: 'Điểm danh',
-        badge: attendanceBadge,
-        icon: 'checkbox-outline',
-        ringColor: 'accent',
-        softColor: 'accentSoft',
+        title: 'Điểm danh',
+        metric: attendanceBadge,
+        icon: 'checkbox',
+        gradient: isDark ? ['#0F766E', '#1D4ED8'] : ['#14B8A6', '#2563EB'],
+        ringAccent: '#CCFBF1',
         route: '/attendance',
       },
       {
-        id: 'ai-insights',
-        label: 'Trợ lý AI',
-        badge: `Hạng ${health.grade}`,
-        icon: 'analytics-outline',
-        ringColor: 'purple',
-        softColor: 'purpleSoft',
-        route: '/insights',
-      },
-      {
         id: 'seating',
-        label: 'Sơ đồ lớp',
-        badge: seatBadge,
-        icon: 'grid-outline',
-        ringColor: 'accent',
-        softColor: 'accentSoft',
+        title: 'Sơ đồ lớp',
+        metric: seatBadge,
+        icon: 'grid',
+        gradient: isDark ? ['#3730A3', '#0369A1'] : ['#4F46E5', '#0284C7'],
+        ringAccent: '#E0E7FF',
         route: '/seating',
       },
     ];
@@ -260,17 +243,14 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
     weeklySpeeches,
     attendanceBadge,
     health.grade,
+    health.score,
     seatBadge,
     coins,
     claimableMissionCount,
     canClaimLoginReward,
     effectiveSavedCount,
-    theme.success,
-    theme.accent,
-    theme.danger,
-    theme.warning,
-    theme.purple,
     brandGradient,
+    isDark,
   ]);
 
   return (
@@ -278,150 +258,147 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
       horizontal
       showsHorizontalScrollIndicator={false}
       contentContainerStyle={styles.rail}>
-      {stories.map((story) => {
-        const ringHex = theme[story.ringColor];
-        const softHex = theme[story.softColor];
-        return (
-          <Pressable
-            key={story.id}
-            onPress={() =>
-              story.params
-                ? router.push({ pathname: story.route, params: story.params } as never)
-                : router.push(story.route as never)
-            }
-            accessibilityRole="button"
-            accessibilityLabel={`${story.label}, ${story.badge}`}
-            style={({ pressed }) => [styles.item, pressed && styles.pressed]}>
-            <View style={styles.ringWrap}>
-              {story.gradientColors ? (
-                <LinearGradient
-                  colors={story.gradientColors}
-                  start={{ x: 0, y: 0 }}
-                  end={{ x: 1, y: 1 }}
-                  style={styles.ringGradient}>
-                  <View style={[styles.ringGap, { backgroundColor: theme.background }]}>
-                    <View style={[styles.ringInner, { backgroundColor: softHex }]}>
-                      <Ionicons name={story.icon} size={22} color={ringHex} />
-                    </View>
-                  </View>
-                </LinearGradient>
-              ) : (
-                <View
-                  style={[
-                    styles.ringOuter,
-                    {
-                      borderColor: theme.border,
-                      backgroundColor: theme.background,
-                    },
-                  ]}>
-                  <View style={[styles.ringInner, { backgroundColor: softHex }]}>
-                    <Ionicons name={story.icon} size={21} color={ringHex} />
-                  </View>
-                </View>
-              )}
-              <View
-                style={[
-                  styles.microBadge,
-                  {
-                    backgroundColor: story.highlight ? ringHex : theme.card,
-                    borderColor: story.highlight ? theme.background : theme.border,
-                  },
-                ]}>
-                <Text
-                  style={[
-                    styles.microBadgeText,
-                    { color: story.highlight ? theme.accentOnFill : theme.text },
-                  ]}
-                  numberOfLines={1}>
-                  {story.badge}
-                </Text>
+      {stories.map((story) => (
+        <Pressable
+          key={story.id}
+          onPress={() =>
+            story.params
+              ? router.push({ pathname: story.route, params: story.params } as never)
+              : router.push(story.route as never)
+          }
+          accessibilityRole="button"
+          accessibilityLabel={`${story.title}, ${story.metric}`}
+          style={({ pressed }) => [
+            styles.storyCard,
+            Shadow.card,
+            pressed && styles.pressed,
+          ]}>
+          <LinearGradient
+            colors={story.gradient}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 1 }}
+            style={StyleSheet.absoluteFill}
+          />
+
+          {/* Soft translucent depth accents */}
+          <View pointerEvents="none" style={styles.orbTopRight} />
+          <LinearGradient
+            pointerEvents="none"
+            colors={['rgba(15, 23, 42, 0)', 'rgba(15, 23, 42, 0.36)']}
+            start={{ x: 0.5, y: 0.25 }}
+            end={{ x: 0.5, y: 1 }}
+            style={StyleSheet.absoluteFill}
+          />
+
+          {/* Top Floating Ring & Optional Status Pill */}
+          <View style={styles.topRow}>
+            <View style={[styles.avatarRing, { borderColor: story.ringAccent }]}>
+              <View style={styles.avatarInner}>
+                <Ionicons name={story.icon} size={15} color="#FFFFFF" />
               </View>
             </View>
-            <Text
-              style={[
-                styles.label,
-                { color: story.highlight ? theme.text : theme.textSecondary },
-              ]}
-              numberOfLines={1}>
-              {story.label}
+            {story.pill ? (
+              <View style={styles.livePill}>
+                <Text style={styles.livePillText} numberOfLines={1}>
+                  {story.pill}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          {/* Bottom Bold Metric + Crisp Title */}
+          <View style={styles.bottomBlock}>
+            <Text style={styles.metricText} numberOfLines={1} adjustsFontSizeToFit>
+              {story.metric}
             </Text>
-          </Pressable>
-        );
-      })}
+            <Text style={styles.titleText} numberOfLines={1}>
+              {story.title}
+            </Text>
+          </View>
+        </Pressable>
+      ))}
     </ScrollView>
   );
 });
 
 const styles = StyleSheet.create({
   rail: {
-    gap: 11,
-    paddingHorizontal: 2,
+    gap: 10,
+    paddingHorizontal: 1,
     paddingVertical: 2,
   },
-  item: {
-    width: 70,
-    alignItems: 'center',
-    gap: 5,
-  },
-  ringWrap: {
+  storyCard: {
+    width: 96,
+    height: 126,
+    borderRadius: 18,
+    overflow: 'hidden',
+    padding: 9,
+    justifyContent: 'space-between',
     position: 'relative',
-    alignItems: 'center',
-    paddingBottom: 6,
   },
-  ringGradient: {
-    width: 62,
-    height: 62,
-    borderRadius: 31,
-    padding: 2.5,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  ringGap: {
-    width: '100%',
-    height: '100%',
-    borderRadius: 29,
-    padding: 2.5,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  ringOuter: {
-    width: 62,
-    height: 62,
-    borderRadius: 31,
-    borderWidth: 1.5,
-    padding: 3.5,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  ringInner: {
-    width: '100%',
-    height: '100%',
-    borderRadius: 26,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  microBadge: {
+  orbTopRight: {
     position: 'absolute',
-    bottom: 0,
-    paddingHorizontal: 6.5,
-    paddingVertical: 1.5,
+    top: -18,
+    right: -18,
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+  },
+  topRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 4,
+  },
+  avatarRing: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 2,
+    padding: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  avatarInner: {
+    width: '100%',
+    height: '100%',
+    borderRadius: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  livePill: {
+    backgroundColor: 'rgba(15, 23, 42, 0.42)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
     borderRadius: Radius.pill,
-    borderWidth: 1,
-    maxWidth: 68,
   },
-  microBadgeText: {
-    fontSize: 9.5,
-    fontWeight: '800',
-    letterSpacing: -0.15,
+  livePillText: {
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 0.3,
   },
-  label: {
+  bottomBlock: {
+    gap: 2,
+  },
+  metricText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '900',
+    letterSpacing: -0.4,
+    lineHeight: 20,
+    fontVariant: ['tabular-nums'],
+  },
+  titleText: {
+    color: 'rgba(255, 255, 255, 0.92)',
     fontSize: 11,
     fontWeight: '700',
-    textAlign: 'center',
     letterSpacing: -0.1,
   },
   pressed: {
-    opacity: 0.78,
-    transform: [{ scale: 0.96 }],
+    opacity: 0.86,
+    transform: [{ scale: 0.965 }],
   },
 });

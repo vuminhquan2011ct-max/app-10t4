@@ -230,6 +230,16 @@ function authorRoleBadgeLabel(ann: Announcement): string {
   return 'Thông báo';
 }
 
+function isVerifiedAnnouncementAuthor(ann: Announcement): boolean {
+  return Boolean(
+    ann.authorRole === 'teacher' ||
+      ann.authorRole === 'subject_teacher' ||
+      ann.authorRole === 'editor' ||
+      ann.authorRole === 'officer' ||
+      ann.authorPosition?.trim(),
+  );
+}
+
 function buildLightboxItemFromAttachment(
   photo: DriveAttachment,
   ann: Announcement,
@@ -262,9 +272,11 @@ function buildLightboxItemFromAttachment(
 }
 
 /**
- * Clean, airy Threads / modern Facebook post card for the unified Home stream
- * supporting class announcements (with inline lightbox photo previews), kudos
- * shoutouts, approved entries, and live polls — each with 1-tap Bookmark & Share.
+ * Flagship modern Social Network post card (Facebook / X / Bluesky-grade) for the
+ * unified Home stream: 42px avatar, bold name + verified badge for GVCN/Ban cán sự,
+ * spacious copy, rounded media previews opening Lightbox, reaction summary row,
+ * and a clean full-width hairline-separated 4-column Social Action Bar.
+ * Strictly sibling Pressables everywhere (zero nested Pressables).
  */
 export const SocialFeedPost = memo(function SocialFeedPost({
   item,
@@ -302,6 +314,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
     const ann = item.data;
     const tagMeta = ANNOUNCEMENT_TAGS[ann.tag] ?? ANNOUNCEMENT_TAGS.reminder;
     const roleLabel = authorRoleBadgeLabel(ann);
+    const verified = isVerifiedAnnouncementAuthor(ann);
     const ackList = ann.acknowledgedBy ?? [];
     const isAcked = Boolean(voterKey && ackList.includes(voterKey));
     const replyCount = ann.replies?.length ?? 0;
@@ -358,18 +371,27 @@ export const SocialFeedPost = memo(function SocialFeedPost({
           onPress={() => router.push('/announcements' as never)}
           style={({ pressed }) => [styles.postInner, pressed && styles.pressedSoft]}>
           <View style={styles.headerRow}>
-            <Avatar name={ann.author || 'GVCN'} size={40} />
+            <Avatar name={ann.author || 'GVCN'} size={42} />
             <View style={styles.headerMeta}>
               <View style={styles.nameLine}>
                 <Text style={[styles.authorName, { color: theme.text }]} numberOfLines={1}>
                   {ann.author || 'Giáo viên chủ nhiệm'}
                 </Text>
+                {verified ? (
+                  <Ionicons name="checkmark-circle" size={15} color={theme.accent} />
+                ) : null}
                 <View style={[styles.rolePill, { backgroundColor: theme.accentSoft }]}>
-                  <Text style={[styles.rolePillText, { color: theme.accentText }]} numberOfLines={1}>
+                  <Text
+                    style={[styles.rolePillText, { color: theme.accentText }]}
+                    numberOfLines={1}>
                     {roleLabel}
                   </Text>
                 </View>
-                {ann.pinned ? <Ionicons name="pin" size={13} color={theme.accent} /> : null}
+                {ann.pinned ? (
+                  <View style={[styles.pinBadge, { backgroundColor: theme.accentSoft }]}>
+                    <Ionicons name="pin" size={11} color={theme.accent} />
+                  </View>
+                ) : null}
               </View>
               <View style={styles.subLine}>
                 <Text style={[styles.timeText, { color: theme.textMuted }]}>
@@ -404,7 +426,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
           </View>
         </Pressable>
 
-        {/* Inline Crisp Photo Preview Thumbnails -> opens SocialPhotoLightbox */}
+        {/* Edge-to-Edge Rounded Media Preview Thumbnails -> opens SocialPhotoLightbox */}
         {visiblePhotos.length > 0 ? (
           <View style={styles.photoGrid}>
             {visiblePhotos.map((photo, idx) => {
@@ -475,84 +497,127 @@ export const SocialFeedPost = memo(function SocialFeedPost({
           </View>
         ) : null}
 
-        <View style={[styles.footerRow, { borderTopColor: theme.border }]}>
+        {/* Reaction Summary + 1-Tap Read-Receipt Strip */}
+        <View style={styles.summaryRow}>
+          <View style={styles.summaryLeft}>
+            {ann.likes > 0 ? (
+              <View style={styles.reactionCountWrap}>
+                <View style={[styles.reactionDot, { backgroundColor: theme.danger }]}>
+                  <Ionicons name="heart" size={10} color="#FFFFFF" />
+                </View>
+                <Text style={[styles.summaryText, { color: theme.textSecondary }]}>
+                  {`${ann.likes} lượt thích`}
+                </Text>
+              </View>
+            ) : null}
+            {replyCount > 0 ? (
+              <Text style={[styles.summaryText, { color: theme.textMuted }]}>
+                {`${replyCount} bình luận`}
+              </Text>
+            ) : null}
+          </View>
+
+          <Pressable
+            onPress={() => onAcknowledgeAnnouncement(ann.id)}
+            hitSlop={4}
+            accessibilityRole="button"
+            accessibilityLabel="Xác nhận đã xem thông báo"
+            style={({ pressed }) => [
+              styles.ackChip,
+              {
+                backgroundColor: isAcked ? theme.accentSoft : theme.backgroundElement,
+                borderColor: isAcked ? theme.accent : theme.border,
+              },
+              pressed && styles.pressed,
+            ]}>
+            <Ionicons
+              name={isAcked ? 'checkmark-done' : 'checkmark-done-outline'}
+              size={13}
+              color={isAcked ? theme.accent : theme.textMuted}
+            />
+            <Text
+              style={[
+                styles.ackChipText,
+                { color: isAcked ? theme.accentText : theme.textSecondary },
+              ]}
+              numberOfLines={1}>
+              {ackList.length > 0 ? `Đã xem (${ackList.length})` : 'Xác nhận đã xem'}
+            </Text>
+          </Pressable>
+        </View>
+
+        {/* Full-Width 4-Column Social Action Bar */}
+        <View style={[styles.actionBar, { borderTopColor: theme.border }]}>
           <Pressable
             onPress={() => onLikeAnnouncement(ann.id)}
             accessibilityRole="button"
             accessibilityLabel="Thích thông báo"
-            style={({ pressed }) => [styles.footerAction, pressed && styles.pressed]}>
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
             <Ionicons
               name={ann.likes > 0 ? 'heart' : 'heart-outline'}
-              size={16}
-              color={ann.likes > 0 ? theme.danger : theme.textMuted}
+              size={17}
+              color={ann.likes > 0 ? theme.danger : theme.textSecondary}
             />
-            <Text style={[styles.footerText, { color: theme.textSecondary }]} numberOfLines={1}>
-              {ann.likes > 0 ? String(ann.likes) : 'Thích'}
+            <Text
+              style={[
+                styles.actionText,
+                { color: ann.likes > 0 ? theme.danger : theme.textSecondary },
+              ]}
+              numberOfLines={1}>
+              Thích
             </Text>
           </Pressable>
 
           <Pressable
             onPress={() => router.push('/announcements' as never)}
             accessibilityRole="button"
-            accessibilityLabel="Phản hồi thông báo"
-            style={({ pressed }) => [styles.footerAction, pressed && styles.pressed]}>
-            <Ionicons name="chatbubble-outline" size={15} color={theme.textMuted} />
-            <Text style={[styles.footerText, { color: theme.textSecondary }]} numberOfLines={1}>
-              {replyCount > 0 ? String(replyCount) : 'Phản hồi'}
+            accessibilityLabel="Bình luận thông báo"
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
+            <Ionicons name="chatbubble-outline" size={16} color={theme.textSecondary} />
+            <Text style={[styles.actionText, { color: theme.textSecondary }]} numberOfLines={1}>
+              Bình luận
             </Text>
           </Pressable>
 
           <Pressable
-            onPress={() => onAcknowledgeAnnouncement(ann.id)}
+            onPress={handleToggleSaveAnn}
             accessibilityRole="button"
-            accessibilityLabel="Xác nhận đã xem"
-            style={({ pressed }) => [styles.footerAction, pressed && styles.pressed]}>
+            accessibilityLabel={saved ? 'Bỏ lưu thông báo' : 'Lưu thông báo'}
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
             <Ionicons
-              name={isAcked ? 'checkmark-done' : 'checkmark-done-outline'}
+              name={saved ? 'bookmark' : 'bookmark-outline'}
               size={16}
-              color={isAcked ? theme.accent : theme.textMuted}
+              color={saved ? theme.accent : theme.textSecondary}
             />
             <Text
-              style={[
-                styles.footerText,
-                { color: isAcked ? theme.accentText : theme.textSecondary },
-              ]}
+              style={[styles.actionText, { color: saved ? theme.accentText : theme.textSecondary }]}
               numberOfLines={1}>
-              {ackList.length > 0 ? `Đã xem (${ackList.length})` : 'Đã xem'}
+              {saved ? 'Đã lưu' : 'Lưu'}
             </Text>
           </Pressable>
 
-          <View style={styles.footerRight}>
-            <Pressable
-              onPress={() => void handleShareText(sharePayload, ann.title)}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="Sao chép hoặc chia sẻ thông báo"
-              style={({ pressed }) => [
-                styles.footerIconBtn,
-                { backgroundColor: theme.backgroundElement },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons name="share-social-outline" size={15} color={theme.textSecondary} />
-            </Pressable>
-
-            <Pressable
-              onPress={handleToggleSaveAnn}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel={saved ? 'Bỏ lưu thông báo' : 'Lưu thông báo'}
-              style={({ pressed }) => [
-                styles.footerIconBtn,
-                { backgroundColor: saved ? theme.accentSoft : theme.backgroundElement },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons
-                name={saved ? 'bookmark' : 'bookmark-outline'}
-                size={15}
-                color={saved ? theme.accent : theme.textSecondary}
-              />
-            </Pressable>
-          </View>
+          <Pressable
+            onPress={() => void handleShareText(sharePayload, ann.title)}
+            accessibilityRole="button"
+            accessibilityLabel="Chia sẻ thông báo"
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
+            <Ionicons name="share-social-outline" size={16} color={theme.textSecondary} />
+            <Text style={[styles.actionText, { color: theme.textSecondary }]} numberOfLines={1}>
+              Chia sẻ
+            </Text>
+          </Pressable>
         </View>
       </Card>
     );
@@ -589,13 +654,13 @@ export const SocialFeedPost = memo(function SocialFeedPost({
     return (
       <Card style={styles.postCard}>
         <View style={styles.headerRow}>
-          <Avatar name={senderName} size={38} />
+          <Avatar name={senderName} size={42} />
           <View style={styles.headerMeta}>
             <View style={styles.nameLine}>
               <Text style={[styles.authorName, { color: theme.text }]} numberOfLines={1}>
                 {senderName}
               </Text>
-              <Ionicons name="arrow-forward" size={12} color={theme.textMuted} />
+              <Ionicons name="arrow-forward" size={13} color={theme.textMuted} />
               <Pressable
                 disabled={!canOpenRecipient}
                 style={styles.nameFlex}
@@ -642,60 +707,90 @@ export const SocialFeedPost = memo(function SocialFeedPost({
           </Text>
         </Pressable>
 
-        <View style={[styles.footerRow, { borderTopColor: theme.border }]}>
+        {k.claps > 0 ? (
+          <View style={styles.summaryRow}>
+            <View style={styles.reactionCountWrap}>
+              <View style={[styles.reactionDot, { backgroundColor: theme.danger }]}>
+                <Ionicons name="heart" size={10} color="#FFFFFF" />
+              </View>
+              <Text style={[styles.summaryText, { color: theme.textSecondary }]}>
+                {`${k.claps} lượt vỗ tay`}
+              </Text>
+            </View>
+          </View>
+        ) : null}
+
+        <View style={[styles.actionBar, { borderTopColor: theme.border }]}>
           <Pressable
             onPress={() => onClapKudos(k.id)}
             accessibilityRole="button"
-            accessibilityLabel="Vỗ tay khen ngợi"
-            style={({ pressed }) => [styles.footerAction, pressed && styles.pressed]}>
+            accessibilityLabel="Thích và vỗ tay khen ngợi"
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
             <Ionicons
               name={k.claps > 0 ? 'heart' : 'heart-outline'}
-              size={16}
-              color={k.claps > 0 ? theme.danger : theme.textMuted}
+              size={17}
+              color={k.claps > 0 ? theme.danger : theme.textSecondary}
             />
-            <Text style={[styles.footerText, { color: theme.textSecondary }]}>
-              {k.claps > 0 ? `${k.claps} vỗ tay` : 'Vỗ tay'}
+            <Text
+              style={[
+                styles.actionText,
+                { color: k.claps > 0 ? theme.danger : theme.textSecondary },
+              ]}
+              numberOfLines={1}>
+              Thích
             </Text>
           </Pressable>
 
           <Pressable
             onPress={() => router.push('/kudos' as never)}
-            style={({ pressed }) => [styles.footerAction, pressed && styles.pressed]}>
-            <Ionicons name="sparkles-outline" size={15} color={theme.textMuted} />
-            <Text style={[styles.footerText, { color: theme.textSecondary }]}>Gửi lời khen</Text>
+            accessibilityRole="button"
+            accessibilityLabel="Mở góc Kudos"
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
+            <Ionicons name="sparkles-outline" size={16} color={theme.textSecondary} />
+            <Text style={[styles.actionText, { color: theme.textSecondary }]} numberOfLines={1}>
+              Mở
+            </Text>
           </Pressable>
 
-          <View style={styles.footerRight}>
-            <Pressable
-              onPress={() => void handleShareText(sharePayload, `Kudos gửi ${recipientName}`)}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="Sao chép hoặc chia sẻ lời khen Kudos"
-              style={({ pressed }) => [
-                styles.footerIconBtn,
-                { backgroundColor: theme.backgroundElement },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons name="share-social-outline" size={15} color={theme.textSecondary} />
-            </Pressable>
+          <Pressable
+            onPress={handleToggleSaveKudos}
+            accessibilityRole="button"
+            accessibilityLabel={saved ? 'Bỏ lưu lời khen Kudos' : 'Lưu lời khen Kudos'}
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
+            <Ionicons
+              name={saved ? 'bookmark' : 'bookmark-outline'}
+              size={16}
+              color={saved ? theme.accent : theme.textSecondary}
+            />
+            <Text
+              style={[styles.actionText, { color: saved ? theme.accentText : theme.textSecondary }]}
+              numberOfLines={1}>
+              {saved ? 'Đã lưu' : 'Lưu'}
+            </Text>
+          </Pressable>
 
-            <Pressable
-              onPress={handleToggleSaveKudos}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel={saved ? 'Bỏ lưu lời khen Kudos' : 'Lưu lời khen Kudos'}
-              style={({ pressed }) => [
-                styles.footerIconBtn,
-                { backgroundColor: saved ? theme.accentSoft : theme.backgroundElement },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons
-                name={saved ? 'bookmark' : 'bookmark-outline'}
-                size={15}
-                color={saved ? theme.accent : theme.textSecondary}
-              />
-            </Pressable>
-          </View>
+          <Pressable
+            onPress={() => void handleShareText(sharePayload, `Kudos gửi ${recipientName}`)}
+            accessibilityRole="button"
+            accessibilityLabel="Chia sẻ lời khen Kudos"
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
+            <Ionicons name="share-social-outline" size={16} color={theme.textSecondary} />
+            <Text style={[styles.actionText, { color: theme.textSecondary }]} numberOfLines={1}>
+              Chia sẻ
+            </Text>
+          </Pressable>
         </View>
       </Card>
     );
@@ -734,12 +829,13 @@ export const SocialFeedPost = memo(function SocialFeedPost({
     return (
       <Card style={styles.postCard}>
         <View style={styles.headerRow}>
-          <Avatar name={poll.author || '10T4'} size={38} />
+          <Avatar name={poll.author || '10T4'} size={42} />
           <View style={styles.headerMeta}>
             <View style={styles.nameLine}>
               <Text style={[styles.authorName, { color: theme.text }]} numberOfLines={1}>
                 {poll.author || 'Lớp 10T4'}
               </Text>
+              <Ionicons name="checkmark-circle" size={15} color={theme.accent} />
               <View style={[styles.rolePill, { backgroundColor: theme.purpleSoft }]}>
                 <Text style={[styles.rolePillText, { color: theme.purple }]}>
                   {poll.closed ? 'Đã kết thúc' : 'Bình chọn'}
@@ -787,7 +883,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
                 <View style={styles.pollOptionContent}>
                   <Ionicons
                     name={selected ? 'checkmark-circle' : 'ellipse-outline'}
-                    size={16}
+                    size={17}
                     color={selected ? theme.accent : theme.textMuted}
                   />
                   <Text style={[styles.pollOptionLabel, { color: theme.text }]} numberOfLines={1}>
@@ -806,45 +902,77 @@ export const SocialFeedPost = memo(function SocialFeedPost({
           })}
         </View>
 
-        <View style={[styles.footerRow, { borderTopColor: theme.border }]}>
+        <View style={[styles.actionBar, { borderTopColor: theme.border }]}>
           <Pressable
             onPress={() => router.push('/polls' as never)}
-            style={({ pressed }) => [styles.footerAction, pressed && styles.pressed]}>
-            <Ionicons name="bar-chart-outline" size={15} color={theme.accentText} />
-            <Text style={[styles.footerText, { color: theme.accentText }]}>Mở trang bình chọn</Text>
+            accessibilityRole="button"
+            accessibilityLabel="Bình chọn"
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
+            <Ionicons
+              name={myVote ? 'checkmark-circle' : 'checkmark-circle-outline'}
+              size={17}
+              color={myVote ? theme.accent : theme.textSecondary}
+            />
+            <Text
+              style={[
+                styles.actionText,
+                { color: myVote ? theme.accentText : theme.textSecondary },
+              ]}
+              numberOfLines={1}>
+              {myVote ? 'Đã chọn' : 'Bình chọn'}
+            </Text>
           </Pressable>
 
-          <View style={styles.footerRight}>
-            <Pressable
-              onPress={() => void handleShareText(sharePayload, poll.question)}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="Sao chép hoặc chia sẻ bình chọn"
-              style={({ pressed }) => [
-                styles.footerIconBtn,
-                { backgroundColor: theme.backgroundElement },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons name="share-social-outline" size={15} color={theme.textSecondary} />
-            </Pressable>
+          <Pressable
+            onPress={() => router.push('/polls' as never)}
+            accessibilityRole="button"
+            accessibilityLabel="Mở trang bình chọn"
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
+            <Ionicons name="bar-chart-outline" size={16} color={theme.textSecondary} />
+            <Text style={[styles.actionText, { color: theme.textSecondary }]} numberOfLines={1}>
+              Mở
+            </Text>
+          </Pressable>
 
-            <Pressable
-              onPress={handleToggleSavePoll}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel={saved ? 'Bỏ lưu bình chọn' : 'Lưu bình chọn'}
-              style={({ pressed }) => [
-                styles.footerIconBtn,
-                { backgroundColor: saved ? theme.accentSoft : theme.backgroundElement },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons
-                name={saved ? 'bookmark' : 'bookmark-outline'}
-                size={15}
-                color={saved ? theme.accent : theme.textSecondary}
-              />
-            </Pressable>
-          </View>
+          <Pressable
+            onPress={handleToggleSavePoll}
+            accessibilityRole="button"
+            accessibilityLabel={saved ? 'Bỏ lưu bình chọn' : 'Lưu bình chọn'}
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
+            <Ionicons
+              name={saved ? 'bookmark' : 'bookmark-outline'}
+              size={16}
+              color={saved ? theme.accent : theme.textSecondary}
+            />
+            <Text
+              style={[styles.actionText, { color: saved ? theme.accentText : theme.textSecondary }]}
+              numberOfLines={1}>
+              {saved ? 'Đã lưu' : 'Lưu'}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => void handleShareText(sharePayload, poll.question)}
+            accessibilityRole="button"
+            accessibilityLabel="Chia sẻ bình chọn"
+            style={({ pressed }) => [
+              styles.actionCol,
+              pressed && { backgroundColor: theme.backgroundElement },
+            ]}>
+            <Ionicons name="share-social-outline" size={16} color={theme.textSecondary} />
+            <Text style={[styles.actionText, { color: theme.textSecondary }]} numberOfLines={1}>
+              Chia sẻ
+            </Text>
+          </Pressable>
         </View>
       </Card>
     );
@@ -854,6 +982,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
   const entry = item.data;
   const student = getStudent(entry.studentId);
   const studentName = student?.name ?? studentNameById[entry.studentId] ?? 'Thành viên lớp';
+  const isOfficerStudent = Boolean(student?.position?.trim() || (student?.positions?.length ?? 0) > 0);
   const kindMeta = ENTRY_KINDS[entry.kind] ?? ENTRY_KINDS.achievement;
   const isNegative = entry.points < 0;
   const canOpenStudent = Boolean(canViewAll || entry.studentId === currentStudentId);
@@ -899,13 +1028,19 @@ export const SocialFeedPost = memo(function SocialFeedPost({
           onPress={openStudentProfile}
           accessibilityRole={canOpenStudent ? 'button' : undefined}
           accessibilityLabel={canOpenStudent ? `Mở hồ sơ ${studentName}` : undefined}
-          style={({ pressed }) => [styles.entryAuthorBtn, pressed && canOpenStudent && styles.pressedSoft]}>
-          <Avatar name={studentName} size={38} />
+          style={({ pressed }) => [
+            styles.entryAuthorBtn,
+            pressed && canOpenStudent && styles.pressedSoft,
+          ]}>
+          <Avatar name={studentName} size={42} />
           <View style={styles.headerMeta}>
             <View style={styles.nameLine}>
               <Text style={[styles.authorName, { color: theme.text }]} numberOfLines={1}>
                 {studentName}
               </Text>
+              {isOfficerStudent ? (
+                <Ionicons name="checkmark-circle" size={14} color={theme.accent} />
+              ) : null}
             </View>
             <View style={styles.subLine}>
               <Text style={[styles.timeText, { color: theme.textMuted }]}>
@@ -923,7 +1058,9 @@ export const SocialFeedPost = memo(function SocialFeedPost({
               {entry.subject ? (
                 <>
                   <Text style={[styles.dotSep, { color: theme.textMuted }]}>·</Text>
-                  <Text style={[styles.timeText, { color: theme.textSecondary }]} numberOfLines={1}>
+                  <Text
+                    style={[styles.timeText, { color: theme.textSecondary }]}
+                    numberOfLines={1}>
                     {entry.subject}
                   </Text>
                 </>
@@ -965,54 +1102,72 @@ export const SocialFeedPost = memo(function SocialFeedPost({
         ) : null}
       </Pressable>
 
-      <View style={[styles.footerRow, { borderTopColor: theme.border }]}>
+      <View style={[styles.actionBar, { borderTopColor: theme.border }]}>
         <Pressable
           onPress={() => router.push('/feed' as never)}
-          style={({ pressed }) => [styles.footerAction, pressed && styles.pressed]}>
-          <Ionicons name="newspaper-outline" size={15} color={theme.textMuted} />
-          <Text style={[styles.footerText, { color: theme.textSecondary }]}>Xem nhật ký</Text>
+          accessibilityRole="button"
+          accessibilityLabel="Mở nhật ký thi đua"
+          style={({ pressed }) => [
+            styles.actionCol,
+            pressed && { backgroundColor: theme.backgroundElement },
+          ]}>
+          <Ionicons name="newspaper-outline" size={16} color={theme.textSecondary} />
+          <Text style={[styles.actionText, { color: theme.textSecondary }]} numberOfLines={1}>
+            Mở
+          </Text>
         </Pressable>
 
-        {canOpenStudent ? (
-          <Pressable
-            onPress={openStudentProfile}
-            style={({ pressed }) => [styles.footerAction, pressed && styles.pressed]}>
-            <Ionicons name="person-outline" size={15} color={theme.textMuted} />
-            <Text style={[styles.footerText, { color: theme.textSecondary }]}>Hồ sơ</Text>
-          </Pressable>
-        ) : null}
+        <Pressable
+          onPress={canOpenStudent ? openStudentProfile : () => router.push('/feed' as never)}
+          accessibilityRole="button"
+          accessibilityLabel={canOpenStudent ? `Mở hồ sơ ${studentName}` : 'Xem nhật ký lớp'}
+          style={({ pressed }) => [
+            styles.actionCol,
+            pressed && { backgroundColor: theme.backgroundElement },
+          ]}>
+          <Ionicons
+            name={canOpenStudent ? 'person-outline' : 'trophy-outline'}
+            size={16}
+            color={theme.textSecondary}
+          />
+          <Text style={[styles.actionText, { color: theme.textSecondary }]} numberOfLines={1}>
+            {canOpenStudent ? 'Hồ sơ' : 'Nhật ký'}
+          </Text>
+        </Pressable>
 
-        <View style={styles.footerRight}>
-          <Pressable
-            onPress={() => void handleShareText(sharePayload, entry.title)}
-            hitSlop={6}
-            accessibilityRole="button"
-            accessibilityLabel="Sao chép hoặc chia sẻ mục điểm"
-            style={({ pressed }) => [
-              styles.footerIconBtn,
-              { backgroundColor: theme.backgroundElement },
-              pressed && styles.pressed,
-            ]}>
-            <Ionicons name="share-social-outline" size={15} color={theme.textSecondary} />
-          </Pressable>
+        <Pressable
+          onPress={handleToggleSaveEntry}
+          accessibilityRole="button"
+          accessibilityLabel={saved ? 'Bỏ lưu mục điểm' : 'Lưu mục điểm'}
+          style={({ pressed }) => [
+            styles.actionCol,
+            pressed && { backgroundColor: theme.backgroundElement },
+          ]}>
+          <Ionicons
+            name={saved ? 'bookmark' : 'bookmark-outline'}
+            size={16}
+            color={saved ? theme.accent : theme.textSecondary}
+          />
+          <Text
+            style={[styles.actionText, { color: saved ? theme.accentText : theme.textSecondary }]}
+            numberOfLines={1}>
+            {saved ? 'Đã lưu' : 'Lưu'}
+          </Text>
+        </Pressable>
 
-          <Pressable
-            onPress={handleToggleSaveEntry}
-            hitSlop={6}
-            accessibilityRole="button"
-            accessibilityLabel={saved ? 'Bỏ lưu mục điểm' : 'Lưu mục điểm'}
-            style={({ pressed }) => [
-              styles.footerIconBtn,
-              { backgroundColor: saved ? theme.accentSoft : theme.backgroundElement },
-              pressed && styles.pressed,
-            ]}>
-            <Ionicons
-              name={saved ? 'bookmark' : 'bookmark-outline'}
-              size={15}
-              color={saved ? theme.accent : theme.textSecondary}
-            />
-          </Pressable>
-        </View>
+        <Pressable
+          onPress={() => void handleShareText(sharePayload, entry.title)}
+          accessibilityRole="button"
+          accessibilityLabel="Chia sẻ mục điểm"
+          style={({ pressed }) => [
+            styles.actionCol,
+            pressed && { backgroundColor: theme.backgroundElement },
+          ]}>
+          <Ionicons name="share-social-outline" size={16} color={theme.textSecondary} />
+          <Text style={[styles.actionText, { color: theme.textSecondary }]} numberOfLines={1}>
+            Chia sẻ
+          </Text>
+        </Pressable>
       </View>
     </Card>
   );
@@ -1020,34 +1175,33 @@ export const SocialFeedPost = memo(function SocialFeedPost({
 
 const styles = StyleSheet.create({
   postCard: {
-    paddingVertical: 14,
-    paddingHorizontal: 15,
-    gap: 10,
+    padding: 16,
+    gap: 11,
   },
   postInner: {
-    gap: 10,
+    gap: 11,
   },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 11,
   },
   entryAuthorBtn: {
     flex: 1,
     minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 11,
   },
   headerMeta: {
     flex: 1,
     minWidth: 0,
-    gap: 2,
+    gap: 3,
   },
   nameLine: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
     flexWrap: 'nowrap',
   },
   nameFlex: {
@@ -1055,20 +1209,28 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   authorName: {
-    fontSize: 14.5,
+    fontSize: 15,
     fontWeight: '800',
     letterSpacing: -0.2,
     flexShrink: 1,
   },
   rolePill: {
-    paddingHorizontal: 7,
-    paddingVertical: 1.5,
+    paddingHorizontal: 7.5,
+    paddingVertical: 2,
     borderRadius: Radius.pill,
     flexShrink: 0,
   },
   rolePillText: {
-    fontSize: 10,
+    fontSize: 10.5,
     fontWeight: '800',
+  },
+  pinBadge: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
   },
   subLine: {
     flexDirection: 'row',
@@ -1077,7 +1239,7 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   timeText: {
-    fontSize: 11.5,
+    fontSize: 12,
     fontWeight: '600',
   },
   dotSep: {
@@ -1087,9 +1249,9 @@ const styles = StyleSheet.create({
   tagChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
-    paddingHorizontal: 7,
-    paddingVertical: 1.5,
+    gap: 3.5,
+    paddingHorizontal: 7.5,
+    paddingVertical: 2,
     borderRadius: Radius.pill,
   },
   tagChipText: {
@@ -1100,29 +1262,29 @@ const styles = StyleSheet.create({
     fontSize: 11,
   },
   eventMeta: {
-    fontSize: 11,
+    fontSize: 11.5,
     fontWeight: '700',
   },
   bodyBlock: {
-    gap: 4,
+    gap: 5,
   },
   postTitle: {
-    fontSize: 15.5,
+    fontSize: 16,
     fontWeight: '800',
-    lineHeight: 21,
-    letterSpacing: -0.2,
+    lineHeight: 22,
+    letterSpacing: -0.25,
   },
   entryTitle: {
-    fontSize: 14.5,
-    fontWeight: '700',
-    lineHeight: 20,
+    fontSize: 15,
+    fontWeight: '800',
+    lineHeight: 21,
   },
   postBody: {
-    fontSize: 13.5,
-    lineHeight: 20,
+    fontSize: 14,
+    lineHeight: 21,
   },
   recorderText: {
-    fontSize: 11.5,
+    fontSize: 12,
     fontWeight: '600',
     marginTop: 2,
   },
@@ -1135,15 +1297,15 @@ const styles = StyleSheet.create({
   photoTile: {
     width: '48%',
     flexGrow: 1,
-    height: 156,
-    borderRadius: Radius.md,
+    height: 168,
+    borderRadius: 14,
     borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
     position: 'relative',
   },
   photoTileSingle: {
     width: '100%',
-    height: 220,
+    height: 248,
   },
   photoImg: {
     width: '100%',
@@ -1191,29 +1353,29 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   pointsPill: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
     borderRadius: Radius.pill,
     flexShrink: 0,
   },
   pointsPillText: {
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: '900',
     fontVariant: ['tabular-nums'],
   },
   kudosQuote: {
     borderRadius: Radius.md,
-    borderLeftWidth: 3,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    borderLeftWidth: 3.5,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
   },
   kudosText: {
-    fontSize: 14,
-    lineHeight: 20,
+    fontSize: 14.5,
+    lineHeight: 21,
     fontWeight: '500',
   },
   pollOptions: {
-    gap: 7,
+    gap: 8,
   },
   pollOption: {
     borderRadius: Radius.md,
@@ -1230,52 +1392,87 @@ const styles = StyleSheet.create({
   pollOptionContent: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 11,
-    paddingVertical: 9,
+    gap: 9,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
   pollOptionLabel: {
     flex: 1,
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: '700',
   },
   pollOptionPct: {
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
   },
-  footerRow: {
+  summaryRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 9,
-    marginTop: 2,
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingTop: 2,
   },
-  footerAction: {
+  summaryLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+    minWidth: 0,
+  },
+  reactionCountWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  reactionDot: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  summaryText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  ackChip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4.5,
-    paddingVertical: 2,
-    flexShrink: 1,
-  },
-  footerText: {
-    fontSize: 11.5,
-    fontWeight: '700',
-  },
-  footerRight: {
-    marginLeft: 'auto',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: Radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
     flexShrink: 0,
   },
-  footerIconBtn: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
+  ackChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  actionBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 6,
+    marginTop: 1,
+    gap: 2,
+  },
+  actionCol: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 4.5,
+    paddingVertical: 8,
+    paddingHorizontal: 2,
+    borderRadius: 10,
+  },
+  actionText: {
+    fontSize: 12,
+    fontWeight: '700',
+    flexShrink: 1,
   },
   pressed: {
     opacity: 0.72,

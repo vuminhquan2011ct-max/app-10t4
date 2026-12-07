@@ -8,6 +8,7 @@ import {
   useWindowDimensions,
   View,
   type RefreshControlProps,
+  type ViewStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -22,8 +23,28 @@ export const DESKTOP_SIDEBAR_BREAKPOINT = 1024;
 /** Fixed width of the desktop web left social navigation sidebar. */
 export const DESKTOP_SIDEBAR_WIDTH = 232;
 
+/** Web viewport breakpoint at which a 3-column social layout (Left Sidebar + Center Feed + Right Rail) activates. */
+export const DESKTOP_RIGHT_RAIL_BREAKPOINT = 1180;
+
+/** Fixed width of the desktop web right sticky widgets rail. */
+export const DESKTOP_RIGHT_RAIL_WIDTH = 320;
+
+const WEB_STICKY_RAIL_STYLE: ViewStyle | undefined =
+  Platform.OS === 'web'
+    ? ({
+        position: 'sticky',
+        top: 16,
+        alignSelf: 'flex-start',
+        maxHeight: 'calc(100vh - 32px)',
+        overflowY: 'auto',
+        scrollbarWidth: 'none',
+      } as unknown as ViewStyle)
+    : undefined;
+
 export type ScreenProps = {
   children: ReactNode;
+  /** Optional sticky right sidebar rail rendered on Desktop Web (`>= 1180px`) next to the center social feed. */
+  rightRail?: ReactNode;
   /** Reserve room for the bottom tab bar (or desktop left sidebar) on tab screens. */
   withTabBar?: boolean;
   refreshControl?: React.ReactElement<RefreshControlProps>;
@@ -37,11 +58,12 @@ export type ScreenProps = {
 
 /**
  * Clean social-canvas page container with safe-area padding, keyboard avoidance,
- * optional Studio wallpaper texture, responsive desktop sidebar clearance, and
- * a centered, readable column.
+ * optional Studio wallpaper texture, responsive desktop sidebar clearance, optional
+ * 3-column desktop right widgets rail, and a centered, readable column.
  */
 export function Screen({
   children,
+  rightRail,
   withTabBar = true,
   refreshControl,
   onRefresh,
@@ -56,6 +78,12 @@ export function Screen({
 
   const hasDesktopSidebar =
     Platform.OS === 'web' && withTabBar && width >= DESKTOP_SIDEBAR_BREAKPOINT;
+
+  const hasDesktopRightRail =
+    Platform.OS === 'web' &&
+    withTabBar &&
+    Boolean(rightRail) &&
+    width >= DESKTOP_RIGHT_RAIL_BREAKPOINT;
 
   const handleRefresh = useCallback(async () => {
     if (!onRefresh) return;
@@ -97,7 +125,14 @@ export function Screen({
           paddingBottom: bottomPadding,
         },
       ]}>
-      <View style={styles.column}>{children}</View>
+      {hasDesktopRightRail ? (
+        <View style={styles.threeColRow}>
+          <View style={styles.centerFeedCol}>{children}</View>
+          <View style={[styles.rightRailCol, WEB_STICKY_RAIL_STYLE]}>{rightRail}</View>
+        </View>
+      ) : (
+        <View style={styles.column}>{children}</View>
+      )}
     </ScrollView>
   ) : (
     children
@@ -136,6 +171,25 @@ const styles = StyleSheet.create({
   column: {
     width: '100%',
     maxWidth: MaxContentWidth,
+    gap: 14,
+  },
+  threeColRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'center',
+    gap: 24,
+    maxWidth: 980,
+    width: '100%',
+  },
+  centerFeedCol: {
+    flex: 1,
+    maxWidth: 624,
+    minWidth: 0,
+    gap: 14,
+  },
+  rightRailCol: {
+    width: DESKTOP_RIGHT_RAIL_WIDTH,
+    flexShrink: 0,
     gap: 14,
   },
 });

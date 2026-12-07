@@ -1,13 +1,14 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
 import { memo } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 
 import { useCommandPalette } from '@/components/command-palette';
 import { Avatar } from '@/components/ui/avatar';
 import type { AvatarFrame } from '@/constants/decor-meta';
-import { Radius, Spacing } from '@/constants/theme';
-import { useIsDark, useTheme, useThemePreference } from '@/hooks/use-theme';
+import { Radius, Shadow } from '@/constants/theme';
+import { useBrandGradient, useIsDark, useTheme, useThemePreference } from '@/hooks/use-theme';
 import { useClassSync } from '@/store/class-store';
 import { useSaved } from '@/store/saved-store';
 
@@ -21,30 +22,45 @@ type SocialTopBarProps = {
 };
 
 /**
- * Isolated live sync dot & label pill so periodic sync heartbeats never
- * force the rest of the Home screen to re-render.
+ * Isolated live sync status pill so periodic sync heartbeats never force
+ * the rest of the Home Social Feed to re-render.
  */
 const SocialSyncPill = memo(function SocialSyncPill() {
   const { syncStatus } = useClassSync();
   const theme = useTheme();
 
-  const dotColor =
-    syncStatus === 'synced'
-      ? theme.success
-      : syncStatus === 'syncing'
-        ? theme.warning
-        : syncStatus === 'offline'
-          ? theme.danger
-          : theme.textMuted;
+  const isLive = syncStatus === 'synced';
+  const dotColor = isLive
+    ? theme.success
+    : syncStatus === 'syncing'
+      ? theme.warning
+      : syncStatus === 'offline'
+        ? theme.danger
+        : theme.textMuted;
 
-  const label =
-    syncStatus === 'synced'
-      ? 'Live'
-      : syncStatus === 'syncing'
-        ? 'Đang tải'
-        : syncStatus === 'offline'
-          ? 'Offline'
-          : 'Local';
+  const pillBg = isLive
+    ? theme.successSoft
+    : syncStatus === 'syncing'
+      ? theme.warningSoft
+      : syncStatus === 'offline'
+        ? theme.dangerSoft
+        : theme.backgroundElement;
+
+  const textColor = isLive
+    ? theme.success
+    : syncStatus === 'syncing'
+      ? theme.warning
+      : syncStatus === 'offline'
+        ? theme.danger
+        : theme.textSecondary;
+
+  const label = isLive
+    ? 'Live'
+    : syncStatus === 'syncing'
+      ? 'Đang tải'
+      : syncStatus === 'offline'
+        ? 'Offline'
+        : 'Local';
 
   return (
     <Pressable
@@ -53,11 +69,11 @@ const SocialSyncPill = memo(function SocialSyncPill() {
       accessibilityLabel={`Trạng thái đồng bộ: ${label}`}
       style={({ pressed }) => [
         styles.syncPill,
-        { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+        { backgroundColor: pillBg },
         pressed && styles.pressed,
       ]}>
       <View style={[styles.syncDot, { backgroundColor: dotColor }]} />
-      <Text style={[styles.syncLabel, { color: theme.textSecondary }]} numberOfLines={1}>
+      <Text style={[styles.syncLabel, { color: textColor }]} numberOfLines={1}>
         {label}
       </Text>
     </Pressable>
@@ -65,9 +81,11 @@ const SocialSyncPill = memo(function SocialSyncPill() {
 });
 
 /**
- * Clean minimalist social top bar: `10T4` wordmark + live sync pill on the left;
- * Search, Saved Vault (with compact count badge), Light/Dark toggle, Bulletin
- * notifications with unread dot, and compact Avatar shortcut on the right.
+ * Crisp full-card Facebook / Instagram-style social header bar:
+ * - Left: Bold `10T4` gradient wordmark badge + live green sync pill
+ * - Center (tablet/desktop): 1-tap rounded social search trigger (`⌘K`)
+ * - Right: Circular Search (mobile), Saved Vault with badge, Dark/Light toggle,
+ *   Notifications with unread badge, and Avatar shortcut.
  */
 export const SocialTopBar = memo(function SocialTopBar({
   className,
@@ -78,41 +96,84 @@ export const SocialTopBar = memo(function SocialTopBar({
   savedCount,
 }: SocialTopBarProps) {
   const theme = useTheme();
+  const brandGradient = useBrandGradient();
   const isDark = useIsDark();
   const { toggleDark } = useThemePreference();
   const { openPalette } = useCommandPalette();
   const { count: storeSavedCount } = useSaved();
+  const { width } = useWindowDimensions();
 
   const effectiveSavedCount = savedCount ?? storeSavedCount;
   const savedBadgeLabel = effectiveSavedCount > 99 ? '99+' : String(effectiveSavedCount);
+  const unreadBadgeLabel = unreadCount > 9 ? '9+' : String(unreadCount);
   const hasFrame = Boolean(avatarFrame && avatarFrame !== 'none');
   const wordmark = className.trim() || '10T4';
+  const showInlineSearch = width >= 540;
+  const isCompact = width < 420;
 
   return (
-    <View style={styles.bar}>
-      <View style={styles.left}>
-        <View style={styles.brandRow}>
-          <Text style={[styles.wordmark, { color: theme.text }]} numberOfLines={1}>
+    <View
+      style={[
+        styles.barCard,
+        isCompact && styles.barCardCompact,
+        Shadow.card,
+        { backgroundColor: theme.card, borderColor: theme.border },
+      ]}>
+      <View style={[styles.left, isCompact && styles.leftCompact]}>
+        <LinearGradient
+          colors={brandGradient}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+          style={[styles.wordmarkGradient, isCompact && styles.wordmarkGradientCompact]}>
+          <Text style={[styles.wordmarkText, isCompact && styles.wordmarkTextCompact]} numberOfLines={1}>
             {wordmark}
           </Text>
-          <View style={[styles.brandDot, { backgroundColor: theme.accent }]} />
-        </View>
+        </LinearGradient>
         <SocialSyncPill />
       </View>
 
-      <View style={styles.right}>
+      {showInlineSearch ? (
         <Pressable
           onPress={() => openPalette()}
-          accessibilityRole="button"
-          accessibilityLabel="Tìm kiếm nhanh"
-          hitSlop={4}
+          accessibilityRole="search"
+          accessibilityLabel="Tìm kiếm học sinh, thông báo, ảnh Drive, tài liệu"
           style={({ pressed }) => [
-            styles.iconBtn,
+            styles.inlineSearch,
             { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-            pressed && styles.pressed,
+            pressed && styles.pressedSoft,
           ]}>
-          <Ionicons name="search-outline" size={17} color={theme.text} />
+          <Ionicons name="search-outline" size={15} color={theme.textMuted} />
+          <Text style={[styles.inlineSearchText, { color: theme.textMuted }]} numberOfLines={1}>
+            Tìm kiếm học sinh, thông báo, ảnh...
+          </Text>
+          {Platform.OS === 'web' ? (
+            <View
+              style={[
+                styles.kbdBadge,
+                { backgroundColor: theme.card, borderColor: theme.border },
+              ]}>
+              <Text style={[styles.kbdText, { color: theme.textSecondary }]}>⌘K</Text>
+            </View>
+          ) : null}
         </Pressable>
+      ) : null}
+
+      <View style={[styles.right, isCompact && styles.rightCompact]}>
+        {!showInlineSearch ? (
+          <Pressable
+            onPress={() => openPalette()}
+            accessibilityRole="button"
+            accessibilityLabel="Tìm kiếm nhanh"
+            hitSlop={4}
+            style={({ pressed }) => [
+              styles.iconBtn,
+              isCompact && styles.iconBtnCompact,
+              { backgroundColor: theme.backgroundElement },
+              pressed && styles.pressed,
+            ]}>
+            <Ionicons name="search-outline" size={isCompact ? 16 : 18} color={theme.text} />
+          </Pressable>
+        ) : null}
 
         <Pressable
           onPress={() => router.push('/saved' as never)}
@@ -125,19 +186,23 @@ export const SocialTopBar = memo(function SocialTopBar({
           hitSlop={4}
           style={({ pressed }) => [
             styles.iconBtn,
-            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            isCompact && styles.iconBtnCompact,
+            {
+              backgroundColor:
+                effectiveSavedCount > 0 ? theme.accentSoft : theme.backgroundElement,
+            },
             pressed && styles.pressed,
           ]}>
           <Ionicons
-            name="bookmark-outline"
-            size={17}
+            name={effectiveSavedCount > 0 ? 'bookmark' : 'bookmark-outline'}
+            size={isCompact ? 15.5 : 17}
             color={effectiveSavedCount > 0 ? theme.accent : theme.text}
           />
           {effectiveSavedCount > 0 ? (
             <View
               style={[
                 styles.countBadge,
-                { backgroundColor: theme.accent, borderColor: theme.background },
+                { backgroundColor: theme.accent, borderColor: theme.card },
               ]}>
               <Text style={[styles.countBadgeText, { color: theme.accentOnFill }]}>
                 {savedBadgeLabel}
@@ -153,13 +218,14 @@ export const SocialTopBar = memo(function SocialTopBar({
           hitSlop={4}
           style={({ pressed }) => [
             styles.iconBtn,
-            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            isCompact && styles.iconBtnCompact,
+            { backgroundColor: theme.backgroundElement },
             pressed && styles.pressed,
           ]}>
           <Ionicons
             name={isDark ? 'sunny-outline' : 'moon-outline'}
-            size={17}
-            color={theme.text}
+            size={isCompact ? 16 : 18}
+            color={isDark ? theme.warning : theme.text}
           />
         </Pressable>
 
@@ -168,23 +234,25 @@ export const SocialTopBar = memo(function SocialTopBar({
           accessibilityRole="button"
           accessibilityLabel={
             unreadCount > 0
-              ? `Bảng tin, có ${unreadCount} thông báo chưa đọc`
+              ? `Thông báo, có ${unreadCount} mục chưa đọc`
               : 'Mở bảng tin thông báo'
           }
           hitSlop={4}
           style={({ pressed }) => [
             styles.iconBtn,
-            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            isCompact && styles.iconBtnCompact,
+            { backgroundColor: theme.backgroundElement },
             pressed && styles.pressed,
           ]}>
-          <Ionicons name="notifications-outline" size={17} color={theme.text} />
+          <Ionicons name="notifications-outline" size={isCompact ? 16 : 18} color={theme.text} />
           {unreadCount > 0 ? (
             <View
               style={[
-                styles.unreadDot,
-                { backgroundColor: theme.danger, borderColor: theme.background },
-              ]}
-            />
+                styles.countBadge,
+                { backgroundColor: theme.danger, borderColor: theme.card },
+              ]}>
+              <Text style={styles.unreadBadgeText}>{unreadBadgeLabel}</Text>
+            </View>
           ) : null}
         </Pressable>
 
@@ -193,11 +261,15 @@ export const SocialTopBar = memo(function SocialTopBar({
           accessibilityRole="button"
           accessibilityLabel="Cài đặt tài khoản"
           hitSlop={4}
-          style={({ pressed }) => [styles.avatarBtn, pressed && styles.pressed]}>
+          style={({ pressed }) => [
+            styles.avatarBtn,
+            isCompact && styles.avatarBtnCompact,
+            pressed && styles.pressed,
+          ]}>
           <Avatar
             name={displayName}
             imageUrl={avatarUrl}
-            size={hasFrame ? 29 : 34}
+            size={isCompact ? (hasFrame ? 26 : 32) : hasFrame ? 30 : 36}
             frame={avatarFrame}
           />
         </Pressable>
@@ -207,108 +279,162 @@ export const SocialTopBar = memo(function SocialTopBar({
 });
 
 const styles = StyleSheet.create({
-  bar: {
+  barCard: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: Spacing.two,
-    paddingHorizontal: 2,
-    paddingVertical: 3,
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 18,
+    borderWidth: 1,
+  },
+  barCardCompact: {
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
   },
   left: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    flexShrink: 1,
-    minWidth: 0,
+    gap: 8,
+    flexShrink: 0,
   },
-  brandRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    gap: 2,
+  leftCompact: {
+    gap: 6,
   },
-  wordmark: {
-    fontSize: 23,
+  wordmarkGradient: {
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  wordmarkGradientCompact: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 10,
+  },
+  wordmarkText: {
+    color: '#FFFFFF',
+    fontSize: 17,
     fontWeight: '900',
-    letterSpacing: -0.95,
-    lineHeight: 27,
+    letterSpacing: -0.6,
+    lineHeight: 20,
   },
-  brandDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    marginBottom: 4,
+  wordmarkTextCompact: {
+    fontSize: 15.5,
+    lineHeight: 18,
   },
   syncPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
     paddingHorizontal: 8,
-    paddingVertical: 3.5,
+    paddingVertical: 4,
     borderRadius: Radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   syncDot: {
-    width: 6.5,
-    height: 6.5,
-    borderRadius: 3.25,
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
   },
   syncLabel: {
-    fontSize: 10.5,
-    fontWeight: '700',
+    fontSize: 11,
+    fontWeight: '800',
     letterSpacing: -0.1,
+  },
+  inlineSearch: {
+    flex: 1,
+    minWidth: 120,
+    height: 36,
+    borderRadius: Radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  inlineSearchText: {
+    flex: 1,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  kbdBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 0,
+  },
+  kbdText: {
+    fontSize: 10,
+    fontWeight: '800',
   },
   right: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 7,
     flexShrink: 0,
   },
+  rightCompact: {
+    gap: 5,
+  },
   iconBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    borderWidth: StyleSheet.hairlineWidth,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative',
+  },
+  iconBtnCompact: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
   },
   countBadge: {
     position: 'absolute',
     top: -3,
     right: -4,
-    minWidth: 16,
-    height: 16,
-    paddingHorizontal: 3.5,
-    borderRadius: 8,
+    minWidth: 17,
+    height: 17,
+    paddingHorizontal: 4,
+    borderRadius: 8.5,
     borderWidth: 1.5,
     alignItems: 'center',
     justifyContent: 'center',
   },
   countBadgeText: {
-    fontSize: 9,
+    fontSize: 9.5,
     fontWeight: '900',
     lineHeight: 11,
     fontVariant: ['tabular-nums'],
   },
-  unreadDot: {
-    position: 'absolute',
-    top: 4,
-    right: 5,
-    width: 8.5,
-    height: 8.5,
-    borderRadius: 4.25,
-    borderWidth: 1.5,
+  unreadBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9.5,
+    fontWeight: '900',
+    lineHeight: 11,
+    fontVariant: ['tabular-nums'],
   },
   avatarBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  avatarBtnCompact: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
   },
   pressed: {
     opacity: 0.78,
     transform: [{ scale: 0.96 }],
+  },
+  pressedSoft: {
+    opacity: 0.86,
   },
 });

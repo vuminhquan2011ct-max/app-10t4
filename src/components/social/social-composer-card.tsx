@@ -24,18 +24,17 @@ const COMPOSER_ACTIONS: {
   label: string;
   icon: IoniconName;
   color: ThemeColor;
-  soft: ThemeColor;
   route: string;
 }[] = [
-  { key: 'post', label: 'Đăng tin', icon: 'megaphone-outline', color: 'accent', soft: 'accentSoft', route: '/announcements' },
-  { key: 'points', label: 'Ghi điểm', icon: 'add-circle-outline', color: 'success', soft: 'successSoft', route: '/entry-form' },
-  { key: 'photos', label: 'Ảnh lớp', icon: 'images-outline', color: 'purple', soft: 'purpleSoft', route: '/gallery' },
-  { key: 'kudos', label: 'Kudos', icon: 'heart-outline', color: 'danger', soft: 'dangerSoft', route: '/kudos' },
+  { key: 'post', label: 'Đăng tin', icon: 'megaphone', color: 'accent', route: '/announcements' },
+  { key: 'points', label: 'Ghi điểm', icon: 'add-circle', color: 'success', route: '/entry-form' },
+  { key: 'photos', label: 'Ảnh lớp', icon: 'images', color: 'purple', route: '/gallery' },
+  { key: 'kudos', label: 'Kudos', icon: 'heart', color: 'danger', route: '/kudos' },
 ];
 
 /**
- * Clean Facebook / Threads-style quick social composer card with user avatar,
- * rounded prompt pill, hairline divider, and 4 concise single-row actions.
+ * Crisp Facebook-style social status composer card with 42px user avatar,
+ * rounded prompt pill, hairline divider, and 4 balanced colorful quick-post buttons.
  */
 export const SocialComposerCard = memo(function SocialComposerCard({
   displayName,
@@ -55,7 +54,7 @@ export const SocialComposerCard = memo(function SocialComposerCard({
   return (
     <Card style={styles.card}>
       <View style={styles.topRow}>
-        <Avatar name={displayName} imageUrl={avatarUrl} size={38} />
+        <Avatar name={displayName} imageUrl={avatarUrl} size={42} />
         <Pressable
           onPress={() => router.push(primaryRoute as never)}
           accessibilityRole="button"
@@ -66,7 +65,7 @@ export const SocialComposerCard = memo(function SocialComposerCard({
             pressed && styles.pressed,
           ]}>
           <Text style={[styles.promptText, { color: theme.textMuted }]} numberOfLines={1}>
-            {`Thông báo, ghi điểm hoặc chia sẻ ảnh lớp ${className.trim() || '10T4'}...`}
+            {`Bạn muốn chia sẻ gì với lớp ${className.trim() || '10T4'}?`}
           </Text>
         </Pressable>
       </View>
@@ -84,9 +83,7 @@ export const SocialComposerCard = memo(function SocialComposerCard({
               styles.actionBtn,
               pressed && { backgroundColor: theme.backgroundElement },
             ]}>
-            <View style={[styles.actionIconDot, { backgroundColor: theme[action.soft] }]}>
-              <Ionicons name={action.icon} size={15} color={theme[action.color]} />
-            </View>
+            <Ionicons name={action.icon} size={18} color={theme[action.color]} />
             <Text style={[styles.actionLabel, { color: theme.textSecondary }]} numberOfLines={1}>
               {action.label}
             </Text>
@@ -99,9 +96,8 @@ export const SocialComposerCard = memo(function SocialComposerCard({
 
 const styles = StyleSheet.create({
   card: {
-    paddingVertical: 12,
-    paddingHorizontal: 14,
-    gap: 10,
+    padding: 14,
+    gap: 11,
   },
   topRow: {
     flexDirection: 'row',
@@ -110,14 +106,14 @@ const styles = StyleSheet.create({
   },
   promptPill: {
     flex: 1,
-    minHeight: 38,
+    minHeight: 42,
     borderRadius: Radius.pill,
     borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 14,
+    paddingHorizontal: 16,
     justifyContent: 'center',
   },
   promptText: {
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: '500',
   },
   divider: {
@@ -128,7 +124,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 3,
+    gap: 4,
   },
   actionBtn: {
     flex: 1,
@@ -136,25 +132,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
-    paddingVertical: 6,
-    paddingHorizontal: 3,
-    borderRadius: Radius.md,
-  },
-  actionIconDot: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
+    gap: 6,
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+    borderRadius: Radius.sm,
   },
   actionLabel: {
-    fontSize: 11.5,
+    fontSize: 12.5,
     fontWeight: '700',
     flexShrink: 1,
   },
   pressed: {
-    opacity: 0.8,
+    opacity: 0.82,
   },
 });

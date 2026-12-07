@@ -24,6 +24,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -41,7 +42,7 @@ import { useToast } from '@/components/ui/toast';
 import { GROUP_PRESETS } from '@/constants/entry-meta';
 import { Radius, Shadow, Spacing, type ThemeColor } from '@/constants/theme';
 import { SUBJECT_TEACHER_PRESETS } from '@/constants/utilities-meta';
-import { useBrandGradient, useIsDark, useTheme } from '@/hooks/use-theme';
+import { useBrandGradient, useIsDark, useTheme, useThemePreference } from '@/hooks/use-theme';
 import { activateShieldLock } from '@/lib/client-shield';
 import { reportSecurityTrapRemote } from '@/lib/server-security';
 import {
@@ -70,6 +71,35 @@ type IdAvailability = 'idle' | 'checking' | 'available' | 'taken' | 'invalid';
 const MIN_AUTH_PASSWORD_LENGTH = 6;
 const RESEND_COOLDOWN_SECONDS = 60;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const DESKTOP_SPLIT_BREAKPOINT = 960;
+
+type ShowcaseFeature = {
+  icon: IoniconName;
+  title: string;
+  description: string;
+  tint: 'accent' | 'purple' | 'success';
+};
+
+const DESKTOP_SHOWCASE_FEATURES: ShowcaseFeature[] = [
+  {
+    icon: 'newspaper-outline',
+    title: 'Bảng tin & Story lớp học',
+    description: 'Cập nhật thông báo, Kudos, bình chọn & điểm thi đua trực tiếp',
+    tint: 'accent',
+  },
+  {
+    icon: 'bookmark-outline',
+    title: 'Tìm kiếm tức thì & Kho Đã Lưu',
+    description: 'Tìm không dấu toàn lớp, lưu nhanh tài liệu & ảnh quan trọng',
+    tint: 'purple',
+  },
+  {
+    icon: 'shield-checkmark-outline',
+    title: 'Bảo vệ Shield v3 FORTRESS',
+    description: 'Đồng bộ Cloud thời gian thực, bảo mật đa lớp',
+    tint: 'success',
+  },
+];
 
 type StrengthInfo = {
   bars: 0 | 1 | 2 | 3;
@@ -119,45 +149,45 @@ function triggerHaptic(type: 'light' | 'success' | 'error' = 'light'): void {
 
 /* ---------- Shared Visual Primitives ---------- */
 
-const AuthBackdrop = memo(function AuthBackdrop({ children }: { children: ReactNode }) {
+const AuthBackdrop = memo(function AuthBackdrop({
+  children,
+  wide = false,
+}: {
+  children: ReactNode;
+  wide?: boolean;
+}) {
   const theme = useTheme();
   const isDark = useIsDark();
-  const gradient = useBrandGradient();
+  const { toggleDark } = useThemePreference();
   const insets = useSafeAreaInsets();
-
-  const backdropColors: [string, string, string] = isDark
-    ? ['#0D0908', '#17100D', '#0B0B14']
-    : [theme.background, theme.card, theme.backgroundElement];
+  const { width } = useWindowDimensions();
+  const isDesktopSplit = wide && Platform.OS === 'web' && width >= DESKTOP_SPLIT_BREAKPOINT;
 
   return (
-    <View style={styles.root}>
-      <LinearGradient
-        colors={backdropColors}
-        start={{ x: 0, y: 0 }}
-        end={{ x: 1, y: 1 }}
-        style={StyleSheet.absoluteFill}
-      />
-      {/* Top gradient ribbon & ambient glow orbs */}
-      <View pointerEvents="none" style={styles.ambientLayer}>
-        <LinearGradient
-          colors={[gradient[0], gradient[1], 'transparent']}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 0.7, y: 1 }}
-          style={[styles.topGlowRibbon, { opacity: isDark ? 0.34 : 0.24 }]}
+    <View style={[styles.root, { backgroundColor: theme.background }]}>
+      <Pressable
+        onPress={() => {
+          triggerHaptic('light');
+          toggleDark();
+        }}
+        accessibilityRole="button"
+        accessibilityLabel={isDark ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'}
+        style={({ pressed }) => [
+          styles.themeToggleBtn,
+          Shadow.card,
+          {
+            top: Math.max(insets.top + 12, 16),
+            backgroundColor: theme.card,
+            borderColor: isDark ? '#253044' : '#E2E8F0',
+          },
+          pressed && styles.pressedScale,
+        ]}>
+        <Ionicons
+          name={isDark ? 'sunny-outline' : 'moon-outline'}
+          size={18}
+          color={isDark ? theme.warning : theme.textSecondary}
         />
-        <View
-          style={[
-            styles.glowOrbLeft,
-            { backgroundColor: gradient[0], opacity: isDark ? 0.22 : 0.14 },
-          ]}
-        />
-        <View
-          style={[
-            styles.glowOrbRight,
-            { backgroundColor: gradient[1], opacity: isDark ? 0.2 : 0.14 },
-          ]}
-        />
-      </View>
+      </Pressable>
 
       <KeyboardAvoidingView
         style={styles.flex}
@@ -165,42 +195,167 @@ const AuthBackdrop = memo(function AuthBackdrop({ children }: { children: ReactN
         <ScrollView
           contentContainerStyle={[
             styles.scrollContent,
-            {
-              paddingTop: Math.max(insets.top + 18, 28),
-              paddingBottom: Math.max(insets.bottom + 28, 36),
-            },
+            isDesktopSplit
+              ? styles.scrollContentDesktop
+              : {
+                  paddingTop: Math.max(insets.top + 14, 20),
+                  paddingBottom: Math.max(insets.bottom + 20, 24),
+                },
           ]}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}>
-          <View style={styles.centerColumn}>{children}</View>
+          <View style={isDesktopSplit ? styles.desktopSplitContainer : styles.centerColumn}>
+            {children}
+          </View>
         </ScrollView>
       </KeyboardAvoidingView>
     </View>
   );
 });
 
-const GlassAuthCard = memo(function GlassAuthCard({ children }: { children: ReactNode }) {
+const AuthCard = memo(function AuthCard({
+  children,
+  compact = false,
+}: {
+  children: ReactNode;
+  compact?: boolean;
+}) {
   const isDark = useIsDark();
   const theme = useTheme();
 
   return (
     <View
       style={[
-        styles.glassCard,
+        styles.socialCard,
+        compact && styles.socialCardCompact,
         Shadow.floating,
         {
-          backgroundColor: isDark ? 'rgba(24, 17, 14, 0.94)' : 'rgba(255, 253, 249, 0.96)',
-          borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(180, 140, 90, 0.28)',
+          backgroundColor: theme.card,
+          borderColor: isDark ? '#253044' : '#E2E8F0',
+          shadowOpacity: isDark ? 0.28 : 0.07,
         },
       ]}>
-      <View
-        pointerEvents="none"
-        style={[
-          styles.glassTopHighlight,
-          { backgroundColor: isDark ? 'rgba(255,255,255,0.16)' : `${theme.accent}35` },
-        ]}
-      />
       {children}
+    </View>
+  );
+});
+
+const DesktopBrandShowcase = memo(function DesktopBrandShowcase({
+  isCloudSyncEnabled,
+  studentCount,
+  teacherCount,
+}: {
+  isCloudSyncEnabled: boolean;
+  studentCount: number;
+  teacherCount: number;
+}) {
+  const theme = useTheme();
+  const isDark = useIsDark();
+  const gradient = useBrandGradient();
+
+  return (
+    <View style={styles.showcaseWrap}>
+      <View style={styles.showcaseBrandRow}>
+        <LinearGradient
+          colors={gradient}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+          style={[styles.showcaseLogoIcon, Shadow.card]}>
+          <Text style={styles.showcaseLogoText}>10T4</Text>
+        </LinearGradient>
+
+        <View
+          style={[
+            styles.showcaseBadgePill,
+            {
+              backgroundColor: theme.accentSoft,
+              borderColor: `${theme.accent}30`,
+            },
+          ]}>
+          <Ionicons name="sparkles" size={13} color={theme.accent} />
+          <Text style={[styles.showcaseBadgeText, { color: theme.accentText }]}>
+            Mạng Xã Hội Lớp Học · THPT FPT
+          </Text>
+        </View>
+      </View>
+
+      <View style={styles.showcaseHeadlineBlock}>
+        <Text style={[styles.showcaseHeadline, { color: theme.text }]}>Lớp 10T4</Text>
+        <Text style={[styles.showcaseSubtitle, { color: theme.textSecondary }]}>
+          Kết nối lớp học hiện đại — Bảng tin tức thì, Kho ảnh Google Drive, Tìm kiếm thông minh
+          và Kho Lưu Trữ cá nhân.
+        </Text>
+      </View>
+
+      <View style={styles.showcaseFeaturesList}>
+        {DESKTOP_SHOWCASE_FEATURES.map((feat) => {
+          const iconBg =
+            feat.tint === 'accent'
+              ? theme.accentSoft
+              : feat.tint === 'purple'
+                ? theme.purpleSoft
+                : theme.successSoft;
+          const iconFg =
+            feat.tint === 'accent'
+              ? theme.accent
+              : feat.tint === 'purple'
+                ? theme.purple
+                : theme.success;
+
+          return (
+            <View key={feat.title} style={styles.showcaseFeatureRow}>
+              <View style={[styles.showcaseFeatureIcon, { backgroundColor: iconBg }]}>
+                <Ionicons name={feat.icon} size={18} color={iconFg} />
+              </View>
+              <View style={styles.showcaseFeatureTextWrap}>
+                <Text style={[styles.showcaseFeatureTitle, { color: theme.text }]}>
+                  {feat.title}
+                </Text>
+                <Text style={[styles.showcaseFeatureDesc, { color: theme.textSecondary }]}>
+                  {feat.description}
+                </Text>
+              </View>
+            </View>
+          );
+        })}
+      </View>
+
+      <View style={styles.statusPillRow}>
+        <View
+          style={[
+            styles.statusPill,
+            {
+              backgroundColor: theme.card,
+              borderColor: isDark ? '#253044' : '#E2E8F0',
+            },
+          ]}>
+          <View
+            style={[
+              styles.liveDot,
+              { backgroundColor: isCloudSyncEnabled ? theme.success : theme.warning },
+            ]}
+          />
+          <Text style={[styles.statusPillText, { color: theme.textSecondary }]}>
+            {isCloudSyncEnabled ? 'Đồng bộ Cloud trực tuyến' : 'Chế độ cục bộ'}
+          </Text>
+        </View>
+
+        {studentCount > 0 || teacherCount > 0 ? (
+          <View
+            style={[
+              styles.statusPill,
+              {
+                backgroundColor: theme.card,
+                borderColor: isDark ? '#253044' : '#E2E8F0',
+              },
+            ]}>
+            <Ionicons name="people-outline" size={12} color={theme.accent} />
+            <Text style={[styles.statusPillText, { color: theme.textSecondary }]}>
+              {studentCount} HS · {teacherCount} GV
+            </Text>
+          </View>
+        ) : null}
+      </View>
     </View>
   );
 });
@@ -231,50 +386,35 @@ const BrandHeroHeader = memo(function BrandHeroHeader({
           <Text style={styles.brandLogoText}>10T4</Text>
         </LinearGradient>
         <View style={styles.brandTitleWrap}>
-          <Text style={[styles.brandTitle, { color: theme.text }]}>
-            Lớp 10T4 · Cổng Thành Viên
-          </Text>
-          <Text style={[styles.brandSubtitle, { color: theme.textSecondary }]}>
-            {subtitle ?? 'Đăng nhập thông minh · Đồng bộ tức thì mọi thiết bị'}
-          </Text>
-        </View>
-      </View>
-
-      <View style={styles.statusPillRow}>
-        <View
-          style={[
-            styles.statusPill,
-            {
-              backgroundColor: isDark ? 'rgba(255,255,255,0.07)' : 'rgba(255,255,255,0.8)',
-              borderColor: isDark ? 'rgba(255,255,255,0.12)' : theme.border,
-            },
-          ]}>
-          <View
-            style={[
-              styles.liveDot,
-              { backgroundColor: isCloudSyncEnabled ? theme.success : theme.warning },
-            ]}
-          />
-          <Text style={[styles.statusPillText, { color: theme.textSecondary }]}>
-            {isCloudSyncEnabled ? 'Đồng bộ Cloud trực tuyến' : 'Chế độ cục bộ'}
-          </Text>
-        </View>
-
-        {studentCount > 0 || teacherCount > 0 ? (
-          <View
-            style={[
-              styles.statusPill,
-              {
-                backgroundColor: isDark ? 'rgba(255,255,255,0.07)' : 'rgba(255,255,255,0.8)',
-                borderColor: isDark ? 'rgba(255,255,255,0.12)' : theme.border,
-              },
-            ]}>
-            <Ionicons name="people-outline" size={12} color={theme.accent} />
-            <Text style={[styles.statusPillText, { color: theme.textSecondary }]}>
-              {studentCount} HS · {teacherCount} GV
-            </Text>
+          <View style={styles.mobileTitleLine}>
+            <Text style={[styles.brandTitle, { color: theme.text }]}>Lớp 10T4</Text>
+            <View
+              style={[
+                styles.mobileLiveBadge,
+                {
+                  backgroundColor: theme.card,
+                  borderColor: isDark ? '#253044' : '#E2E8F0',
+                },
+              ]}>
+              <View
+                style={[
+                  styles.liveDot,
+                  { backgroundColor: isCloudSyncEnabled ? theme.success : theme.warning },
+                ]}
+              />
+              <Text style={[styles.mobileLiveBadgeText, { color: theme.textSecondary }]}>
+                {studentCount > 0 || teacherCount > 0
+                  ? `${studentCount} HS · ${teacherCount} GV`
+                  : isCloudSyncEnabled
+                    ? 'Trực tuyến'
+                    : 'Cục bộ'}
+              </Text>
+            </View>
           </View>
-        ) : null}
+          <Text style={[styles.brandSubtitle, { color: theme.textSecondary }]} numberOfLines={1}>
+            {subtitle ?? 'Mạng Xã Hội Lớp Học · THPT FPT'}
+          </Text>
+        </View>
       </View>
     </View>
   );
@@ -328,14 +468,14 @@ const AuthInput = memo(function AuthInput({
     : focused
       ? theme.accent
       : isDark
-        ? 'rgba(255,255,255,0.12)'
-        : theme.border;
+        ? '#253044'
+        : '#E2E8F0';
 
   const bgColor = focused
     ? theme.card
     : isDark
-      ? 'rgba(255,255,255,0.05)'
-      : 'rgba(244, 232, 209, 0.42)';
+      ? '#1C2433'
+      : '#F1F5F9';
 
   return (
     <View style={styles.fieldGroup}>
@@ -406,7 +546,7 @@ function PasswordStrengthMeter({ password }: { password: string }) {
   if (!password.trim()) return null;
 
   const activeColor = theme[info.color];
-  const emptyColor = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(150, 120, 90, 0.22)';
+  const emptyColor = isDark ? '#253044' : '#E2E8F0';
 
   return (
     <View style={styles.strengthWrap}>
@@ -636,7 +776,7 @@ function LoadingGateView() {
   return (
     <AuthBackdrop>
       <FadeIn index={0}>
-        <GlassAuthCard>
+        <AuthCard>
           <View style={styles.loadingCardInner}>
             <LinearGradient
               colors={gradient}
@@ -653,7 +793,7 @@ function LoadingGateView() {
               Đồng bộ bảo mật tài khoản & dữ liệu trực tuyến
             </Text>
           </View>
-        </GlassAuthCard>
+        </AuthCard>
       </FadeIn>
     </AuthBackdrop>
   );
@@ -726,7 +866,7 @@ function PasswordRecoveryView() {
       </FadeIn>
 
       <FadeIn index={1}>
-        <GlassAuthCard>
+        <AuthCard>
           <View style={styles.centerHeroBlock}>
             <EmailShieldIcon
               size={64}
@@ -811,7 +951,7 @@ function PasswordRecoveryView() {
               </Text>
             </Pressable>
           </View>
-        </GlassAuthCard>
+        </AuthCard>
       </FadeIn>
     </AuthBackdrop>
   );
@@ -1001,14 +1141,14 @@ function OAuthOnboardingView({ user }: { user: PendingOAuthUser }) {
       </FadeIn>
 
       <FadeIn index={1}>
-        <GlassAuthCard>
+        <AuthCard>
           {/* Verified OAuth User Identity Banner */}
           <View
             style={[
               styles.oauthIdentityCard,
               {
-                backgroundColor: isDark ? 'rgba(255,255,255,0.05)' : theme.backgroundElement,
-                borderColor: isDark ? 'rgba(255,255,255,0.1)' : theme.border,
+                backgroundColor: isDark ? '#1C2433' : '#F1F5F9',
+                borderColor: isDark ? '#253044' : '#E2E8F0',
               },
             ]}>
             <Avatar
@@ -1061,8 +1201,8 @@ function OAuthOnboardingView({ user }: { user: PendingOAuthUser }) {
             style={[
               styles.segmentedControl,
               {
-                backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : theme.backgroundElement,
-                borderColor: isDark ? 'rgba(255,255,255,0.1)' : theme.border,
+                backgroundColor: isDark ? '#1C2433' : '#F1F5F9',
+                borderColor: isDark ? '#253044' : '#E2E8F0',
               },
             ]}>
             {(
@@ -1155,9 +1295,13 @@ function OAuthOnboardingView({ user }: { user: PendingOAuthUser }) {
                             backgroundColor: selected
                               ? theme.accentSoft
                               : isDark
-                                ? 'rgba(255,255,255,0.04)'
+                                ? '#1C2433'
                                 : theme.card,
-                            borderColor: selected ? theme.accent : theme.border,
+                            borderColor: selected
+                              ? theme.accent
+                              : isDark
+                                ? '#253044'
+                                : '#E2E8F0',
                           },
                         ]}>
                         <Ionicons
@@ -1352,8 +1496,8 @@ function OAuthOnboardingView({ user }: { user: PendingOAuthUser }) {
                 style={[
                   styles.optionalSection,
                   {
-                    backgroundColor: isDark ? 'rgba(255,255,255,0.04)' : theme.backgroundElement,
-                    borderColor: isDark ? 'rgba(255,255,255,0.09)' : theme.border,
+                    backgroundColor: isDark ? '#1C2433' : '#F1F5F9',
+                    borderColor: isDark ? '#253044' : '#E2E8F0',
                   },
                 ]}>
                 <Pressable
@@ -1523,7 +1667,7 @@ function OAuthOnboardingView({ user }: { user: PendingOAuthUser }) {
           )}
 
           {/* Switch OAuth Account Footer */}
-          <View style={[styles.footerDivider, { borderTopColor: theme.border }]}>
+          <View style={[styles.footerDivider, { borderTopColor: isDark ? '#253044' : '#E2E8F0' }]}>
             <Pressable
               onPress={() => {
                 triggerHaptic('light');
@@ -1539,7 +1683,7 @@ function OAuthOnboardingView({ user }: { user: PendingOAuthUser }) {
               </Text>
             </Pressable>
           </View>
-        </GlassAuthCard>
+        </AuthCard>
       </FadeIn>
     </AuthBackdrop>
   );
@@ -1816,6 +1960,8 @@ function MainAuthPortal() {
   const isDark = useIsDark();
   const { showToast } = useToast();
   const loginResendCooldown = useCooldownTimer();
+  const { width } = useWindowDimensions();
+  const isDesktopSplit = Platform.OS === 'web' && width >= DESKTOP_SPLIT_BREAKPOINT;
 
   const [subView, setSubView] = useState<AuthSubView>('login');
   const [oauthBusyProvider, setOauthBusyProvider] = useState<'google' | 'github' | null>(null);
@@ -2082,649 +2228,712 @@ function MainAuthPortal() {
   const prefillForgotEmail = identifierIsEmail ? loginIdentifier.trim() : '';
   const anyOAuthBusy = oauthBusyProvider !== null || auth.busy;
 
-  return (
-    <AuthBackdrop>
-      <FadeIn index={0}>
-        <BrandHeroHeader
-          isCloudSyncEnabled={auth.isCloudSyncEnabled}
-          studentCount={auth.studentAccountCount}
-          teacherCount={auth.teacherAccountCount}
+  const cardContent = (
+    <>
+      {auth.authCallbackError ? (
+        <View style={styles.topBannerSpacing}>
+          <InlineCallout
+            tone="danger"
+            icon="alert-circle"
+            title="Đăng nhập chưa hoàn tất"
+            message={auth.authCallbackError}
+            onDismiss={auth.clearAuthCallbackError}
+          />
+        </View>
+      ) : null}
+
+      {showPendingConfirmCard && auth.pendingEmailConfirmation ? (
+        <EmailConfirmationCard
+          email={auth.pendingEmailConfirmation}
+          onConfirmedGoToLogin={(confirmedEmail) => {
+            setLoginIdentifier(confirmedEmail);
+            setSubView('login');
+            setLocalError(null);
+            setOauthNotEnabledName(null);
+            auth.clearError();
+          }}
         />
-      </FadeIn>
+      ) : subView === 'forgot' ? (
+        <ForgotPasswordPanel
+          initialEmail={prefillForgotEmail}
+          onBackToLogin={() => switchSubView('login')}
+        />
+      ) : (
+        <>
+          {/* 1-Tap OAuth Hero Section */}
+          <View style={styles.oauthHeroSection}>
+            <Pressable
+              onPress={() => handleOAuth('google')}
+              disabled={anyOAuthBusy || submitting}
+              accessibilityRole="button"
+              accessibilityLabel="Tiếp tục với Google"
+              style={({ pressed }) => [
+                styles.googleButton,
+                Shadow.card,
+                {
+                  borderColor: isDark ? 'rgba(255,255,255,0.18)' : '#E2E8F0',
+                },
+                pressed && !anyOAuthBusy ? styles.pressedScale : null,
+                (anyOAuthBusy || submitting) && styles.disabledOpacity,
+              ]}>
+              {oauthBusyProvider === 'google' ? (
+                <ActivityIndicator size="small" color="#0F172A" />
+              ) : (
+                <GoogleLogoIcon size={18} />
+              )}
+              <Text style={styles.googleButtonText}>Tiếp tục với Google</Text>
+            </Pressable>
 
-      <FadeIn index={1}>
-        <GlassAuthCard>
-          {auth.authCallbackError ? (
-            <View style={styles.topBannerSpacing}>
+            <Pressable
+              onPress={() => handleOAuth('github')}
+              disabled={anyOAuthBusy || submitting}
+              accessibilityRole="button"
+              accessibilityLabel="Tiếp tục với GitHub"
+              style={({ pressed }) => [
+                styles.githubButton,
+                Shadow.card,
+                {
+                  backgroundColor: isDark ? '#1E293B' : '#0F172A',
+                  borderColor: isDark ? '#334155' : '#0F172A',
+                },
+                pressed && !anyOAuthBusy ? styles.pressedScale : null,
+                (anyOAuthBusy || submitting) && styles.disabledOpacity,
+              ]}>
+              {oauthBusyProvider === 'github' ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <GitHubLogoIcon size={18} color="#FFFFFF" />
+              )}
+              <Text style={styles.githubButtonText}>Tiếp tục với GitHub</Text>
+            </Pressable>
+
+            <Text style={[styles.oauthMicroCaption, { color: theme.textMuted }]}>
+              1 chạm vào ngay · Tài khoản mới tự mở bước tạo hồ sơ
+            </Text>
+
+            {oauthNotEnabledName ? (
               <InlineCallout
-                tone="danger"
-                icon="alert-circle"
-                title="Đăng nhập chưa hoàn tất"
-                message={auth.authCallbackError}
-                onDismiss={auth.clearAuthCallbackError}
+                tone="info"
+                icon="information-circle"
+                title={`Đăng nhập ${oauthNotEnabledName} đang chờ bật trên máy chủ`}
+                message={`Quản trị viên cần bật nhà cung cấp ${oauthNotEnabledName} trong Supabase Dashboard (Authentication → Providers). Trong lúc chờ, bạn vẫn đăng nhập / đăng ký ngay bằng Gmail & Mật khẩu hoặc Mã ID lớp bên dưới!`}
+                onDismiss={() => setOauthNotEnabledName(null)}
               />
-            </View>
-          ) : null}
+            ) : null}
+          </View>
 
-          {showPendingConfirmCard && auth.pendingEmailConfirmation ? (
-            <EmailConfirmationCard
-              email={auth.pendingEmailConfirmation}
-              onConfirmedGoToLogin={(confirmedEmail) => {
-                setLoginIdentifier(confirmedEmail);
-                setSubView('login');
-                setLocalError(null);
-                setOauthNotEnabledName(null);
-                auth.clearError();
-              }}
+          {/* Sleek Divider */}
+          <View style={styles.dividerRow}>
+            <View
+              style={[
+                styles.dividerLine,
+                { backgroundColor: isDark ? '#253044' : '#E2E8F0' },
+              ]}
             />
-          ) : subView === 'forgot' ? (
-            <ForgotPasswordPanel
-              initialEmail={prefillForgotEmail}
-              onBackToLogin={() => switchSubView('login')}
+            <Text style={[styles.dividerText, { color: theme.textMuted }]}>
+              hoặc tiếp tục bằng Gmail / Mã ID
+            </Text>
+            <View
+              style={[
+                styles.dividerLine,
+                { backgroundColor: isDark ? '#253044' : '#E2E8F0' },
+              ]}
             />
-          ) : (
-            <>
-              {/* 1-Tap OAuth Hero Section */}
-              <View style={styles.oauthHeroSection}>
+          </View>
+
+          {/* Clean Segmented Switch: Đăng nhập | Tạo tài khoản mới */}
+          <View
+            style={[
+              styles.segmentedControl,
+              {
+                backgroundColor: isDark ? '#1C2433' : '#F1F5F9',
+                borderColor: isDark ? '#253044' : '#E2E8F0',
+              },
+            ]}>
+            {(
+              [
+                { key: 'login', label: 'Đăng nhập', icon: 'log-in-outline' },
+                { key: 'register', label: 'Tạo tài khoản mới', icon: 'sparkles-outline' },
+              ] as const
+            ).map((item) => {
+              const active = subView === item.key;
+              return (
                 <Pressable
-                  onPress={() => handleOAuth('google')}
-                  disabled={anyOAuthBusy || submitting}
+                  key={item.key}
+                  onPress={() => switchSubView(item.key)}
                   accessibilityRole="button"
-                  accessibilityLabel="Tiếp tục với Google"
-                  style={({ pressed }) => [
-                    styles.googleButton,
-                    Shadow.card,
-                    {
-                      borderColor: isDark ? 'rgba(255,255,255,0.22)' : '#DADCE0',
-                    },
-                    pressed && !anyOAuthBusy ? styles.pressedScale : null,
-                    (anyOAuthBusy || submitting) && styles.disabledOpacity,
+                  accessibilityLabel={item.label}
+                  style={[
+                    styles.segmentedTab,
+                    active
+                      ? [
+                          styles.segmentedTabActive,
+                          {
+                            backgroundColor: theme.card,
+                            borderColor: isDark ? '#334155' : '#E2E8F0',
+                          },
+                          Shadow.card,
+                        ]
+                      : null,
                   ]}>
-                  {oauthBusyProvider === 'google' ? (
-                    <ActivityIndicator size="small" color="#1F2937" />
-                  ) : (
-                    <GoogleLogoIcon size={20} />
-                  )}
-                  <Text style={styles.googleButtonText}>Tiếp tục với Google</Text>
-                </Pressable>
-
-                <Pressable
-                  onPress={() => handleOAuth('github')}
-                  disabled={anyOAuthBusy || submitting}
-                  accessibilityRole="button"
-                  accessibilityLabel="Tiếp tục với GitHub"
-                  style={({ pressed }) => [
-                    styles.githubButton,
-                    Shadow.card,
-                    {
-                      borderColor: isDark ? 'rgba(255,255,255,0.18)' : '#24292F',
-                    },
-                    pressed && !anyOAuthBusy ? styles.pressedScale : null,
-                    (anyOAuthBusy || submitting) && styles.disabledOpacity,
-                  ]}>
-                  {oauthBusyProvider === 'github' ? (
-                    <ActivityIndicator size="small" color="#FFFFFF" />
-                  ) : (
-                    <GitHubLogoIcon size={20} color="#FFFFFF" />
-                  )}
-                  <Text style={styles.githubButtonText}>Tiếp tục với GitHub</Text>
-                </Pressable>
-
-                <Text style={[styles.oauthMicroCaption, { color: theme.textMuted }]}>
-                  Tài khoản đã đăng ký bấm 1 chạm để vào ngay · Tài khoản mới tự mở bước tạo hồ sơ
-                </Text>
-
-                {oauthNotEnabledName ? (
-                  <InlineCallout
-                    tone="info"
-                    icon="information-circle"
-                    title={`Đăng nhập ${oauthNotEnabledName} đang chờ bật trên máy chủ`}
-                    message={`Quản trị viên cần bật nhà cung cấp ${oauthNotEnabledName} trong Supabase Dashboard (Authentication → Providers). Trong lúc chờ, bạn vẫn đăng nhập / đăng ký ngay bằng Gmail & Mật khẩu hoặc Mã ID lớp bên dưới!`}
-                    onDismiss={() => setOauthNotEnabledName(null)}
+                  <Ionicons
+                    name={item.icon}
+                    size={15}
+                    color={active ? theme.accent : theme.textMuted}
                   />
-                ) : null}
-              </View>
+                  <Text
+                    style={[
+                      styles.segmentedTabText,
+                      { color: active ? theme.text : theme.textSecondary },
+                    ]}
+                    numberOfLines={1}>
+                    {item.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
 
-              {/* Sleek Divider */}
-              <View style={styles.dividerRow}>
-                <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
-                <Text style={[styles.dividerText, { color: theme.textMuted }]}>
-                  hoặc tiếp tục bằng Gmail / Mã ID
-                </Text>
-                <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
-              </View>
-
-              {/* Clean Segmented Switch: Đăng nhập | Tạo tài khoản mới */}
+          {/* Main Login Form */}
+          {subView === 'login' ? (
+            <View style={styles.formStack}>
+              {/* Invisible Shield v3 Honeypot field */}
               <View
-                style={[
-                  styles.segmentedControl,
-                  {
-                    backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : theme.backgroundElement,
-                    borderColor: isDark ? 'rgba(255,255,255,0.1)' : theme.border,
-                  },
-                ]}>
+                accessible={false}
+                importantForAccessibility="no-hide-descendants"
+                pointerEvents="none"
+                style={{ position: 'absolute', left: -9999, width: 1, height: 1, opacity: 0 }}>
+                <TextInput
+                  value={authHpTrap}
+                  onChangeText={setAuthHpTrap}
+                  autoComplete="off"
+                  tabIndex={-1}
+                  placeholder="company_website"
+                />
+              </View>
+              {/* Role Selector Pill */}
+              <View style={styles.twoColRow}>
                 {(
                   [
-                    { key: 'login', label: 'Đăng nhập', icon: 'log-in-outline' },
-                    { key: 'register', label: 'Tạo tài khoản mới', icon: 'sparkles-outline' },
+                    { key: 'student', label: 'Học sinh', icon: 'school-outline' },
+                    { key: 'teacher', label: 'Giáo viên', icon: 'shield-checkmark-outline' },
                   ] as const
-                ).map((item) => {
-                  const active = subView === item.key;
+                ).map((opt) => {
+                  const selected = loginRole === opt.key;
                   return (
                     <Pressable
-                      key={item.key}
-                      onPress={() => switchSubView(item.key)}
+                      key={opt.key}
+                      onPress={() => {
+                        triggerHaptic('light');
+                        setLoginRole(opt.key);
+                        setLocalError(null);
+                        setUnconfirmedLoginEmail(null);
+                        auth.clearError();
+                      }}
                       accessibilityRole="button"
-                      accessibilityLabel={item.label}
+                      accessibilityLabel={`Đăng nhập vai trò ${opt.label}`}
                       style={[
-                        styles.segmentedTab,
-                        active
-                          ? [styles.segmentedTabActive, { backgroundColor: theme.card }, Shadow.card]
-                          : null,
+                        styles.genderPill,
+                        {
+                          backgroundColor: selected
+                            ? theme.accentSoft
+                            : isDark
+                              ? '#1C2433'
+                              : theme.card,
+                          borderColor: selected
+                            ? theme.accent
+                            : isDark
+                              ? '#253044'
+                              : '#E2E8F0',
+                        },
                       ]}>
                       <Ionicons
-                        name={item.icon}
+                        name={opt.icon}
                         size={15}
-                        color={active ? theme.accent : theme.textMuted}
+                        color={selected ? theme.accent : theme.textMuted}
                       />
                       <Text
                         style={[
-                          styles.segmentedTabText,
-                          { color: active ? theme.text : theme.textSecondary },
-                        ]}
-                        numberOfLines={1}>
-                        {item.label}
+                          styles.genderLabel,
+                          { color: selected ? theme.accentText : theme.textSecondary },
+                        ]}>
+                        {opt.label}
                       </Text>
                     </Pressable>
                   );
                 })}
               </View>
 
-              {/* Main Login Form */}
-              {subView === 'login' ? (
-                <View style={styles.formStack}>
-                  {/* Invisible Shield v3 Honeypot field */}
-                  <View
-                    accessible={false}
-                    importantForAccessibility="no-hide-descendants"
-                    pointerEvents="none"
-                    style={{ position: 'absolute', left: -9999, width: 1, height: 1, opacity: 0 }}>
-                    <TextInput
-                      value={authHpTrap}
-                      onChangeText={setAuthHpTrap}
-                      autoComplete="off"
-                      tabIndex={-1}
-                      placeholder="company_website"
-                    />
-                  </View>
-                  {/* Role Selector Pill */}
-                  <View style={styles.twoColRow}>
-                    {(
-                      [
-                        { key: 'student', label: 'Học sinh', icon: 'school-outline' },
-                        { key: 'teacher', label: 'Giáo viên', icon: 'shield-checkmark-outline' },
-                      ] as const
-                    ).map((opt) => {
-                      const selected = loginRole === opt.key;
-                      return (
-                        <Pressable
-                          key={opt.key}
-                          onPress={() => {
-                            triggerHaptic('light');
-                            setLoginRole(opt.key);
-                            setLocalError(null);
-                            setUnconfirmedLoginEmail(null);
-                            auth.clearError();
-                          }}
-                          accessibilityRole="button"
-                          accessibilityLabel={`Đăng nhập vai trò ${opt.label}`}
-                          style={[
-                            styles.genderPill,
-                            {
-                              backgroundColor: selected ? theme.accentSoft : theme.card,
-                              borderColor: selected ? theme.accent : theme.border,
-                            },
-                          ]}>
-                          <Ionicons
-                            name={opt.icon}
-                            size={16}
-                            color={selected ? theme.accent : theme.textMuted}
-                          />
-                          <Text
-                            style={[
-                              styles.genderLabel,
-                              { color: selected ? theme.accentText : theme.textSecondary },
-                            ]}>
-                            {opt.label}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
+              <AuthInput
+                label="Gmail hoặc Mã ID lớp"
+                value={loginIdentifier}
+                onChangeText={(v) => {
+                  setLoginIdentifier(v);
+                  setLocalError(null);
+                  setUnconfirmedLoginEmail(null);
+                }}
+                placeholder={
+                  loginRole === 'student'
+                    ? 'ten@gmail.com hoặc 10T4-01'
+                    : 'ten@gmail.com hoặc GVCN-01 (để trống nếu dùng mã GV)'
+                }
+                icon={identifierIsEmail ? 'mail-outline' : 'id-card-outline'}
+                keyboardType={identifierIsEmail ? 'email-address' : 'default'}
+                autoCapitalize="none"
+                autoComplete="username"
+              />
 
-                  <AuthInput
-                    label="Gmail hoặc Mã ID lớp"
-                    value={loginIdentifier}
-                    onChangeText={(v) => {
-                      setLoginIdentifier(v);
-                      setLocalError(null);
-                      setUnconfirmedLoginEmail(null);
-                    }}
-                    placeholder={
-                      loginRole === 'student'
-                        ? 'ten@gmail.com hoặc 10T4-01'
-                        : 'ten@gmail.com hoặc GVCN-01 (để trống nếu dùng mã GV)'
-                    }
-                    icon={identifierIsEmail ? 'mail-outline' : 'id-card-outline'}
-                    keyboardType={identifierIsEmail ? 'email-address' : 'default'}
-                    autoCapitalize="none"
-                    autoComplete="username"
-                  />
+              <AuthInput
+                label="Mật khẩu"
+                value={loginPassword}
+                onChangeText={(v) => {
+                  setLoginPassword(v);
+                  setLocalError(null);
+                }}
+                placeholder={
+                  loginRole === 'teacher' && !loginIdentifier.trim()
+                    ? 'Nhập mật khẩu cá nhân hoặc mã mời giáo viên'
+                    : 'Nhập mật khẩu của bạn'
+                }
+                icon="lock-closed-outline"
+                secure
+                showPassword={showLoginPw}
+                onToggleShowPassword={() => setShowLoginPw((v) => !v)}
+                autoComplete="password"
+                returnKeyType="done"
+                onSubmitEditing={handleLogin}
+                rightElement={
+                  <Pressable
+                    onPress={() => switchSubView('forgot')}
+                    hitSlop={8}
+                    accessibilityRole="button"
+                    accessibilityLabel="Quên mật khẩu">
+                    <Text style={[styles.forgotLinkText, { color: theme.accent }]}>
+                      Quên mật khẩu?
+                    </Text>
+                  </Pressable>
+                }
+              />
 
-                  <AuthInput
-                    label="Mật khẩu"
-                    value={loginPassword}
-                    onChangeText={(v) => {
-                      setLoginPassword(v);
-                      setLocalError(null);
-                    }}
-                    placeholder={
-                      loginRole === 'teacher' && !loginIdentifier.trim()
-                        ? 'Nhập mật khẩu cá nhân hoặc mã mời giáo viên'
-                        : 'Nhập mật khẩu của bạn'
-                    }
-                    icon="lock-closed-outline"
-                    secure
-                    showPassword={showLoginPw}
-                    onToggleShowPassword={() => setShowLoginPw((v) => !v)}
-                    autoComplete="password"
-                    returnKeyType="done"
-                    onSubmitEditing={handleLogin}
-                    rightElement={
+              {unconfirmedLoginEmail ? (
+                <InlineCallout
+                  tone="warning"
+                  icon="mail-unread"
+                  title="Gmail chưa được xác nhận"
+                  message={`Tài khoản ${unconfirmedLoginEmail} cần xác nhận liên kết trong Gmail trước khi đăng nhập lần đầu.`}
+                  actionLabel={
+                    loginResendCooldown.remaining > 0
+                      ? `Gửi lại sau (${loginResendCooldown.remaining}s)`
+                      : resendingLoginConfirm
+                        ? 'Đang gửi lại...'
+                        : 'Gửi lại email xác nhận'
+                  }
+                  actionDisabled={loginResendCooldown.remaining > 0 || resendingLoginConfirm}
+                  onAction={handleResendUnconfirmedLogin}
+                />
+              ) : localError || auth.error ? (
+                <InlineCallout
+                  tone="danger"
+                  icon="alert-circle"
+                  message={localError ?? auth.error ?? ''}
+                  onDismiss={() => {
+                    setLocalError(null);
+                    auth.clearError();
+                  }}
+                />
+              ) : null}
+
+              <GradientSubmitButton
+                label="Đăng nhập ngay"
+                icon="arrow-forward"
+                loading={submitting || auth.busy}
+                onPress={handleLogin}
+              />
+            </View>
+          ) : (
+            /* Main Register Form */
+            <View style={styles.formStack}>
+              {/* 3-Role Selector */}
+              <View style={styles.fieldGroup}>
+                <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
+                  Vai trò đăng ký
+                </Text>
+                <View style={styles.roleThreeGrid}>
+                  {(
+                    [
+                      { key: 'student', label: 'Học sinh 10T4', icon: 'school-outline' },
+                      { key: 'subject_teacher', label: 'GV Bộ môn', icon: 'book-outline' },
+                      {
+                        key: 'teacher',
+                        label: 'GV Chủ nhiệm',
+                        icon: 'shield-checkmark-outline',
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const selected = regRole === item.key;
+                    return (
                       <Pressable
-                        onPress={() => switchSubView('forgot')}
-                        hitSlop={8}
+                        key={item.key}
+                        onPress={() => {
+                          triggerHaptic('light');
+                          if ((regRole === 'student') !== (item.key === 'student')) {
+                            setRegLoginId('');
+                          }
+                          setRegRole(item.key);
+                          setLocalError(null);
+                          auth.clearError();
+                        }}
                         accessibilityRole="button"
-                        accessibilityLabel="Quên mật khẩu">
-                        <Text style={[styles.forgotLinkText, { color: theme.accent }]}>
-                          Quên mật khẩu?
+                        accessibilityLabel={`Đăng ký vai trò ${item.label}`}
+                        style={[
+                          styles.roleCardPill,
+                          {
+                            backgroundColor: selected
+                              ? theme.accentSoft
+                              : isDark
+                                ? '#1C2433'
+                                : theme.card,
+                            borderColor: selected
+                              ? theme.accent
+                              : isDark
+                                ? '#253044'
+                                : '#E2E8F0',
+                          },
+                        ]}>
+                        <Ionicons
+                          name={item.icon}
+                          size={16}
+                          color={selected ? theme.accent : theme.textMuted}
+                        />
+                        <Text
+                          style={[
+                            styles.roleCardLabel,
+                            { color: selected ? theme.accentText : theme.textSecondary },
+                          ]}
+                          numberOfLines={1}>
+                          {item.label}
                         </Text>
                       </Pressable>
-                    }
-                  />
-
-                  {unconfirmedLoginEmail ? (
-                    <InlineCallout
-                      tone="warning"
-                      icon="mail-unread"
-                      title="Gmail chưa được xác nhận"
-                      message={`Tài khoản ${unconfirmedLoginEmail} cần xác nhận liên kết trong Gmail trước khi đăng nhập lần đầu.`}
-                      actionLabel={
-                        loginResendCooldown.remaining > 0
-                          ? `Gửi lại sau (${loginResendCooldown.remaining}s)`
-                          : resendingLoginConfirm
-                            ? 'Đang gửi lại...'
-                            : 'Gửi lại email xác nhận'
-                      }
-                      actionDisabled={loginResendCooldown.remaining > 0 || resendingLoginConfirm}
-                      onAction={handleResendUnconfirmedLogin}
-                    />
-                  ) : localError || auth.error ? (
-                    <InlineCallout
-                      tone="danger"
-                      icon="alert-circle"
-                      message={localError ?? auth.error ?? ''}
-                      onDismiss={() => {
-                        setLocalError(null);
-                        auth.clearError();
-                      }}
-                    />
-                  ) : null}
-
-                  <GradientSubmitButton
-                    label="Đăng nhập ngay"
-                    icon="arrow-forward"
-                    loading={submitting || auth.busy}
-                    onPress={handleLogin}
-                  />
+                    );
+                  })}
                 </View>
-              ) : (
-                /* Main Register Form */
-                <View style={styles.formStack}>
-                  {/* 3-Role Selector */}
+              </View>
+
+              <AuthInput
+                label="Email (Gmail)"
+                value={regEmail}
+                onChangeText={(v) => {
+                  setRegEmail(v);
+                  setLocalError(null);
+                }}
+                placeholder="ten@gmail.com"
+                icon="mail-outline"
+                keyboardType="email-address"
+                autoCapitalize="none"
+                autoComplete="email"
+                error={
+                  regEmail.trim().length > 3 && !isValidEmail(regEmail)
+                    ? 'Định dạng Gmail chưa hợp lệ.'
+                    : null
+                }
+                hint="Dùng để đăng nhập, đồng bộ đa thiết bị & khôi phục mật khẩu riêng tư."
+              />
+
+              <View style={styles.fieldWithMeter}>
+                <AuthInput
+                  label="Mật khẩu"
+                  value={regPassword}
+                  onChangeText={(v) => {
+                    setRegPassword(v);
+                    setLocalError(null);
+                  }}
+                  placeholder="Tối thiểu 6 ký tự"
+                  icon="lock-closed-outline"
+                  secure
+                  showPassword={showRegPw}
+                  onToggleShowPassword={() => setShowRegPw((v) => !v)}
+                  autoComplete="new-password"
+                />
+                <PasswordStrengthMeter password={regPassword} />
+              </View>
+
+              <AuthInput
+                label="Xác nhận mật khẩu"
+                value={regConfirmPassword}
+                onChangeText={(v) => {
+                  setRegConfirmPassword(v);
+                  setLocalError(null);
+                }}
+                placeholder="Nhập lại mật khẩu"
+                icon="shield-checkmark-outline"
+                secure
+                showPassword={showRegConfirmPw}
+                onToggleShowPassword={() => setShowRegConfirmPw((v) => !v)}
+                autoComplete="new-password"
+                error={
+                  regConfirmPassword.length > 0 &&
+                  regPassword.trim() !== regConfirmPassword.trim()
+                    ? 'Mật khẩu xác nhận chưa khớp.'
+                    : null
+                }
+                hint={
+                  regConfirmPassword.length > 0 &&
+                  regPassword.trim() === regConfirmPassword.trim()
+                    ? '✓ Mật khẩu xác nhận trùng khớp'
+                    : undefined
+                }
+              />
+
+              <AuthInput
+                label="Họ và tên"
+                value={regName}
+                onChangeText={(v) => {
+                  setRegName(v);
+                  setLocalError(null);
+                }}
+                placeholder={
+                  regRole === 'student' ? 'VD: Nguyễn Minh Anh' : 'VD: Thầy / Cô Nguyễn Văn A'
+                }
+                icon="person-outline"
+                autoCapitalize="words"
+                autoComplete="name"
+              />
+
+              {regRole === 'student' ? (
+                <>
                   <View style={styles.fieldGroup}>
                     <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
-                      Vai trò đăng ký
+                      Tổ sinh hoạt
                     </Text>
-                    <View style={styles.roleThreeGrid}>
+                    <View style={styles.chipWrap}>
+                      {GROUP_PRESETS.map((g) => (
+                        <Chip
+                          key={g}
+                          label={g}
+                          selected={regGroup === g}
+                          onPress={() => {
+                            triggerHaptic('light');
+                            setRegGroup(g);
+                          }}
+                        />
+                      ))}
+                    </View>
+                  </View>
+
+                  <View style={styles.fieldGroup}>
+                    <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
+                      Giới tính
+                    </Text>
+                    <View style={styles.twoColRow}>
                       {(
                         [
-                          { key: 'student', label: 'Học sinh 10T4', icon: 'school-outline' },
-                          { key: 'subject_teacher', label: 'GV Bộ môn', icon: 'book-outline' },
-                          {
-                            key: 'teacher',
-                            label: 'GV Chủ nhiệm',
-                            icon: 'shield-checkmark-outline',
-                          },
+                          { key: 'male', label: 'Nam', icon: 'male-outline' },
+                          { key: 'female', label: 'Nữ', icon: 'female-outline' },
                         ] as const
-                      ).map((item) => {
-                        const selected = regRole === item.key;
+                      ).map((opt) => {
+                        const selected = regGender === opt.key;
                         return (
                           <Pressable
-                            key={item.key}
+                            key={opt.key}
                             onPress={() => {
                               triggerHaptic('light');
-                              if ((regRole === 'student') !== (item.key === 'student')) {
-                                setRegLoginId('');
-                              }
-                              setRegRole(item.key);
-                              setLocalError(null);
-                              auth.clearError();
+                              setRegGender(opt.key);
                             }}
                             accessibilityRole="button"
-                            accessibilityLabel={`Đăng ký vai trò ${item.label}`}
+                            accessibilityLabel={`Chọn giới tính ${opt.label}`}
                             style={[
-                              styles.roleCardPill,
+                              styles.genderPill,
                               {
                                 backgroundColor: selected
                                   ? theme.accentSoft
                                   : isDark
-                                    ? 'rgba(255,255,255,0.04)'
+                                    ? '#1C2433'
                                     : theme.card,
-                                borderColor: selected ? theme.accent : theme.border,
+                                borderColor: selected
+                                  ? theme.accent
+                                  : isDark
+                                    ? '#253044'
+                                    : '#E2E8F0',
                               },
                             ]}>
                             <Ionicons
-                              name={item.icon}
-                              size={16}
+                              name={opt.icon}
+                              size={15}
                               color={selected ? theme.accent : theme.textMuted}
                             />
                             <Text
                               style={[
-                                styles.roleCardLabel,
+                                styles.genderLabel,
                                 { color: selected ? theme.accentText : theme.textSecondary },
-                              ]}
-                              numberOfLines={1}>
-                              {item.label}
+                              ]}>
+                              {opt.label}
                             </Text>
                           </Pressable>
                         );
                       })}
                     </View>
                   </View>
-
-                  <AuthInput
-                    label="Email (Gmail)"
-                    value={regEmail}
-                    onChangeText={(v) => {
-                      setRegEmail(v);
-                      setLocalError(null);
-                    }}
-                    placeholder="ten@gmail.com"
-                    icon="mail-outline"
-                    keyboardType="email-address"
-                    autoCapitalize="none"
-                    autoComplete="email"
-                    error={
-                      regEmail.trim().length > 3 && !isValidEmail(regEmail)
-                        ? 'Định dạng Gmail chưa hợp lệ.'
-                        : null
-                    }
-                    hint="Dùng để đăng nhập, đồng bộ đa thiết bị & khôi phục mật khẩu riêng tư."
-                  />
-
-                  <View style={styles.fieldWithMeter}>
-                    <AuthInput
-                      label="Mật khẩu"
-                      value={regPassword}
-                      onChangeText={(v) => {
-                        setRegPassword(v);
-                        setLocalError(null);
-                      }}
-                      placeholder="Tối thiểu 6 ký tự"
-                      icon="lock-closed-outline"
-                      secure
-                      showPassword={showRegPw}
-                      onToggleShowPassword={() => setShowRegPw((v) => !v)}
-                      autoComplete="new-password"
-                    />
-                    <PasswordStrengthMeter password={regPassword} />
-                  </View>
-
-                  <AuthInput
-                    label="Xác nhận mật khẩu"
-                    value={regConfirmPassword}
-                    onChangeText={(v) => {
-                      setRegConfirmPassword(v);
-                      setLocalError(null);
-                    }}
-                    placeholder="Nhập lại mật khẩu"
-                    icon="shield-checkmark-outline"
-                    secure
-                    showPassword={showRegConfirmPw}
-                    onToggleShowPassword={() => setShowRegConfirmPw((v) => !v)}
-                    autoComplete="new-password"
-                    error={
-                      regConfirmPassword.length > 0 &&
-                      regPassword.trim() !== regConfirmPassword.trim()
-                        ? 'Mật khẩu xác nhận chưa khớp.'
-                        : null
-                    }
-                    hint={
-                      regConfirmPassword.length > 0 &&
-                      regPassword.trim() === regConfirmPassword.trim()
-                        ? '✓ Mật khẩu xác nhận trùng khớp'
-                        : undefined
-                    }
-                  />
-
-                  <AuthInput
-                    label="Họ và tên"
-                    value={regName}
-                    onChangeText={(v) => {
-                      setRegName(v);
-                      setLocalError(null);
-                    }}
-                    placeholder={
-                      regRole === 'student' ? 'VD: Nguyễn Minh Anh' : 'VD: Thầy / Cô Nguyễn Văn A'
-                    }
-                    icon="person-outline"
-                    autoCapitalize="words"
-                    autoComplete="name"
-                  />
-
-                  {regRole === 'student' ? (
-                    <>
-                      <View style={styles.fieldGroup}>
-                        <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
-                          Tổ sinh hoạt
-                        </Text>
-                        <View style={styles.chipWrap}>
-                          {GROUP_PRESETS.map((g) => (
-                            <Chip
-                              key={g}
-                              label={g}
-                              selected={regGroup === g}
-                              onPress={() => {
-                                triggerHaptic('light');
-                                setRegGroup(g);
-                              }}
-                            />
-                          ))}
-                        </View>
-                      </View>
-
-                      <View style={styles.fieldGroup}>
-                        <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
-                          Giới tính
-                        </Text>
-                        <View style={styles.twoColRow}>
-                          {(
-                            [
-                              { key: 'male', label: 'Nam', icon: 'male-outline' },
-                              { key: 'female', label: 'Nữ', icon: 'female-outline' },
-                            ] as const
-                          ).map((opt) => {
-                            const selected = regGender === opt.key;
-                            return (
-                              <Pressable
-                                key={opt.key}
-                                onPress={() => {
-                                  triggerHaptic('light');
-                                  setRegGender(opt.key);
-                                }}
-                                accessibilityRole="button"
-                                accessibilityLabel={`Chọn giới tính ${opt.label}`}
-                                style={[
-                                  styles.genderPill,
-                                  {
-                                    backgroundColor: selected ? theme.accentSoft : theme.card,
-                                    borderColor: selected ? theme.accent : theme.border,
-                                  },
-                                ]}>
-                                <Ionicons
-                                  name={opt.icon}
-                                  size={16}
-                                  color={selected ? theme.accent : theme.textMuted}
-                                />
-                                <Text
-                                  style={[
-                                    styles.genderLabel,
-                                    { color: selected ? theme.accentText : theme.textSecondary },
-                                  ]}>
-                                  {opt.label}
-                                </Text>
-                              </Pressable>
-                            );
-                          })}
-                        </View>
-                      </View>
-                    </>
-                  ) : (
-                    <>
-                      {regRole === 'subject_teacher' ? (
-                        <View style={styles.fieldGroup}>
-                          <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
-                            Bộ môn giảng dạy
-                          </Text>
-                          <View style={styles.chipWrap}>
-                            {SUBJECT_TEACHER_PRESETS.map((preset) => (
-                              <Chip
-                                key={preset.subject}
-                                label={`${preset.emoji} ${preset.subject}`}
-                                selected={!regCustomSubject.trim() && regSubject === preset.subject}
-                                onPress={() => {
-                                  triggerHaptic('light');
-                                  setRegSubject(preset.subject);
-                                  setRegCustomSubject('');
-                                }}
-                              />
-                            ))}
-                          </View>
-                          <AuthInput
-                            value={regCustomSubject}
-                            onChangeText={setRegCustomSubject}
-                            placeholder="Hoặc nhập tên bộ môn khác..."
-                            icon="create-outline"
-                            autoCapitalize="sentences"
+                </>
+              ) : (
+                <>
+                  {regRole === 'subject_teacher' ? (
+                    <View style={styles.fieldGroup}>
+                      <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
+                        Bộ môn giảng dạy
+                      </Text>
+                      <View style={styles.chipWrap}>
+                        {SUBJECT_TEACHER_PRESETS.map((preset) => (
+                          <Chip
+                            key={preset.subject}
+                            label={`${preset.emoji} ${preset.subject}`}
+                            selected={!regCustomSubject.trim() && regSubject === preset.subject}
+                            onPress={() => {
+                              triggerHaptic('light');
+                              setRegSubject(preset.subject);
+                              setRegCustomSubject('');
+                            }}
                           />
-                        </View>
-                      ) : null}
-
+                        ))}
+                      </View>
                       <AuthInput
-                        label="Mã mời giáo viên"
-                        value={regAccessCode}
-                        onChangeText={(v) => {
-                          setRegAccessCode(v);
-                          setLocalError(null);
-                        }}
-                        placeholder="Nhập mã mời giáo viên do GVCN cấp"
-                        icon="key-outline"
-                        secure
-                        showPassword={showRegAccessCode}
-                        onToggleShowPassword={() => setShowRegAccessCode((v) => !v)}
-                        hint="Xác thực trên máy chủ — chỉ Giáo viên có mã mời hợp lệ mới đăng ký được."
+                        value={regCustomSubject}
+                        onChangeText={setRegCustomSubject}
+                        placeholder="Hoặc nhập tên bộ môn khác..."
+                        icon="create-outline"
+                        autoCapitalize="sentences"
                       />
-                    </>
-                  )}
-
-                  {/* Optional Editable Class ID */}
-                  <AuthInput
-                    label="Mã ID lớp (tùy chọn)"
-                    value={regLoginId}
-                    onChangeText={(v) => {
-                      setRegLoginId(v.toUpperCase());
-                      setLocalError(null);
-                    }}
-                    placeholder={
-                      regRole === 'student'
-                        ? 'VD: 10T4-01 (để trống tự cấp)'
-                        : 'VD: GVCN-01 (để trống tự cấp)'
-                    }
-                    icon="id-card-outline"
-                    autoCapitalize="characters"
-                    rightElement={
-                      <Pressable
-                        onPress={handleSuggestRegId}
-                        disabled={suggestingRegId}
-                        accessibilityRole="button"
-                        accessibilityLabel="Gợi ý Mã ID lớp"
-                        style={({ pressed }) => [
-                          styles.suggestPill,
-                          { backgroundColor: theme.accentSoft, borderColor: `${theme.accent}35` },
-                          pressed && styles.pressedOpacity,
-                        ]}>
-                        <Ionicons name="sparkles" size={12} color={theme.accent} />
-                        <Text style={[styles.suggestPillText, { color: theme.accentText }]}>
-                          {suggestingRegId ? 'Đang tạo...' : 'Gợi ý ID'}
-                        </Text>
-                      </Pressable>
-                    }
-                    error={
-                      regIdCheck.status === 'invalid'
-                        ? regIdCheck.validationError
-                        : regIdCheck.status === 'taken'
-                          ? 'Mã ID này đã có người dùng — hãy bấm Gợi ý ID.'
-                          : null
-                    }
-                    hint={
-                      regIdCheck.status === 'available'
-                        ? '✓ Mã ID khả dụng'
-                        : regIdCheck.status === 'checking'
-                          ? 'Đang kiểm tra Mã ID...'
-                          : 'Để trống hệ thống tự cấp Mã ID lớp đẹp nhất cho bạn.'
-                    }
-                  />
-
-                  {localError || auth.error ? (
-                    <InlineCallout
-                      tone="danger"
-                      icon="alert-circle"
-                      message={localError ?? auth.error ?? ''}
-                      onDismiss={() => {
-                        setLocalError(null);
-                        auth.clearError();
-                      }}
-                    />
+                    </View>
                   ) : null}
 
-                  <GradientSubmitButton
-                    label="Tạo tài khoản & Cập nhật tên lên lớp ✨"
-                    loading={submitting || auth.busy}
-                    onPress={handleRegister}
+                  <AuthInput
+                    label="Mã mời giáo viên"
+                    value={regAccessCode}
+                    onChangeText={(v) => {
+                      setRegAccessCode(v);
+                      setLocalError(null);
+                    }}
+                    placeholder="Nhập mã mời giáo viên do GVCN cấp"
+                    icon="key-outline"
+                    secure
+                    showPassword={showRegAccessCode}
+                    onToggleShowPassword={() => setShowRegAccessCode((v) => !v)}
+                    hint="Xác thực trên máy chủ — chỉ Giáo viên có mã mời hợp lệ mới đăng ký được."
                   />
-                </View>
+                </>
               )}
-            </>
-          )}
-        </GlassAuthCard>
-      </FadeIn>
 
-      <FadeIn index={2}>
-        <Text style={[styles.footerNote, { color: theme.textMuted }]}>
-          Bảo mật chuẩn Supabase Auth · Tên & ảnh cập nhật trực tiếp toàn lớp 10T4
-        </Text>
-      </FadeIn>
+              {/* Optional Editable Class ID */}
+              <AuthInput
+                label="Mã ID lớp (tùy chọn)"
+                value={regLoginId}
+                onChangeText={(v) => {
+                  setRegLoginId(v.toUpperCase());
+                  setLocalError(null);
+                }}
+                placeholder={
+                  regRole === 'student'
+                    ? 'VD: 10T4-01 (để trống tự cấp)'
+                    : 'VD: GVCN-01 (để trống tự cấp)'
+                }
+                icon="id-card-outline"
+                autoCapitalize="characters"
+                rightElement={
+                  <Pressable
+                    onPress={handleSuggestRegId}
+                    disabled={suggestingRegId}
+                    accessibilityRole="button"
+                    accessibilityLabel="Gợi ý Mã ID lớp"
+                    style={({ pressed }) => [
+                      styles.suggestPill,
+                      { backgroundColor: theme.accentSoft, borderColor: `${theme.accent}35` },
+                      pressed && styles.pressedOpacity,
+                    ]}>
+                    <Ionicons name="sparkles" size={12} color={theme.accent} />
+                    <Text style={[styles.suggestPillText, { color: theme.accentText }]}>
+                      {suggestingRegId ? 'Đang tạo...' : 'Gợi ý ID'}
+                    </Text>
+                  </Pressable>
+                }
+                error={
+                  regIdCheck.status === 'invalid'
+                    ? regIdCheck.validationError
+                    : regIdCheck.status === 'taken'
+                      ? 'Mã ID này đã có người dùng — hãy bấm Gợi ý ID.'
+                      : null
+                }
+                hint={
+                  regIdCheck.status === 'available'
+                    ? '✓ Mã ID khả dụng'
+                    : regIdCheck.status === 'checking'
+                      ? 'Đang kiểm tra Mã ID...'
+                      : 'Để trống hệ thống tự cấp Mã ID lớp đẹp nhất cho bạn.'
+                }
+              />
+
+              {localError || auth.error ? (
+                <InlineCallout
+                  tone="danger"
+                  icon="alert-circle"
+                  message={localError ?? auth.error ?? ''}
+                  onDismiss={() => {
+                    setLocalError(null);
+                    auth.clearError();
+                  }}
+                />
+              ) : null}
+
+              <GradientSubmitButton
+                label="Tạo tài khoản & Cập nhật tên lên lớp ✨"
+                loading={submitting || auth.busy}
+                onPress={handleRegister}
+              />
+            </View>
+          )}
+        </>
+      )}
+    </>
+  );
+
+  return (
+    <AuthBackdrop wide={isDesktopSplit}>
+      {isDesktopSplit ? (
+        <>
+          <FadeIn index={0} style={styles.desktopShowcaseCol}>
+            <DesktopBrandShowcase
+              isCloudSyncEnabled={auth.isCloudSyncEnabled}
+              studentCount={auth.studentAccountCount}
+              teacherCount={auth.teacherAccountCount}
+            />
+          </FadeIn>
+
+          <FadeIn index={1} style={styles.desktopCardCol}>
+            <AuthCard>{cardContent}</AuthCard>
+            <Text style={[styles.footerNote, { color: theme.textMuted }]}>
+              Bảo mật chuẩn Supabase Auth · Tên & ảnh cập nhật trực tiếp toàn lớp 10T4
+            </Text>
+          </FadeIn>
+        </>
+      ) : (
+        <>
+          <FadeIn index={0}>
+            <BrandHeroHeader
+              isCloudSyncEnabled={auth.isCloudSyncEnabled}
+              studentCount={auth.studentAccountCount}
+              teacherCount={auth.teacherAccountCount}
+            />
+          </FadeIn>
+
+          <FadeIn index={1}>
+            <AuthCard compact>{cardContent}</AuthCard>
+          </FadeIn>
+
+          <FadeIn index={2}>
+            <Text style={[styles.footerNote, { color: theme.textMuted }]}>
+              Bảo mật chuẩn Supabase Auth · Tên & ảnh cập nhật trực tiếp toàn lớp 10T4
+            </Text>
+          </FadeIn>
+        </>
+      )}
     </AuthBackdrop>
   );
 }
@@ -2767,53 +2976,136 @@ const styles = StyleSheet.create({
   flex: {
     flex: 1,
   },
-  ambientLayer: {
+  themeToggleBtn: {
     position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    overflow: 'hidden',
-  },
-  topGlowRibbon: {
-    position: 'absolute',
-    top: -60,
-    left: -40,
-    right: -40,
-    height: 290,
-    borderBottomLeftRadius: 160,
-    borderBottomRightRadius: 160,
-  },
-  glowOrbLeft: {
-    position: 'absolute',
-    top: 90,
-    left: -90,
-    width: 240,
-    height: 240,
-    borderRadius: 120,
-  },
-  glowOrbRight: {
-    position: 'absolute',
-    bottom: 60,
-    right: -100,
-    width: 260,
-    height: 260,
-    borderRadius: 130,
+    right: 16,
+    zIndex: 20,
+    width: 38,
+    height: 38,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   scrollContent: {
     flexGrow: 1,
     justifyContent: 'center',
     paddingHorizontal: Spacing.three,
   },
+  scrollContentDesktop: {
+    paddingHorizontal: 32,
+    paddingVertical: 24,
+  },
   centerColumn: {
     width: '100%',
-    maxWidth: 460,
+    maxWidth: 440,
     alignSelf: 'center',
-    gap: 16,
+    gap: 14,
+  },
+  desktopSplitContainer: {
+    width: '100%',
+    maxWidth: 1020,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 56,
+  },
+  desktopShowcaseCol: {
+    flex: 1,
+    maxWidth: 520,
+    minWidth: 0,
+  },
+  desktopCardCol: {
+    width: 420,
+    flexShrink: 0,
+    gap: 12,
+  },
+  showcaseWrap: {
+    gap: 18,
+  },
+  showcaseBrandRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 12,
+  },
+  showcaseLogoIcon: {
+    width: 56,
+    height: 56,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  showcaseLogoText: {
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: '900',
+    letterSpacing: 0.4,
+  },
+  showcaseBadgePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  showcaseBadgeText: {
+    fontSize: 12.5,
+    fontWeight: '800',
+  },
+  showcaseHeadlineBlock: {
+    gap: 10,
+  },
+  showcaseHeadline: {
+    fontSize: 38,
+    lineHeight: 44,
+    fontWeight: '900',
+    letterSpacing: -1.1,
+  },
+  showcaseSubtitle: {
+    fontSize: 15.5,
+    lineHeight: 23,
+    fontWeight: '500',
+  },
+  showcaseFeaturesList: {
+    gap: 14,
+    marginTop: 4,
+  },
+  showcaseFeatureRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 13,
+  },
+  showcaseFeatureIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  showcaseFeatureTextWrap: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  showcaseFeatureTitle: {
+    fontSize: 14.5,
+    fontWeight: '800',
+    letterSpacing: -0.1,
+  },
+  showcaseFeatureDesc: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '500',
   },
   brandHeader: {
-    gap: 12,
+    gap: 8,
     paddingHorizontal: 2,
+    paddingRight: 48,
   },
   brandBadgeRow: {
     flexDirection: 'row',
@@ -2821,37 +3113,56 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   brandLogoMark: {
-    width: 50,
-    height: 50,
-    borderRadius: 16,
+    width: 44,
+    height: 44,
+    borderRadius: 14,
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.34)',
   },
   brandLogoText: {
     color: '#FFFFFF',
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '900',
-    letterSpacing: 0.5,
+    letterSpacing: 0.4,
   },
   brandTitleWrap: {
     flex: 1,
+    minWidth: 0,
     gap: 2,
+  },
+  mobileTitleLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
   },
   brandTitle: {
     fontSize: 20,
     fontWeight: '900',
-    letterSpacing: -0.3,
+    letterSpacing: -0.4,
   },
   brandSubtitle: {
-    fontSize: 12.5,
+    fontSize: 12,
     fontWeight: '600',
+  },
+  mobileLiveBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  mobileLiveBadgeText: {
+    fontSize: 10.5,
+    fontWeight: '700',
   },
   statusPillRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 8,
+    marginTop: 2,
   },
   statusPill: {
     flexDirection: 'row',
@@ -2871,22 +3182,18 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: '700',
   },
-  glassCard: {
-    borderRadius: 28,
+  socialCard: {
+    borderRadius: 24,
     borderWidth: 1,
-    padding: 22,
+    padding: 24,
     overflow: 'hidden',
   },
-  glassTopHighlight: {
-    position: 'absolute',
-    top: 0,
-    left: 28,
-    right: 28,
-    height: 2,
-    borderRadius: 1,
+  socialCardCompact: {
+    borderRadius: 22,
+    padding: 20,
   },
   topBannerSpacing: {
-    marginBottom: 14,
+    marginBottom: 12,
   },
   loadingCardInner: {
     alignItems: 'center',
@@ -2894,19 +3201,17 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   loadingLogoOrb: {
-    width: 66,
-    height: 66,
-    borderRadius: 22,
+    width: 60,
+    height: 60,
+    borderRadius: 18,
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 1.5,
-    borderColor: 'rgba(255,255,255,0.35)',
   },
   loadingLogoText: {
     color: '#FFFFFF',
-    fontSize: 20,
+    fontSize: 18,
     fontWeight: '900',
-    letterSpacing: 0.6,
+    letterSpacing: 0.5,
   },
   loadingSpinner: {
     marginTop: 8,
@@ -2923,54 +3228,54 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   oauthHeroSection: {
-    gap: 10,
+    gap: 8,
   },
   googleButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 11,
-    minHeight: 52,
-    borderRadius: 16,
+    gap: 10,
+    minHeight: 44,
+    borderRadius: 12,
     backgroundColor: '#FFFFFF',
     borderWidth: 1,
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
   },
   googleButtonText: {
-    color: '#1F2937',
-    fontSize: 15,
-    fontWeight: '800',
+    color: '#0F172A',
+    fontSize: 14.5,
+    fontWeight: '700',
     letterSpacing: 0.1,
   },
   githubButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 11,
-    minHeight: 52,
-    borderRadius: 16,
-    backgroundColor: '#161B22',
+    gap: 10,
+    minHeight: 44,
+    borderRadius: 12,
+    backgroundColor: '#0F172A',
     borderWidth: 1,
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
   },
   githubButtonText: {
     color: '#FFFFFF',
-    fontSize: 15,
-    fontWeight: '800',
+    fontSize: 14.5,
+    fontWeight: '700',
     letterSpacing: 0.1,
   },
   oauthMicroCaption: {
-    fontSize: 11.5,
-    lineHeight: 16,
+    fontSize: 11,
+    lineHeight: 15,
     textAlign: 'center',
-    fontWeight: '600',
-    marginTop: 2,
+    fontWeight: '500',
+    marginTop: 1,
   },
   dividerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    marginVertical: 16,
+    marginVertical: 12,
   },
   dividerLine: {
     flex: 1,
@@ -2978,16 +3283,16 @@ const styles = StyleSheet.create({
   },
   dividerText: {
     fontSize: 11.5,
-    fontWeight: '700',
-    letterSpacing: 0.2,
+    fontWeight: '600',
+    letterSpacing: 0.1,
   },
   segmentedControl: {
     flexDirection: 'row',
-    padding: 4,
-    borderRadius: 16,
+    padding: 3,
+    borderRadius: 13,
     borderWidth: 1,
     gap: 4,
-    marginBottom: 16,
+    marginBottom: 12,
   },
   segmentedTab: {
     flex: 1,
@@ -2995,26 +3300,25 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    minHeight: 40,
+    minHeight: 36,
     paddingHorizontal: 10,
-    borderRadius: 12,
+    borderRadius: 10,
   },
   segmentedTabActive: {
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(128,128,128,0.14)',
   },
   segmentedTabText: {
-    fontSize: 13.5,
-    fontWeight: '800',
+    fontSize: 13,
+    fontWeight: '700',
   },
   formStack: {
-    gap: 14,
+    gap: 10,
   },
   fieldGroup: {
-    gap: 6,
+    gap: 5,
   },
   fieldWithMeter: {
-    gap: 7,
+    gap: 6,
   },
   fieldLabelRow: {
     flexDirection: 'row',
@@ -3024,39 +3328,40 @@ const styles = StyleSheet.create({
   },
   fieldLabel: {
     fontSize: 12,
-    fontWeight: '800',
-    letterSpacing: 0.3,
+    fontWeight: '700',
+    letterSpacing: 0.15,
   },
   inputBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 14,
-    minHeight: 50,
-    borderRadius: 15,
-    borderWidth: 1.4,
+    gap: 9,
+    paddingHorizontal: 13,
+    minHeight: 44,
+    borderRadius: 12,
+    borderWidth: 1.2,
   },
   inputFocusGlow: {
-    shadowOpacity: 0.16,
-    shadowRadius: 10,
-    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.14,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
     elevation: 2,
   },
   textInput: {
     flex: 1,
-    fontSize: 15,
-    fontWeight: '600',
-    paddingVertical: 11,
+    minWidth: 0,
+    fontSize: 14.5,
+    fontWeight: '500',
+    paddingVertical: 9,
     ...({ outlineStyle: 'none' } as object),
   },
   fieldHelper: {
     fontSize: 11.5,
     lineHeight: 16,
-    fontWeight: '600',
+    fontWeight: '500',
   },
   forgotLinkText: {
-    fontSize: 12.5,
-    fontWeight: '800',
+    fontSize: 12,
+    fontWeight: '700',
   },
   strengthWrap: {
     flexDirection: 'row',
@@ -3071,13 +3376,13 @@ const styles = StyleSheet.create({
   },
   strengthBar: {
     flex: 1,
-    height: 4.5,
+    height: 4,
     borderRadius: 3,
   },
   strengthLabel: {
     fontSize: 11.5,
-    fontWeight: '800',
-    minWidth: 58,
+    fontWeight: '700',
+    minWidth: 56,
     textAlign: 'right',
   },
   primaryCta: {
@@ -3085,44 +3390,42 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    minHeight: 52,
-    borderRadius: 16,
+    minHeight: 46,
+    borderRadius: 13,
     paddingHorizontal: 18,
     overflow: 'hidden',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.28)',
-    shadowOpacity: 0.32,
-    shadowRadius: 16,
-    shadowOffset: { width: 0, height: 8 },
-    elevation: 5,
+    shadowOpacity: 0.24,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 4,
     marginTop: 2,
   },
   primaryCtaText: {
     color: '#FFFFFF',
-    fontSize: 15,
-    fontWeight: '900',
-    letterSpacing: 0.2,
+    fontSize: 14.5,
+    fontWeight: '800',
+    letterSpacing: 0.15,
   },
   secondaryOutlineBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    minHeight: 46,
-    borderRadius: 14,
+    minHeight: 44,
+    borderRadius: 12,
     borderWidth: 1.2,
     paddingHorizontal: 14,
   },
   secondaryOutlineText: {
     fontSize: 13.5,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   ghostLinkBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    paddingVertical: 10,
+    paddingVertical: 8,
   },
   ghostLinkText: {
     fontSize: 13,
@@ -3137,15 +3440,15 @@ const styles = StyleSheet.create({
   },
   backRowText: {
     fontSize: 13.5,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   centerHeroBlock: {
     alignItems: 'center',
-    gap: 10,
-    marginBottom: 8,
+    gap: 8,
+    marginBottom: 6,
   },
   sectionTitle: {
-    fontSize: 21,
+    fontSize: 20,
     fontWeight: '900',
     textAlign: 'center',
     letterSpacing: -0.3,
@@ -3161,39 +3464,39 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 7,
     paddingHorizontal: 14,
-    paddingVertical: 7,
+    paddingVertical: 6,
     borderRadius: Radius.pill,
     borderWidth: 1,
   },
   emailHighlightText: {
     fontSize: 13.5,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   calloutBox: {
-    borderRadius: 15,
+    borderRadius: 13,
     borderWidth: 1,
-    padding: 12,
+    padding: 11,
   },
   calloutHeader: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    gap: 10,
+    gap: 9,
   },
   calloutIcon: {
     marginTop: 1,
   },
   calloutBody: {
     flex: 1,
-    gap: 4,
+    gap: 3,
   },
   calloutTitle: {
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '800',
   },
   calloutText: {
-    fontSize: 12.5,
-    lineHeight: 18,
-    fontWeight: '600',
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '500',
   },
   calloutActionBtn: {
     flexDirection: 'row',
@@ -3201,14 +3504,14 @@ const styles = StyleSheet.create({
     alignSelf: 'flex-start',
     gap: 6,
     paddingHorizontal: 11,
-    paddingVertical: 7,
+    paddingVertical: 6,
     borderRadius: Radius.pill,
     borderWidth: 1,
-    marginTop: 6,
+    marginTop: 5,
   },
   calloutActionText: {
     fontSize: 12,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   roleThreeGrid: {
     flexDirection: 'row',
@@ -3219,15 +3522,15 @@ const styles = StyleSheet.create({
     flexDirection: 'column',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
-    paddingVertical: 10,
+    gap: 4,
+    paddingVertical: 9,
     paddingHorizontal: 6,
-    borderRadius: 14,
-    borderWidth: 1.3,
+    borderRadius: 12,
+    borderWidth: 1.2,
   },
   roleCardLabel: {
     fontSize: 11.5,
-    fontWeight: '800',
+    fontWeight: '700',
     textAlign: 'center',
   },
   twoColRow: {
@@ -3239,15 +3542,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 7,
-    minHeight: 42,
-    borderRadius: 13,
-    borderWidth: 1.3,
+    gap: 6,
+    minHeight: 38,
+    borderRadius: 11,
+    borderWidth: 1.2,
     paddingHorizontal: 10,
   },
   genderLabel: {
-    fontSize: 13.5,
-    fontWeight: '800',
+    fontSize: 13,
+    fontWeight: '700',
   },
   chipWrap: {
     flexDirection: 'row',
@@ -3259,26 +3562,26 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 4,
     paddingHorizontal: 9,
-    paddingVertical: 3.5,
+    paddingVertical: 3,
     borderRadius: Radius.pill,
     borderWidth: 1,
   },
   suggestPillText: {
     fontSize: 11,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   oauthIdentityCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 14,
-    padding: 14,
-    borderRadius: 20,
+    gap: 13,
+    padding: 13,
+    borderRadius: 16,
     borderWidth: 1,
-    marginBottom: 14,
+    marginBottom: 12,
   },
   oauthIdentityMeta: {
     flex: 1,
-    gap: 4,
+    gap: 3,
   },
   providerChipRow: {
     flexDirection: 'row',
@@ -3288,27 +3591,27 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
     paddingHorizontal: 9,
-    paddingVertical: 3.5,
+    paddingVertical: 3,
     borderRadius: Radius.pill,
     borderWidth: 1,
   },
   providerVerifiedText: {
     fontSize: 11,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   oauthUserName: {
-    fontSize: 16,
-    fontWeight: '900',
+    fontSize: 15.5,
+    fontWeight: '800',
   },
   oauthUserEmail: {
     fontSize: 12.5,
-    fontWeight: '600',
+    fontWeight: '500',
   },
   optionalSection: {
-    borderRadius: 16,
+    borderRadius: 14,
     borderWidth: 1,
-    padding: 12,
-    gap: 6,
+    padding: 11,
+    gap: 5,
   },
   optionalToggleRow: {
     flexDirection: 'row',
@@ -3324,27 +3627,27 @@ const styles = StyleSheet.create({
   },
   optionalToggleTitle: {
     fontSize: 13,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   optionalSubtitle: {
     fontSize: 11.5,
     lineHeight: 16,
-    fontWeight: '600',
+    fontWeight: '500',
   },
   optionalFields: {
     marginTop: 8,
-    gap: 12,
+    gap: 10,
   },
   footerDivider: {
     borderTopWidth: StyleSheet.hairlineWidth,
-    marginTop: 14,
+    marginTop: 12,
     paddingTop: 6,
   },
   footerNote: {
     fontSize: 11.5,
-    fontWeight: '600',
+    fontWeight: '500',
     textAlign: 'center',
-    paddingHorizontal: 12,
+    paddingHorizontal: 8,
   },
   pressedScale: {
     opacity: 0.92,
