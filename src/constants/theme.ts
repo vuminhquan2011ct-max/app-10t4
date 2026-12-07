@@ -11,62 +11,62 @@ import { Platform } from 'react-native';
 
 export const Colors = {
   light: {
-    text: '#231409',
-    textSecondary: '#664930',
-    textMuted: '#997A5C',
-    background: '#FBF5E8',
-    card: '#FFFDF7',
-    backgroundElement: '#F4E8D1',
-    backgroundSelected: '#EAD8B8',
-    border: '#E2CCA4',
-    accent: '#B91C1C',
-    accentText: '#881313',
-    accentSoft: '#FCE8E2',
+    text: '#0F172A',
+    textSecondary: '#475569',
+    textMuted: '#64748B',
+    background: '#F4F6F9',
+    card: '#FFFFFF',
+    backgroundElement: '#EEF2F6',
+    backgroundSelected: '#E2E8F0',
+    border: '#E5E9F0',
+    accent: '#2563EB',
+    accentText: '#1D4ED8',
+    accentSoft: '#EFF6FF',
     accentOnFill: '#FFFFFF',
-    success: '#0E9F6E',
-    successSoft: '#E2F7EE',
+    success: '#059669',
+    successSoft: '#ECFDF5',
     warning: '#D97706',
-    warningSoft: '#FDF3E2',
+    warningSoft: '#FEF3C7',
     danger: '#DC2626',
-    dangerSoft: '#FCE9E9',
-    purple: '#B45309',
-    purpleSoft: '#FEF3C7',
-    gradientStart: '#B91C1C',
-    gradientEnd: '#D97706',
+    dangerSoft: '#FEE2E2',
+    purple: '#7C3AED',
+    purpleSoft: '#F3E8FF',
+    gradientStart: '#2563EB',
+    gradientEnd: '#4F46E5',
     gold: '#D97706',
     goldSoft: '#FEF3C7',
-    silver: '#8A94A8',
-    silverSoft: '#EEF1F6',
+    silver: '#64748B',
+    silverSoft: '#F1F5F9',
     bronze: '#C2762E',
-    bronzeSoft: '#FBEBDD',
+    bronzeSoft: '#FFF3E6',
   },
   dark: {
-    text: '#FEF7EC',
-    textSecondary: '#D8BFA3',
-    textMuted: '#9C7E61',
-    background: '#110A06',
-    card: '#1C110B',
-    backgroundElement: '#281810',
-    backgroundSelected: '#382216',
-    border: '#3E2718',
-    accent: '#F59E0B',
-    accentText: '#FDE68A',
-    accentSoft: '#36200D',
-    accentOnFill: '#1A1108',
+    text: '#F8FAFC',
+    textSecondary: '#CBD5E1',
+    textMuted: '#8A96A8',
+    background: '#0B0E14',
+    card: '#131720',
+    backgroundElement: '#1C2230',
+    backgroundSelected: '#252D3F',
+    border: '#232A38',
+    accent: '#3B82F6',
+    accentText: '#93C5FD',
+    accentSoft: '#16243E',
+    accentOnFill: '#FFFFFF',
     success: '#34D399',
     successSoft: '#0E2A22',
     warning: '#FBBF24',
     warningSoft: '#2C2213',
     danger: '#F87171',
     dangerSoft: '#2E171B',
-    purple: '#EA580C',
-    purpleSoft: '#33170B',
-    gradientStart: '#991B1B',
-    gradientEnd: '#D97706',
+    purple: '#A78BFA',
+    purpleSoft: '#231A3D',
+    gradientStart: '#2563EB',
+    gradientEnd: '#6366F1',
     gold: '#FBBF24',
     goldSoft: '#35250E',
-    silver: '#B4BDCE',
-    silverSoft: '#232A36',
+    silver: '#94A3B8',
+    silverSoft: '#1E2532',
     bronze: '#E0954F',
     bronzeSoft: '#2D2013',
   },
@@ -113,22 +113,22 @@ export const ACCENT_PRESETS: Record<AccentKey, AccentPreset> = {
   ocean: {
     key: 'ocean',
     label: 'Đại dương',
-    preview: ['#2F6BFF', '#7C5CFF'],
+    preview: ['#2563EB', '#4F46E5'],
     light: {
-      accent: '#2860F5',
-      accentText: '#1B4FCC',
-      accentSoft: '#E8F0FF',
+      accent: '#2563EB',
+      accentText: '#1D4ED8',
+      accentSoft: '#EFF6FF',
       accentOnFill: '#FFFFFF',
-      gradientStart: '#2F6BFF',
-      gradientEnd: '#7C5CFF',
+      gradientStart: '#2563EB',
+      gradientEnd: '#4F46E5',
     },
     dark: {
-      accent: '#6C9BFF',
-      accentText: '#A9C3FF',
-      accentSoft: '#162440',
-      accentOnFill: '#08141C',
-      gradientStart: '#3B6BF0',
-      gradientEnd: '#7C5CFF',
+      accent: '#3B82F6',
+      accentText: '#93C5FD',
+      accentSoft: '#16243E',
+      accentOnFill: '#FFFFFF',
+      gradientStart: '#2563EB',
+      gradientEnd: '#6366F1',
     },
   },
   aurora: {
@@ -323,7 +323,6 @@ export const ACCENT_PRESETS: Record<AccentKey, AccentPreset> = {
 };
 
 export const ACCENT_PRESET_LIST: AccentPreset[] = [
-  ACCENT_PRESETS.amber,
   ACCENT_PRESETS.ocean,
   ACCENT_PRESETS.aurora,
   ACCENT_PRESETS.sunset,
@@ -333,6 +332,7 @@ export const ACCENT_PRESET_LIST: AccentPreset[] = [
   ACCENT_PRESETS.sakura,
   ACCENT_PRESETS.cyber,
   ACCENT_PRESETS.matcha,
+  ACCENT_PRESETS.amber,
 ];
 
 export const Fonts = Platform.select({
@@ -375,33 +375,33 @@ export const Radius = {
   pill: 999,
 } as const;
 
-/** Soft elevation used by cards on iOS, mapped to `elevation` on Android. */
+/** Subtle hairline-era elevation used by cards on iOS, mapped to `elevation` on Android. */
 export const Shadow = {
   card: {
-    shadowColor: '#2B3A6B',
-    shadowOpacity: 0.08,
-    shadowRadius: 16,
-    shadowOffset: { width: 0, height: 8 },
-    elevation: 2,
+    shadowColor: '#0F172A',
+    shadowOpacity: 0.04,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 1,
   },
   floating: {
-    shadowColor: '#1B2752',
-    shadowOpacity: 0.22,
-    shadowRadius: 24,
-    shadowOffset: { width: 0, height: 12 },
-    elevation: 10,
+    shadowColor: '#0F172A',
+    shadowOpacity: 0.1,
+    shadowRadius: 20,
+    shadowOffset: { width: 0, height: 8 },
+    elevation: 6,
   },
 } as const;
 
 /** Brand gradient default (overridden dynamically by ThemePreferenceProvider). */
 export const BrandGradient = {
-  light: ['#2F6BFF', '#7C5CFF'],
-  dark: ['#3B6BF0', '#7C5CFF'],
+  light: ['#2563EB', '#4F46E5'],
+  dark: ['#2563EB', '#6366F1'],
 } as const;
 
 export const BottomTabInset = Platform.select({ ios: 50, android: 80 }) ?? 0;
 
-/** Height reserved at the bottom of every screen for the floating tab bar. */
-export const TabBarSpace = 124;
+/** Height reserved at the bottom of every screen for the social bottom tab bar. */
+export const TabBarSpace = 96;
 
-export const MaxContentWidth = 820;
+export const MaxContentWidth = 680;

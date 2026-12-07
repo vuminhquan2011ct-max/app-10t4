@@ -153,7 +153,7 @@ const DEFAULT_CANVAS_ITEMS: CanvasItem[] = [
 ];
 
 const DEFAULT_DECOR: StoredDecor = {
-  wallpaper: 'dots',
+  wallpaper: 'none',
   ambientEffect: 'none',
   cardStyle: 'classic',
   avatarFrame: 'halo',

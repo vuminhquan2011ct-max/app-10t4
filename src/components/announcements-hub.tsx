@@ -1,23 +1,19 @@
 /**
- * Flagship "Trang Thông Tin Lớp 10T4" Hub — Shared by the new `Thông tin` tab
+ * Social Wall "Bảng Tin Lớp 10T4" Hub — Shared by the `Bảng tin` tab
  * (`/bulletin`) and the backward-compatible `/announcements` screen.
  *
- * Features:
- * - Every GVCN, Subject Teacher, Editor, and GVCN-assigned Class Officer
- *   (`canPostAnnouncements`) can publish notices, messages, multi-photos, videos
- *   & files to Google Drive (`K8T4_app`).
- * - 3 Visibility Modes:
- *   1. `public`   — Công khai (everyone in class)
- *   2. `selected` — Chọn thành viên (selected classmates + author + GVCN)
- *   3. `private`  — Không công khai (author + GVCN only)
- * - Live inline Audience Switcher (`updateAnnouncementAudience`), Read-Receipts
- *   (`toggleAnnouncementAcknowledge` + readers drawer), and inline Discussion
- *   Replies (`addAnnouncementReply` / `removeAnnouncementReply` with 2-tap confirm).
+ * Preserves 100% of functionality:
+ * - Posting by GVCN, Subject Teachers, Editors, and GVCN-assigned Class Officers
+ *   (`canPostAnnouncements`), including multi-photos, videos & files to Google Drive.
+ * - 3 Visibility Modes (`public`, `selected`, `private`) with live inline Audience
+ *   Switcher (`updateAnnouncementAudience`), Read-Receipts (`toggleAnnouncementAcknowledge`
+ *   + readers drawer), and inline Discussion Replies (`addAnnouncementReply` /
+ *   `removeAnnouncementReply` with 2-tap confirm).
+ * - Subject Teacher quick unlock portal for viewers without posting rights.
  */
 
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
-import { LinearGradient } from 'expo-linear-gradient';
 import { useLocalSearchParams } from 'expo-router';
 import { memo, useCallback, useDeferredValue, useMemo, useRef, useState } from 'react';
 import {
@@ -35,7 +31,6 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { PageHeader } from '@/components/page-header';
 import { Avatar } from '@/components/ui/avatar';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Chip } from '@/components/ui/chip';
@@ -50,8 +45,6 @@ import {
   type UploadedDriveFile,
 } from '@/components/ui/drive-upload-button';
 import { EmptyState } from '@/components/ui/empty-state';
-import { FadeIn } from '@/components/ui/fade-in';
-import { OptionPicker } from '@/components/ui/option-picker';
 import { Screen } from '@/components/ui/screen';
 import { TextField } from '@/components/ui/text-field';
 import { useToast } from '@/components/ui/toast';
@@ -59,7 +52,6 @@ import { GROUP_PRESETS } from '@/constants/entry-meta';
 import {
   MaxContentWidth,
   Radius,
-  Shadow,
   Spacing,
   TabBarSpace,
   type ThemeColor,
@@ -69,7 +61,7 @@ import {
   ANNOUNCEMENT_TAG_LIST,
   SUBJECT_TEACHER_PRESETS,
 } from '@/constants/utilities-meta';
-import { useBrandGradient, useTheme } from '@/hooks/use-theme';
+import { useTheme } from '@/hooks/use-theme';
 import { useTwoTapConfirm } from '@/hooks/use-two-tap-confirm';
 import { formatDate, relativeDay } from '@/lib/date';
 import { DRIVE_CONFIG, extractDriveFileIdFromUrl, getLocalPreviewUri } from '@/lib/drive';
@@ -99,6 +91,7 @@ type HubFilter = 'all' | 'public' | 'selected' | 'private' | 'media' | 'pinned';
 const VISIBILITY_OPTIONS: {
   key: AnnouncementVisibility;
   title: string;
+  shortTitle: string;
   desc: string;
   icon: IoniconName;
   color: ThemeColor;
@@ -107,7 +100,8 @@ const VISIBILITY_OPTIONS: {
   {
     key: 'public',
     title: 'Công khai',
-    desc: 'Mọi người đều xem được',
+    shortTitle: 'Công khai',
+    desc: 'Mọi thành viên trong lớp đều xem được',
     icon: 'globe-outline',
     color: 'success',
     soft: 'successSoft',
@@ -115,6 +109,7 @@ const VISIBILITY_OPTIONS: {
   {
     key: 'selected',
     title: 'Chọn thành viên',
+    shortTitle: 'Chọn người',
     desc: 'Chỉ thành viên được chọn & GVCN xem',
     icon: 'people-outline',
     color: 'purple',
@@ -123,24 +118,13 @@ const VISIBILITY_OPTIONS: {
   {
     key: 'private',
     title: 'Không công khai',
+    shortTitle: 'Riêng tư',
     desc: 'Riêng tư — chỉ bạn & GVCN xem được',
     icon: 'lock-closed-outline',
     color: 'warning',
     soft: 'warningSoft',
   },
 ];
-
-function softToneOf(color: 'accent' | 'success' | 'warning' | 'danger' | 'purple'): ThemeColor {
-  return `${color}Soft` as ThemeColor;
-}
-
-function subjectEmojiOf(sub?: string | null): string {
-  if (!sub) return '📚';
-  const found = SUBJECT_TEACHER_PRESETS.find(
-    (p) => p.subject.toLowerCase() === sub.toLowerCase(),
-  );
-  return found?.emoji ?? '📚';
-}
 
 function formatShortTimestamp(iso?: string | null): string {
   if (!iso) return '';
@@ -171,6 +155,8 @@ function AudienceSelector({
   const [search, setSearch] = useState('');
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const activeOption =
+    VISIBILITY_OPTIONS.find((opt) => opt.key === visibility) ?? VISIBILITY_OPTIONS[0];
 
   const filteredRoster = useMemo(() => {
     const q = stripVietnamese(search);
@@ -225,10 +211,7 @@ function AudienceSelector({
 
   return (
     <View style={styles.audienceWrap}>
-      <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
-        QUYỀN XEM BÀI ĐĂNG
-      </Text>
-      <View style={styles.visCardsCol}>
+      <View style={styles.audienceSegmentRow}>
         {VISIBILITY_OPTIONS.map((opt) => {
           const active = visibility === opt.key;
           return (
@@ -239,57 +222,51 @@ function AudienceSelector({
               accessibilityState={{ selected: active }}
               accessibilityLabel={`${opt.title}: ${opt.desc}`}
               style={({ pressed }) => [
-                styles.visCard,
-                compact && styles.visCardCompact,
+                styles.visSegmentBtn,
+                compact && styles.visSegmentBtnCompact,
                 {
                   backgroundColor: active ? theme[opt.soft] : theme.backgroundElement,
-                  borderColor: active ? theme[opt.color] : theme.border,
+                  borderColor: active ? theme[opt.color] : 'transparent',
                 },
-                pressed && styles.pressed,
+                pressed && styles.pressedSoft,
               ]}>
-              <View
-                style={[
-                  styles.visIconBox,
-                  { backgroundColor: active ? theme[opt.color] : theme.card },
-                ]}>
-                <Ionicons
-                  name={opt.icon}
-                  size={16}
-                  color={active ? '#FFFFFF' : theme[opt.color]}
-                />
-              </View>
-              <View style={styles.flex}>
-                <Text style={[styles.visTitle, { color: theme.text }]}>{opt.title}</Text>
-                <Text style={{ color: theme.textSecondary, fontSize: 11.5 }} numberOfLines={1}>
-                  {opt.desc}
-                </Text>
-              </View>
               <Ionicons
-                name={active ? 'checkmark-circle' : 'ellipse-outline'}
-                size={19}
+                name={opt.icon}
+                size={14}
                 color={active ? theme[opt.color] : theme.textMuted}
               />
+              <Text
+                style={[
+                  styles.visSegmentText,
+                  { color: active ? theme[opt.color] : theme.textSecondary },
+                ]}
+                numberOfLines={1}>
+                {opt.shortTitle}
+              </Text>
             </Pressable>
           );
         })}
       </View>
 
+      <Text style={[styles.audienceHint, { color: theme.textMuted }]}>
+        {activeOption.desc}
+      </Text>
+
       {visibility === 'selected' ? (
         <View
           style={[
             styles.pickerBox,
-            { backgroundColor: theme.backgroundElement, borderColor: `${theme.purple}66` },
+            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
           ]}>
           <View style={styles.pickerHeadRow}>
             <Text style={[styles.pickerTitle, { color: theme.text }]}>
               Chọn thành viên được xem
             </Text>
-            <Badge
-              label={`Đã chọn: ${selectedIds.length} thành viên`}
-              color={'purple'}
-              soft={'purpleSoft'}
-              icon={'people'}
-            />
+            <View style={[styles.countPill, { backgroundColor: theme.purpleSoft }]}>
+              <Text style={[styles.countPillText, { color: theme.purple }]}>
+                {`${selectedIds.length} đã chọn`}
+              </Text>
+            </View>
           </View>
 
           {/* 1-tap Group & Officer Shortcuts */}
@@ -306,7 +283,7 @@ function AudienceSelector({
                 <Pressable
                   key={grp}
                   onPress={() => toggleGroupShortcut(grp)}
-                  hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+                  hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
                   accessibilityRole="button"
                   accessibilityLabel={`Chọn nhanh ${grp}`}
                   style={({ pressed }) => [
@@ -315,12 +292,12 @@ function AudienceSelector({
                       backgroundColor: allIn ? theme.purple : theme.card,
                       borderColor: allIn ? theme.purple : theme.border,
                     },
-                    pressed && styles.pressed,
+                    pressed && styles.pressedSoft,
                   ]}>
                   <Text
                     style={[
                       styles.shortcutPillText,
-                      { color: allIn ? '#FFFFFF' : theme.text },
+                      { color: allIn ? '#FFFFFF' : theme.textSecondary },
                     ]}>
                     {`${grp} (${members.length})`}
                   </Text>
@@ -329,13 +306,13 @@ function AudienceSelector({
             })}
             <Pressable
               onPress={toggleOfficersShortcut}
-              hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+              hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
               accessibilityRole="button"
               accessibilityLabel="Chọn nhanh Ban cán sự"
               style={({ pressed }) => [
                 styles.shortcutPill,
-                { backgroundColor: theme.accentSoft, borderColor: theme.accent },
-                pressed && styles.pressed,
+                { backgroundColor: theme.accentSoft, borderColor: 'transparent' },
+                pressed && styles.pressedSoft,
               ]}>
               <Text style={[styles.shortcutPillText, { color: theme.accentText }]}>
                 Ban cán sự
@@ -344,13 +321,13 @@ function AudienceSelector({
             {selectedIds.length > 0 ? (
               <Pressable
                 onPress={() => onChangeSelectedIds([])}
-                hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+                hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
                 accessibilityRole="button"
                 accessibilityLabel="Bỏ chọn hết thành viên"
                 style={({ pressed }) => [
                   styles.shortcutPill,
-                  { backgroundColor: theme.dangerSoft, borderColor: theme.danger },
-                  pressed && styles.pressed,
+                  { backgroundColor: theme.dangerSoft, borderColor: 'transparent' },
+                  pressed && styles.pressedSoft,
                 ]}>
                 <Text style={[styles.shortcutPillText, { color: theme.danger }]}>
                   Bỏ chọn hết
@@ -393,7 +370,7 @@ function AudienceSelector({
                         backgroundColor: picked ? theme.purpleSoft : theme.card,
                         borderColor: picked ? theme.purple : theme.border,
                       },
-                      pressed && styles.pressed,
+                      pressed && styles.pressedSoft,
                     ]}>
                     <Ionicons
                       name={picked ? 'checkmark-circle' : 'ellipse-outline'}
@@ -428,7 +405,7 @@ function AudienceSelector({
   );
 }
 
-/* ==================== FLAGSHIP ANNOUNCEMENT & MESSAGE COMPOSER ==================== */
+/* ==================== SOCIAL WALL COMPOSER ==================== */
 
 function AnnouncementComposer({
   initialTitle,
@@ -438,6 +415,7 @@ function AnnouncementComposer({
   initialEventDate,
   initialEventId,
   onPublished,
+  onClose,
 }: {
   initialTitle: string;
   initialBody: string;
@@ -446,6 +424,7 @@ function AnnouncementComposer({
   initialEventDate: string | null;
   initialEventId: string | null;
   onPublished: () => void;
+  onClose: () => void;
 }) {
   const auth = useAuth();
   const theme = useTheme();
@@ -487,7 +466,30 @@ function AnnouncementComposer({
   const [visibility, setVisibility] = useState<AnnouncementVisibility>('public');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [attachments, setAttachments] = useState<DriveAttachmentItem[]>([]);
+  const [showMoreOptions, setShowMoreOptions] = useState(Boolean(initialEventDate));
   const uploadedFilesRef = useRef<Map<string, UploadedDriveFile>>(new Map());
+
+  const actorDisplayName = isTeacher
+    ? composerAuthor.trim() || auth.profile?.displayName?.trim() || classInfo.teacherName
+    : isSubjectTeacher
+      ? subjectTeacherActorLabel
+      : currentStudent?.name || auth.profile?.displayName?.trim() || officerPositionLabel || 'Ban cán sự';
+
+  const roleBadgeLabel = isTeacher
+    ? 'GV Chủ nhiệm'
+    : isSubjectTeacher
+      ? `GV ${composerSubject}`
+      : officerPositionLabel || 'Ban cán sự';
+  const roleBadgeColor: ThemeColor = isSubjectTeacher
+    ? 'success'
+    : isOfficerPublisher
+      ? 'purple'
+      : 'accentText';
+  const roleBadgeSoft: ThemeColor = isSubjectTeacher
+    ? 'successSoft'
+    : isOfficerPublisher
+      ? 'purpleSoft'
+      : 'accentSoft';
 
   const handleAttachmentSelectionStart = (pending: PendingUploadPreview[]) => {
     const optimistic: DriveAttachmentItem[] = pending.map((p) => ({
@@ -533,7 +535,7 @@ function AnnouncementComposer({
 
   const handleAttachmentUploaded = (files: UploadedDriveFile[]) => {
     if (files.length > 0) {
-      showToast(`Đã đính kèm ${files.length} ảnh/tệp! ⚡`);
+      showToast(`Đã đính kèm ${files.length} ảnh/tệp!`);
     }
   };
 
@@ -587,11 +589,7 @@ function AnnouncementComposer({
       : tag === 'subject'
         ? composerSubject.trim() || null
         : null;
-    const effectiveAuthor = isTeacher
-      ? composerAuthor.trim() || auth.profile?.displayName?.trim() || classInfo.teacherName
-      : isSubjectTeacher
-        ? subjectTeacherActorLabel
-        : currentStudent?.name || auth.profile?.displayName?.trim() || officerPositionLabel || 'Ban cán sự';
+    const effectiveAuthor = actorDisplayName;
 
     const effectiveAuthorRole: Announcement['authorRole'] = isTeacher
       ? 'teacher'
@@ -603,7 +601,9 @@ function AnnouncementComposer({
 
     addAnnouncement({
       title: autoTitle,
-      content: trimmedContent || (cleanAttachments.length > 0 ? `Đã chia sẻ ${cleanAttachments.length} tệp đính kèm.` : autoTitle),
+      content:
+        trimmedContent ||
+        (cleanAttachments.length > 0 ? `Đã chia sẻ ${cleanAttachments.length} tệp đính kèm.` : autoTitle),
       tag,
       eventDate,
       eventId: initialEventId,
@@ -642,87 +642,174 @@ function AnnouncementComposer({
 
     showToast(
       visibility === 'private'
-        ? 'Đã lưu tin riêng tư (chỉ bạn & GVCN xem được)! 🔒'
+        ? 'Đã lưu tin riêng tư (chỉ bạn & GVCN xem được)!'
         : visibility === 'selected'
-          ? `Đã gửi tin tới ${selectedIds.length} thành viên được chọn! 👥`
-          : 'Đã đăng công khai lên Trang Thông Tin lớp 10T4! 🌍',
+          ? `Đã gửi tin tới ${selectedIds.length} thành viên được chọn!`
+          : `Đã đăng công khai lên Bảng tin lớp ${classInfo.name}!`,
     );
     onPublished();
   };
 
   const publishBtnLabel =
     visibility === 'private'
-      ? 'Lưu riêng tư (Chỉ bạn & GVCN)'
+      ? 'Đăng riêng tư'
       : visibility === 'selected'
-        ? `Gửi tới ${selectedIds.length} thành viên đã chọn`
-        : `Đăng công khai lớp ${classInfo.name}`;
+        ? `Gửi ${selectedIds.length} người`
+        : 'Đăng bài viết';
 
   return (
-    <FadeIn index={0}>
-      <Card style={[styles.composer, { borderColor: `${theme.accent}66`, borderWidth: 1.2 }]}>
-        <View style={styles.compHead}>
-          <Text style={[styles.compTitle, { color: theme.text }]}>
-            Đăng tin · Ảnh · File · Nhắn tin
-          </Text>
-          <Badge
-            label={
-              isTeacher
-                ? '🛡️ GV Chủ nhiệm'
-                : isSubjectTeacher
-                  ? `${subjectEmojiOf(composerSubject)} GV ${composerSubject}`
-                  : officerPositionLabel || 'Ban cán sự'
-            }
-            color={isSubjectTeacher ? 'success' : isOfficerPublisher ? 'purple' : 'accent'}
-            soft={
-              isSubjectTeacher ? 'successSoft' : isOfficerPublisher ? 'purpleSoft' : 'accentSoft'
-            }
-          />
+    <Card style={styles.composer}>
+      {/* Composer Header: Author Avatar + Role Pill + Close */}
+      <View style={styles.compHead}>
+        <View style={styles.compAuthorLead}>
+          <Avatar name={actorDisplayName} size={36} />
+          <View style={styles.flex}>
+            <View style={styles.compAuthorRow}>
+              <Text style={[styles.compAuthorName, { color: theme.text }]} numberOfLines={1}>
+                {actorDisplayName}
+              </Text>
+              <View style={[styles.rolePill, { backgroundColor: theme[roleBadgeSoft] }]}>
+                <Text style={[styles.rolePillText, { color: theme[roleBadgeColor] }]}>
+                  {roleBadgeLabel}
+                </Text>
+              </View>
+            </View>
+            <Text style={{ color: theme.textMuted, fontSize: 11.5 }}>
+              Tạo bài viết / thông báo mới
+            </Text>
+          </View>
         </View>
+        <Pressable
+          onPress={onClose}
+          hitSlop={10}
+          accessibilityRole="button"
+          accessibilityLabel="Đóng khung soạn bài viết"
+          style={({ pressed }) => [
+            styles.closeCircleBtn,
+            { backgroundColor: theme.backgroundElement },
+            pressed && styles.pressedSoft,
+          ]}>
+          <Ionicons name="close" size={17} color={theme.textSecondary} />
+        </Pressable>
+      </View>
 
-        <TextField
-          label={'Tiêu đề (tuỳ chọn — để trống tự lấy từ nội dung)'}
-          placeholder={'VD: Dặn dò kiểm tra 15p / Ảnh hoạt động Tổ 2...'}
+      {/* Clean Social Inputs */}
+      <View
+        style={[
+          styles.composerInputBox,
+          { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+        ]}>
+        <TextInput
           value={title}
           onChangeText={setTitle}
-          clearable
+          placeholder="Tiêu đề ngắn (tuỳ chọn)..."
+          placeholderTextColor={theme.textMuted}
+          style={[styles.composerTitleInput, { color: theme.text }]}
         />
-
-        <TextField
-          label={'Nội dung tin nhắn / thông báo'}
-          placeholder={'Nhập nội dung tin nhắn, thông báo hoặc ghi chú gửi kèm ảnh/tệp...'}
+        <View style={[styles.inputHairline, { backgroundColor: theme.border }]} />
+        <TextInput
           value={content}
           onChangeText={setContent}
+          placeholder={`Bạn muốn thông báo hoặc chia sẻ gì với lớp ${classInfo.name}?`}
+          placeholderTextColor={theme.textMuted}
           multiline
+          textAlignVertical="top"
+          style={[styles.composerBodyInput, { color: theme.text }]}
         />
+      </View>
 
-        {/* Multi-Photo, Video & File Uploader */}
+      {/* Clean Tag Selector Pills */}
+      <View style={styles.blockGap}>
+        <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>Chủ đề bài viết</Text>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.chips}>
+          {ANNOUNCEMENT_TAG_LIST.map((t) => {
+            const meta = ANNOUNCEMENT_TAGS[t];
+            const active = tag === t;
+            return (
+              <Pressable
+                key={t}
+                onPress={() => setTag(t)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                style={({ pressed }) => [
+                  styles.tagOptionPill,
+                  {
+                    backgroundColor: active ? theme[meta.soft] : theme.backgroundElement,
+                    borderColor: active ? theme[meta.color] : 'transparent',
+                  },
+                  pressed && styles.pressedSoft,
+                ]}>
+                <Ionicons
+                  name={meta.icon}
+                  size={13}
+                  color={active ? theme[meta.color] : theme.textMuted}
+                />
+                <Text
+                  style={[
+                    styles.tagOptionText,
+                    { color: active ? theme[meta.color] : theme.textSecondary },
+                  ]}>
+                  {meta.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </View>
+
+      {/* Subject Selector (when Subject Teacher or tag === 'subject') */}
+      {isSubjectTeacher || tag === 'subject' ? (
         <View style={styles.blockGap}>
-          <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
-            {`ĐÍNH KÈM NHIỀU ẢNH, VIDEO & FILE (DRIVE ${DRIVE_CONFIG.folderName})`}
-          </Text>
-          <DriveUploadButton
-            mode={'both'}
-            compact
-            multiple
-            mediaLabel={'Chọn ảnh / video'}
-            fileLabel={'Chọn tệp / tài liệu'}
-            uploaderName={composerAuthor.trim() || classInfo.teacherName}
-            uploaderRole={memberRole}
-            category={'lecture'}
-            onSelectionStart={handleAttachmentSelectionStart}
-            onItemUploaded={handleAttachmentItemUploaded}
-            onItemFailed={handleAttachmentItemFailed}
-            onUploaded={handleAttachmentUploaded}
-          />
-          <DriveAttachmentList
-            attachments={attachments}
-            editable
-            confirmBeforeRemove
-            onRemove={handleRemoveDraftAttachment}
-          />
+          <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>Môn học gắn thẻ</Text>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.chips}>
+            {SUBJECT_TEACHER_PRESETS.map((item) => (
+              <Chip
+                key={item.subject}
+                label={`${item.emoji} ${item.subject}`}
+                selected={composerSubject === item.subject}
+                onPress={() => setComposerSubject(item.subject)}
+              />
+            ))}
+          </ScrollView>
         </View>
+      ) : null}
 
-        {/* 3-Mode Visibility & Audience Picker */}
+      {/* Drive Attachment Uploader */}
+      <View style={styles.blockGap}>
+        <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>
+          {`Ảnh, video & tệp Drive (${DRIVE_CONFIG.folderName})`}
+        </Text>
+        <DriveUploadButton
+          mode={'both'}
+          compact
+          multiple
+          mediaLabel={'Chọn ảnh / video'}
+          fileLabel={'Chọn tệp / tài liệu'}
+          uploaderName={composerAuthor.trim() || classInfo.teacherName}
+          uploaderRole={memberRole}
+          category={'lecture'}
+          onSelectionStart={handleAttachmentSelectionStart}
+          onItemUploaded={handleAttachmentItemUploaded}
+          onItemFailed={handleAttachmentItemFailed}
+          onUploaded={handleAttachmentUploaded}
+        />
+        <DriveAttachmentList
+          attachments={attachments}
+          editable
+          confirmBeforeRemove
+          onRemove={handleRemoveDraftAttachment}
+        />
+      </View>
+
+      {/* 3-Mode Visibility & Audience Selector */}
+      <View style={styles.blockGap}>
+        <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>Quyền xem bài viết</Text>
         <AudienceSelector
           visibility={visibility}
           selectedIds={selectedIds}
@@ -730,121 +817,142 @@ function AnnouncementComposer({
           onChangeVisibility={setVisibility}
           onChangeSelectedIds={setSelectedIds}
         />
+      </View>
 
-        {/* Tag & Department Controls */}
-        <OptionPicker
-          label={'Phân loại tin'}
-          columns={2}
-          options={ANNOUNCEMENT_TAG_LIST.map((t) => ({
-            value: t,
-            label: ANNOUNCEMENT_TAGS[t].label,
-            icon: ANNOUNCEMENT_TAGS[t].icon,
-          }))}
-          value={tag}
-          onChange={setTag}
-        />
-
-        {!isSubjectTeacher ? (
-          <View style={styles.blockGap}>
-            <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
-              PHÒNG BAN / BAN CHUYÊN TRÁCH
-            </Text>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.chips}>
-              <Chip
-                label={'Chung cả lớp'}
-                selected={composerDept === null}
-                onPress={() => setComposerDept(null)}
-              />
-              {OFFICER_DEPARTMENTS.map((dept) => (
-                <Chip
-                  key={dept.key}
-                  label={dept.short}
-                  icon={dept.icon as IoniconName}
-                  selected={composerDept === dept.key}
-                  onPress={() => setComposerDept(dept.key)}
-                />
-              ))}
-            </ScrollView>
-          </View>
-        ) : null}
-
-        {isSubjectTeacher || tag === 'subject' ? (
-          <View style={styles.blockGap}>
-            <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
-              MÔN HỌC GẮN THẺ
-            </Text>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.chips}>
-              {SUBJECT_TEACHER_PRESETS.map((item) => (
-                <Chip
-                  key={item.subject}
-                  label={`${item.emoji} ${item.subject}`}
-                  selected={composerSubject === item.subject}
-                  onPress={() => setComposerSubject(item.subject)}
-                />
-              ))}
-            </ScrollView>
-          </View>
-        ) : null}
-
-        {isTeacher ? (
-          <TextField
-            label={'Tên giáo viên đăng tin'}
-            icon={'person-outline'}
-            value={composerAuthor}
-            onChangeText={setComposerAuthor}
-          />
-        ) : null}
-
-        <DatePickerField
-          label={'Ngày kiểm tra / Hạn nộp / Sự kiện (tuỳ chọn)'}
-          value={eventDate}
-          onChange={setEventDate}
-          clearable
-          onClear={() => setEventDate(null)}
-        />
-
+      {/* Compact Optional Settings Toggle (Department, Event Date, Author Name) */}
+      <View style={styles.compExtraRow}>
         {isTeacher || isClassMonitor ? (
           <Pressable
             onPress={() => setPinned((p) => !p)}
             accessibilityRole="switch"
             accessibilityState={{ checked: pinned }}
-            accessibilityLabel="Ghim lên đầu trang thông tin"
-            style={[styles.pinToggle, { backgroundColor: theme.backgroundElement }]}>
+            accessibilityLabel="Ghim lên đầu bảng tin"
+            style={({ pressed }) => [
+              styles.inlineTogglePill,
+              {
+                backgroundColor: pinned ? theme.accentSoft : theme.backgroundElement,
+              },
+              pressed && styles.pressedSoft,
+            ]}>
             <Ionicons
               name={pinned ? 'pin' : 'pin-outline'}
-              size={18}
-              color={pinned ? theme.accent : theme.textMuted}
+              size={14}
+              color={pinned ? theme.accentText : theme.textSecondary}
             />
-            <Text style={[styles.pinToggleText, { color: theme.text }]}>
-              Ghim lên đầu Trang Thông Tin & Tổng quan
+            <Text
+              style={[
+                styles.inlineToggleText,
+                { color: pinned ? theme.accentText : theme.textSecondary },
+              ]}>
+              {pinned ? 'Đang ghim' : 'Ghim bài'}
             </Text>
-            <Ionicons
-              name={pinned ? 'checkmark-circle' : 'ellipse-outline'}
-              size={20}
-              color={pinned ? theme.accent : theme.textMuted}
-            />
           </Pressable>
         ) : null}
 
-        <Button
-          label={publishBtnLabel}
-          icon={
+        <Pressable
+          onPress={() => setShowMoreOptions((v) => !v)}
+          accessibilityRole="button"
+          accessibilityLabel="Mở tuỳ chọn thêm cho bài viết"
+          style={({ pressed }) => [
+            styles.inlineTogglePill,
+            {
+              backgroundColor: showMoreOptions ? theme.accentSoft : theme.backgroundElement,
+            },
+            pressed && styles.pressedSoft,
+          ]}>
+          <Ionicons
+            name="options-outline"
+            size={14}
+            color={showMoreOptions ? theme.accentText : theme.textSecondary}
+          />
+          <Text
+            style={[
+              styles.inlineToggleText,
+              { color: showMoreOptions ? theme.accentText : theme.textSecondary },
+            ]}>
+            {showMoreOptions ? 'Ẩn tuỳ chọn' : 'Ngày & phòng ban'}
+          </Text>
+        </Pressable>
+      </View>
+
+      {showMoreOptions ? (
+        <View
+          style={[
+            styles.moreOptionsBox,
+            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+          ]}>
+          {!isSubjectTeacher ? (
+            <View style={styles.blockGap}>
+              <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>
+                Phòng ban / Ban chuyên trách
+              </Text>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.chips}>
+                <Chip
+                  label={'Chung cả lớp'}
+                  selected={composerDept === null}
+                  onPress={() => setComposerDept(null)}
+                />
+                {OFFICER_DEPARTMENTS.map((dept) => (
+                  <Chip
+                    key={dept.key}
+                    label={dept.short}
+                    icon={dept.icon as IoniconName}
+                    selected={composerDept === dept.key}
+                    onPress={() => setComposerDept(dept.key)}
+                  />
+                ))}
+              </ScrollView>
+            </View>
+          ) : null}
+
+          {isTeacher ? (
+            <TextField
+              label={'Tên giáo viên đăng tin'}
+              icon={'person-outline'}
+              value={composerAuthor}
+              onChangeText={setComposerAuthor}
+            />
+          ) : null}
+
+          <DatePickerField
+            label={'Ngày kiểm tra / Hạn nộp / Sự kiện (tuỳ chọn)'}
+            value={eventDate}
+            onChange={setEventDate}
+            clearable
+            onClear={() => setEventDate(null)}
+          />
+        </View>
+      ) : null}
+
+      {/* Primary Blue Post Button */}
+      <Pressable
+        onPress={handlePublish}
+        accessibilityRole="button"
+        accessibilityLabel={publishBtnLabel}
+        style={({ pressed }) => [
+          styles.primaryPostBtn,
+          { backgroundColor: theme.accent },
+          pressed && styles.pressedSoft,
+        ]}>
+        <Ionicons
+          name={
             visibility === 'private'
               ? 'lock-closed'
               : visibility === 'selected'
                 ? 'people'
                 : 'send'
           }
-          onPress={handlePublish}
+          size={16}
+          color={theme.accentOnFill}
         />
-      </Card>
-    </FadeIn>
+        <Text style={[styles.primaryPostBtnText, { color: theme.accentOnFill }]}>
+          {publishBtnLabel}
+        </Text>
+      </Pressable>
+    </Card>
   );
 }
 
@@ -887,7 +995,7 @@ const AnnouncementReplyComposer = memo(function AnnouncementReplyComposer({
       <TextInput
         value={draft}
         onChangeText={setDraft}
-        placeholder={'Nhắn tin phản hồi...'}
+        placeholder={'Viết bình luận hoặc phản hồi...'}
         placeholderTextColor={theme.textMuted}
         returnKeyType="send"
         onSubmitEditing={submit}
@@ -904,7 +1012,7 @@ const AnnouncementReplyComposer = memo(function AnnouncementReplyComposer({
           {
             backgroundColor: trimmed ? theme.accent : theme.backgroundElement,
           },
-          pressed && styles.pressed,
+          pressed && styles.pressedSoft,
         ]}>
         <Ionicons
           name="send"
@@ -937,7 +1045,6 @@ export function AnnouncementsHub({
   const auth = useAuth();
   const decor = useDecor();
   const theme = useTheme();
-  const gradient = useBrandGradient();
   const insets = useSafeAreaInsets();
   const { showToast } = useToast();
 
@@ -1002,15 +1109,15 @@ export function AnnouncementsHub({
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
   const [filter, setFilter] = useState<HubFilter>('all');
+  const [tagFilter, setTagFilter] = useState<'all' | AnnouncementTag>('all');
   const [likedIds, setLikedIds] = useState<Record<string, boolean>>({});
   const [deletingAttachmentIds, setDeletingAttachmentIds] = useState<Record<string, boolean>>({});
 
-  // Inline post audience editor
+  // Inline post menu, audience editor, readers drawer & reply threads
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [editingAudienceId, setEditingAudienceId] = useState<string | null>(null);
   const [audienceDraftVis, setAudienceDraftVis] = useState<AnnouncementVisibility>('public');
   const [audienceDraftIds, setAudienceDraftIds] = useState<string[]>([]);
-
-  // Inline readers drawer & reply threads
   const [openReadersId, setOpenReadersId] = useState<string | null>(null);
   const [openRepliesIds, setOpenRepliesIds] = useState<Record<string, boolean>>({});
 
@@ -1048,7 +1155,7 @@ export function AnnouncementsHub({
     [insets.top, insets.bottom, withTabBar],
   );
 
-  // 2-tap safe deletion for announcements AND replies (shared hook with unmount cleanup)
+  // 2-tap safe deletion for announcements AND replies
   const { isArmed: isDeleteArmed, armOrConfirm: armOrConfirmTwoTap } = useTwoTapConfirm(3_500);
 
   // Subject teacher quick unlock portal (for viewers without post access)
@@ -1101,6 +1208,7 @@ export function AnnouncementsHub({
       if (filter === 'private' && vis !== 'private') return false;
       if (filter === 'media' && (item.attachments?.length ?? 0) === 0) return false;
       if (filter === 'pinned' && !item.pinned) return false;
+      if (tagFilter !== 'all' && item.tag !== tagFilter) return false;
       if (!q) return true;
       const attNames = (item.attachments ?? []).map((a) => a.name).join(' ');
       const replyTexts = (item.replies ?? []).map((r) => `${r.authorName} ${r.content}`).join(' ');
@@ -1108,7 +1216,7 @@ export function AnnouncementsHub({
         `${item.title} ${item.content} ${item.author} ${item.authorPosition ?? ''} ${item.subject ?? ''} ${attNames} ${replyTexts}`,
       ).includes(q);
     });
-  }, [announcements, filter, deferredQuery]);
+  }, [announcements, filter, tagFilter, deferredQuery]);
 
   const resolvedPrefillTag: AnnouncementTag =
     params.prefillTag && ANNOUNCEMENT_TAG_LIST.includes(params.prefillTag as AnnouncementTag)
@@ -1128,6 +1236,19 @@ export function AnnouncementsHub({
     const base = auth.profile?.displayName?.trim() || 'GV Bộ môn';
     return subjectName ? `${base} (${subjectName})` : base;
   })();
+
+  const currentUserDisplayName =
+    auth.profile?.displayName?.trim() ||
+    currentStudent?.name ||
+    (isTeacher ? classInfo.teacherName : 'Thành viên');
+
+  const currentRoleLabel = isTeacher
+    ? 'GV Chủ nhiệm'
+    : isSubjectTeacher
+      ? `GV ${subjectName ?? 'Bộ môn'}`
+      : isOfficerPublisher
+        ? officerPositionLabel || 'Ban cán sự'
+        : 'Thành viên lớp';
 
   const isAuthorOf = (item: Announcement): boolean => {
     if (currentStudentId && item.authorStudentId === currentStudentId) {
@@ -1194,12 +1315,13 @@ export function AnnouncementsHub({
       audienceDraftVis === 'selected' ? audienceDraftIds : [],
     );
     setEditingAudienceId(null);
+    setOpenMenuId(null);
     showToast(
       audienceDraftVis === 'public'
-        ? 'Đã đổi bài đăng sang Công khai 🌍'
+        ? 'Đã đổi bài đăng sang Công khai'
         : audienceDraftVis === 'private'
-          ? 'Đã đổi bài đăng sang Không công khai 🔒'
-          : `Đã cập nhật quyền xem cho ${audienceDraftIds.length} thành viên 👥`,
+          ? 'Đã đổi bài đăng sang Không công khai'
+          : `Đã cập nhật quyền xem cho ${audienceDraftIds.length} thành viên`,
       'info',
     );
   };
@@ -1271,7 +1393,7 @@ export function AnnouncementsHub({
     setPortalPassword('');
     setPortalOpen(false);
     setComposerOpen(true);
-    showToast(`Chào mừng ${res.account?.name || cleanName}! Đã mở quyền đăng tin 📚`);
+    showToast(`Chào mừng ${res.account?.name || cleanName}! Đã mở quyền đăng tin`);
   };
 
   const resolveAckName = (key: string): string => {
@@ -1285,284 +1407,394 @@ export function AnnouncementsHub({
       : 'Thành viên lớp';
   };
 
+  const hasActiveFilters = filter !== 'all' || tagFilter !== 'all' || Boolean(query.trim());
+
   const listHeader = (
     <View style={styles.listHeader}>
+      {/* Clean Top Bar */}
       {showBackButton ? (
         <PageHeader
-          title={`Trang Thông Tin Lớp ${classInfo.name}`}
-          subtitle={'Đăng tin, ảnh, file & nhắn tin theo quyền xem'}
-          rightIcon={canPostAnnouncements ? (composerOpen ? 'close' : 'add') : undefined}
-          rightLabel={canPostAnnouncements ? (composerOpen ? 'Đóng' : 'Đăng tin') : undefined}
+          title={`Bảng tin lớp ${classInfo.name}`}
+          subtitle={`${counts.all} bài viết · ${counts.pinned} ghim`}
+          rightIcon={canPostAnnouncements ? (composerOpen ? 'close' : 'create-outline') : undefined}
+          rightLabel={canPostAnnouncements ? (composerOpen ? 'Đóng' : 'Đăng bài') : undefined}
           onRightPress={
             canPostAnnouncements ? () => setComposerOpen(!composerOpen) : undefined
           }
         />
+      ) : (
+        <View style={styles.wallHeaderRow}>
+          <View style={styles.wallHeaderTexts}>
+            <Text style={[styles.wallTitle, { color: theme.text }]} numberOfLines={1}>
+              {`Bảng tin ${classInfo.name}`}
+            </Text>
+            <Text style={[styles.wallSubtitle, { color: theme.textMuted }]} numberOfLines={1}>
+              {`${counts.all} bài viết · ${counts.public} công khai${counts.pinned > 0 ? ` · ${counts.pinned} ghim` : ''}`}
+            </Text>
+          </View>
+          <View
+            style={[
+              styles.headerRoleChip,
+              {
+                backgroundColor: canPostAnnouncements
+                  ? theme.accentSoft
+                  : theme.backgroundElement,
+              },
+            ]}>
+            <Ionicons
+              name={canPostAnnouncements ? 'shield-checkmark' : 'eye-outline'}
+              size={12}
+              color={canPostAnnouncements ? theme.accentText : theme.textSecondary}
+            />
+            <Text
+              style={[
+                styles.headerRoleChipText,
+                { color: canPostAnnouncements ? theme.accentText : theme.textSecondary },
+              ]}
+              numberOfLines={1}>
+              {currentRoleLabel}
+            </Text>
+          </View>
+        </View>
+      )}
+
+      {/* Compact Social Composer Prompt OR Expanded Composer */}
+      {canPostAnnouncements ? (
+        composerOpen ? (
+          <AnnouncementComposer
+            key={prefillSig || 'manual'}
+            initialTitle={params.prefillTitle ?? ''}
+            initialBody={params.prefillBody ?? ''}
+            initialTag={resolvedPrefillTag}
+            initialDept={resolvedPrefillDept}
+            initialEventDate={params.prefillEventDate?.trim() || null}
+            initialEventId={params.prefillEventId?.trim() || null}
+            onPublished={() => setComposerOpen(false)}
+            onClose={() => setComposerOpen(false)}
+          />
+        ) : (
+          <Card style={styles.promptCard}>
+            <View style={styles.promptTopRow}>
+              <Avatar name={currentUserDisplayName} size={38} />
+              <Pressable
+                onPress={() => setComposerOpen(true)}
+                accessibilityRole="button"
+                accessibilityLabel="Mở khung tạo bài viết hoặc thông báo mới"
+                style={({ pressed }) => [
+                  styles.promptInputPill,
+                  { backgroundColor: theme.backgroundElement },
+                  pressed && styles.pressedSoft,
+                ]}>
+                <Text style={[styles.promptPlaceholder, { color: theme.textMuted }]} numberOfLines={1}>
+                  Tạo bài viết / thông báo mới...
+                </Text>
+              </Pressable>
+            </View>
+            <View style={[styles.promptActionsRow, { borderTopColor: theme.border }]}>
+              <Pressable
+                onPress={() => setComposerOpen(true)}
+                style={({ pressed }) => [styles.promptActionBtn, pressed && styles.pressedSoft]}>
+                <Ionicons name="images-outline" size={16} color={theme.success} />
+                <Text style={[styles.promptActionText, { color: theme.textSecondary }]}>
+                  Ảnh / Drive
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setComposerOpen(true)}
+                style={({ pressed }) => [styles.promptActionBtn, pressed && styles.pressedSoft]}>
+                <Ionicons name="pricetag-outline" size={16} color={theme.accentText} />
+                <Text style={[styles.promptActionText, { color: theme.textSecondary }]}>
+                  Chủ đề
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setComposerOpen(true)}
+                style={({ pressed }) => [styles.promptActionBtn, pressed && styles.pressedSoft]}>
+                <Ionicons name="people-outline" size={16} color={theme.purple} />
+                <Text style={[styles.promptActionText, { color: theme.textSecondary }]}>
+                  Quyền xem
+                </Text>
+              </Pressable>
+            </View>
+          </Card>
+        )
       ) : null}
-
-      {/* Flagship Brand-Gradient Hero Header */}
-      <FadeIn index={0}>
-        <LinearGradient
-          colors={gradient}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={[
-            styles.hero,
-            Shadow.floating,
-            { shadowColor: gradient[0], shadowOpacity: 0.28 },
-          ]}>
-          <View style={styles.heroOrbA} />
-          <View style={styles.heroOrbB} />
-
-          <View style={styles.heroTopRow}>
-            <View style={styles.heroPill}>
-              <Ionicons name="newspaper" size={12} color="#FDE68A" />
-              <Text style={styles.heroPillText}>
-                {`TRANG THÔNG TIN LỚP ${classInfo.name.toUpperCase()}`}
-              </Text>
-            </View>
-            <View style={styles.heroRolePill}>
-              <Ionicons
-                name={canPostAnnouncements ? 'shield-checkmark' : 'eye-outline'}
-                size={11}
-                color="#A7F3D0"
-              />
-              <Text style={styles.heroRoleText}>
-                {isTeacher
-                  ? 'GV Chủ nhiệm'
-                  : isSubjectTeacher
-                    ? `GV ${subjectName ?? 'Bộ môn'}`
-                    : isOfficerPublisher
-                      ? officerPositionLabel || 'Ban cán sự'
-                      : 'Thành viên lớp'}
-              </Text>
-            </View>
-          </View>
-
-          <Text style={styles.heroTitle}>{`Trang Thông Tin Lớp ${classInfo.name}`}</Text>
-          <Text style={styles.heroSub}>
-            {canPostAnnouncements
-              ? 'Đăng thông báo, nhiều ảnh/file Drive & nhắn tin công khai, chọn thành viên hoặc riêng tư.'
-              : 'Xem thông báo công khai, tin gửi riêng cho bạn, xác nhận đã đọc và trao đổi trực tiếp.'}
-          </Text>
-
-          <View style={styles.heroKpiRow}>
-            <View style={styles.heroKpiBox}>
-              <Text style={styles.heroKpiVal}>{counts.all}</Text>
-              <Text style={styles.heroKpiLab}>Tổng tin</Text>
-            </View>
-            <View style={styles.heroKpiBox}>
-              <Text style={styles.heroKpiVal}>{counts.public}</Text>
-              <Text style={styles.heroKpiLab}>Công khai</Text>
-            </View>
-            <View style={styles.heroKpiBox}>
-              <Text style={styles.heroKpiVal}>{counts.selected + counts.private}</Text>
-              <Text style={styles.heroKpiLab}>Riêng tư / Chọn</Text>
-            </View>
-          </View>
-
-          {canPostAnnouncements ? (
-            <Pressable
-              onPress={() => setComposerOpen(!composerOpen)}
-              accessibilityRole="button"
-              accessibilityLabel={composerOpen ? 'Đóng khung đăng tin' : 'Mở khung đăng tin, ảnh, file'}
-              style={({ pressed }) => [styles.heroWhiteBtn, pressed && styles.pressed]}>
-              <Ionicons
-                name={composerOpen ? 'close-circle' : 'add-circle'}
-                size={18}
-                color={gradient[0]}
-              />
-              <Text style={[styles.heroWhiteBtnText, { color: gradient[0] }]}>
-                {composerOpen ? 'Đóng khung soạn tin' : '+ Đăng tin · Ảnh · File'}
-              </Text>
-            </Pressable>
-          ) : null}
-        </LinearGradient>
-      </FadeIn>
 
       {/* Collapsible Subject Teacher Portal (for non-posting users) */}
       {!canPostAnnouncements ? (
-        <FadeIn index={0}>
-          <Card style={[styles.portalCard, { borderColor: `${theme.warning}66`, borderWidth: 1.1 }]}>
-            <Pressable
-              onPress={() => setPortalOpen((v) => !v)}
-              accessibilityRole="button"
-              accessibilityLabel="Mở cổng Giáo viên Bộ môn"
-              style={styles.portalHead}>
-              <View style={[styles.portalIcon, { backgroundColor: theme.warningSoft }]}>
-                <Ionicons name="book" size={18} color={theme.warning} />
-              </View>
-              <View style={styles.flex}>
-                <Text style={[styles.portalTitle, { color: theme.text }]}>
-                  Cổng Giáo viên Bộ môn đăng Thông tin
-                </Text>
-                <Text style={{ color: theme.textSecondary, fontSize: 11.5 }}>
-                  Thầy/Cô bộ môn xác thực để gửi thông báo & tài liệu cho lớp
-                </Text>
-              </View>
-              <Ionicons
-                name={portalOpen ? 'chevron-up' : 'chevron-down'}
-                size={18}
-                color={theme.warning}
-              />
-            </Pressable>
+        <Card style={styles.portalCard}>
+          <Pressable
+            onPress={() => setPortalOpen((v) => !v)}
+            accessibilityRole="button"
+            accessibilityLabel="Mở cổng Giáo viên Bộ môn"
+            style={styles.portalHead}>
+            <View style={[styles.portalIcon, { backgroundColor: theme.accentSoft }]}>
+              <Ionicons name="book-outline" size={18} color={theme.accentText} />
+            </View>
+            <View style={styles.flex}>
+              <Text style={[styles.portalTitle, { color: theme.text }]}>
+                Cổng Giáo viên Bộ môn đăng bài
+              </Text>
+              <Text style={{ color: theme.textMuted, fontSize: 12 }} numberOfLines={1}>
+                Xác thực để gửi thông báo & tài liệu cho lớp
+              </Text>
+            </View>
+            <Ionicons
+              name={portalOpen ? 'chevron-up' : 'chevron-down'}
+              size={18}
+              color={theme.textMuted}
+            />
+          </Pressable>
 
-            {portalOpen ? (
-              <View style={[styles.portalForm, { borderColor: theme.border }]}>
-                <TextField
-                  label={'Mã ID giáo viên (tuỳ chọn)'}
-                  icon={'id-card-outline'}
-                  placeholder={'VD: GVBM-01'}
-                  value={portalLoginId}
+          {portalOpen ? (
+            <View style={[styles.portalForm, { borderTopColor: theme.border }]}>
+              <TextField
+                label={'Mã ID giáo viên (tuỳ chọn)'}
+                icon={'id-card-outline'}
+                placeholder={'VD: GVBM-01'}
+                value={portalLoginId}
+                onChangeText={(t) => {
+                  if (portalError) setPortalError(null);
+                  setPortalLoginId(t);
+                }}
+                autoCapitalize={'characters'}
+                autoCorrect={false}
+              />
+              {!portalLoginId.trim() ? (
+                <>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.chips}>
+                    {SUBJECT_TEACHER_PRESETS.map((item) => (
+                      <Chip
+                        key={item.subject}
+                        label={`${item.emoji} ${item.subject}`}
+                        selected={!portalCustomSubject.trim() && portalSubject === item.subject}
+                        onPress={() => {
+                          setPortalSubject(item.subject);
+                          setPortalCustomSubject('');
+                        }}
+                      />
+                    ))}
+                  </ScrollView>
+                  <TextField
+                    label={'Hoặc nhập môn khác'}
+                    value={portalCustomSubject}
+                    onChangeText={setPortalCustomSubject}
+                  />
+                  <TextField
+                    label={'Tên Thầy / Cô'}
+                    icon={'person-outline'}
+                    value={portalName}
+                    onChangeText={setPortalName}
+                  />
+                </>
+              ) : null}
+              <View
+                style={[
+                  styles.passBox,
+                  {
+                    backgroundColor: theme.backgroundElement,
+                    borderColor: portalError ? theme.danger : theme.border,
+                  },
+                ]}>
+                <Ionicons name="shield-outline" size={18} color={theme.accentText} />
+                <TextInput
+                  value={portalPassword}
                   onChangeText={(t) => {
                     if (portalError) setPortalError(null);
-                    setPortalLoginId(t);
+                    setPortalPassword(t);
                   }}
-                  autoCapitalize={'characters'}
+                  placeholder={'Nhập mật khẩu giáo viên...'}
+                  placeholderTextColor={theme.textMuted}
+                  secureTextEntry={!showPortalPass}
+                  autoCapitalize="none"
                   autoCorrect={false}
+                  onSubmitEditing={() => void handleUnlockSubjectTeacher()}
+                  style={[styles.passInput, { color: theme.text }]}
                 />
-                {!portalLoginId.trim() ? (
-                  <>
-                    <ScrollView
-                      horizontal
-                      showsHorizontalScrollIndicator={false}
-                      contentContainerStyle={styles.chips}>
-                      {SUBJECT_TEACHER_PRESETS.map((item) => (
-                        <Chip
-                          key={item.subject}
-                          label={`${item.emoji} ${item.subject}`}
-                          selected={!portalCustomSubject.trim() && portalSubject === item.subject}
-                          onPress={() => {
-                            setPortalSubject(item.subject);
-                            setPortalCustomSubject('');
-                          }}
-                        />
-                      ))}
-                    </ScrollView>
-                    <TextField
-                      label={'Hoặc nhập môn khác'}
-                      value={portalCustomSubject}
-                      onChangeText={setPortalCustomSubject}
-                    />
-                    <TextField
-                      label={'Tên Thầy / Cô'}
-                      icon={'person-outline'}
-                      value={portalName}
-                      onChangeText={setPortalName}
-                    />
-                  </>
-                ) : null}
-                <View
-                  style={[
-                    styles.passBox,
-                    {
-                      backgroundColor: theme.backgroundElement,
-                      borderColor: portalError ? theme.danger : theme.border,
-                    },
-                  ]}>
-                  <Ionicons name="shield-outline" size={18} color={theme.warning} />
-                  <TextInput
-                    value={portalPassword}
-                    onChangeText={(t) => {
-                      if (portalError) setPortalError(null);
-                      setPortalPassword(t);
-                    }}
-                    placeholder={'Nhập mật khẩu giáo viên...'}
-                    placeholderTextColor={theme.textMuted}
-                    secureTextEntry={!showPortalPass}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    onSubmitEditing={() => void handleUnlockSubjectTeacher()}
-                    style={[styles.passInput, { color: theme.text }]}
+                <Pressable
+                  onPress={() => setShowPortalPass((v) => !v)}
+                  hitSlop={14}
+                  accessibilityRole="button"
+                  accessibilityLabel={showPortalPass ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}>
+                  <Ionicons
+                    name={showPortalPass ? 'eye-off-outline' : 'eye-outline'}
+                    size={18}
+                    color={theme.textSecondary}
                   />
-                  <Pressable
-                    onPress={() => setShowPortalPass((v) => !v)}
-                    hitSlop={14}
-                    accessibilityRole="button"
-                    accessibilityLabel={showPortalPass ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}>
-                    <Ionicons
-                      name={showPortalPass ? 'eye-off-outline' : 'eye-outline'}
-                      size={18}
-                      color={theme.textSecondary}
-                    />
-                  </Pressable>
-                </View>
-                {portalError ? (
-                  <Text style={{ color: theme.danger, fontSize: 12, fontWeight: '700' }}>
-                    {portalError}
-                  </Text>
-                ) : null}
-                <Button
-                  label={'Xác thực & Mở quyền đăng tin'}
-                  icon={'lock-open'}
-                  onPress={() => void handleUnlockSubjectTeacher()}
-                />
+                </Pressable>
               </View>
-            ) : null}
-          </Card>
-        </FadeIn>
-      ) : null}
-
-      {/* Flagship Composer */}
-      {composerOpen && canPostAnnouncements ? (
-        <AnnouncementComposer
-          key={prefillSig || 'manual'}
-          initialTitle={params.prefillTitle ?? ''}
-          initialBody={params.prefillBody ?? ''}
-          initialTag={resolvedPrefillTag}
-          initialDept={resolvedPrefillDept}
-          initialEventDate={params.prefillEventDate?.trim() || null}
-          initialEventId={params.prefillEventId?.trim() || null}
-          onPublished={() => setComposerOpen(false)}
-        />
-      ) : null}
-
-      {/* Search + 6-Mode Filter Strip */}
-      <FadeIn index={1}>
-        <Card style={styles.filterCard}>
-          <TextField
-            icon={'search'}
-            placeholder={'Tìm tin nhắn, thông báo, người đăng, tệp đính kèm...'}
-            value={query}
-            onChangeText={setQuery}
-            clearable
-          />
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.chips}>
-            {(
-              [
-                { key: 'all', label: `Tất cả (${counts.all})` },
-                { key: 'public', label: `🌍 Công khai (${counts.public})` },
-                { key: 'selected', label: `👥 Riêng cho tôi (${counts.selected})` },
-                { key: 'private', label: `🔒 Không công khai (${counts.private})` },
-                { key: 'media', label: `📎 Có ảnh/file (${counts.media})` },
-                { key: 'pinned', label: `📌 Đã ghim (${counts.pinned})` },
-              ] as const
-            ).map((f) => (
-              <Chip
-                key={f.key}
-                label={f.label}
-                selected={filter === f.key}
-                onPress={() => setFilter(f.key)}
+              {portalError ? (
+                <Text style={{ color: theme.danger, fontSize: 12, fontWeight: '700' }}>
+                  {portalError}
+                </Text>
+              ) : null}
+              <Button
+                label={'Xác thực & Mở quyền đăng tin'}
+                icon={'lock-open'}
+                onPress={() => void handleUnlockSubjectTeacher()}
               />
-            ))}
-          </ScrollView>
+            </View>
+          ) : null}
         </Card>
-      </FadeIn>
+      ) : null}
+
+      {/* Clean Search Bar + Horizontal Filter Strips */}
+      <View
+        style={[
+          styles.searchPill,
+          { backgroundColor: theme.card, borderColor: theme.border },
+        ]}>
+        <Ionicons name="search" size={17} color={theme.textMuted} />
+        <TextInput
+          value={query}
+          onChangeText={setQuery}
+          placeholder="Tìm bài viết, người đăng, tệp đính kèm..."
+          placeholderTextColor={theme.textMuted}
+          style={[styles.searchInput, { color: theme.text }]}
+        />
+        {query.length > 0 ? (
+          <Pressable
+            onPress={() => setQuery('')}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Xoá tìm kiếm">
+            <Ionicons name="close-circle" size={17} color={theme.textMuted} />
+          </Pressable>
+        ) : null}
+      </View>
+
+      {/* Primary Filter Strip: Visibility / Media / Pinned */}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterStrip}>
+        {(
+          [
+            { key: 'all', label: `Tất cả · ${counts.all}` },
+            { key: 'pinned', label: `Đã ghim${counts.pinned > 0 ? ` (${counts.pinned})` : ''}` },
+            { key: 'media', label: `Ảnh / File${counts.media > 0 ? ` (${counts.media})` : ''}` },
+            { key: 'public', label: `Công khai (${counts.public})` },
+            { key: 'selected', label: `Riêng cho tôi (${counts.selected})` },
+            { key: 'private', label: `Không công khai (${counts.private})` },
+          ] as const
+        ).map((f) => {
+          const active = filter === f.key;
+          return (
+            <Pressable
+              key={f.key}
+              onPress={() => setFilter(f.key)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              style={({ pressed }) => [
+                styles.filterPill,
+                {
+                  backgroundColor: active ? theme.accent : theme.card,
+                  borderColor: active ? theme.accent : theme.border,
+                },
+                pressed && styles.pressedSoft,
+              ]}>
+              <Text
+                style={[
+                  styles.filterPillText,
+                  { color: active ? theme.accentOnFill : theme.textSecondary },
+                ]}>
+                {f.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+
+      {/* Secondary Tag Filter Strip */}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterStrip}>
+        <Pressable
+          onPress={() => setTagFilter('all')}
+          accessibilityRole="button"
+          accessibilityState={{ selected: tagFilter === 'all' }}
+          style={({ pressed }) => [
+            styles.subTagPill,
+            {
+              backgroundColor:
+                tagFilter === 'all' ? theme.accentSoft : theme.backgroundElement,
+            },
+            pressed && styles.pressedSoft,
+          ]}>
+          <Text
+            style={[
+              styles.subTagPillText,
+              { color: tagFilter === 'all' ? theme.accentText : theme.textSecondary },
+            ]}>
+            Mọi chủ đề
+          </Text>
+        </Pressable>
+        {ANNOUNCEMENT_TAG_LIST.map((t) => {
+          const meta = ANNOUNCEMENT_TAGS[t];
+          const active = tagFilter === t;
+          return (
+            <Pressable
+              key={t}
+              onPress={() => setTagFilter(t)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              style={({ pressed }) => [
+                styles.subTagPill,
+                {
+                  backgroundColor: active ? theme[meta.soft] : theme.backgroundElement,
+                },
+                pressed && styles.pressedSoft,
+              ]}>
+              <Ionicons
+                name={meta.icon}
+                size={12.5}
+                color={active ? theme[meta.color] : theme.textMuted}
+              />
+              <Text
+                style={[
+                  styles.subTagPillText,
+                  { color: active ? theme[meta.color] : theme.textSecondary },
+                ]}>
+                {meta.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
     </View>
   );
 
   const listEmpty = (
-    <EmptyState
-      icon={'newspaper-outline'}
-      title={'Chưa có bài đăng phù hợp'}
-      message={
-        canPostAnnouncements
-          ? 'Bấm “+ Đăng tin · Ảnh · File” ở trên để gửi thông báo, chia sẻ ảnh/tệp hoặc nhắn tin cho thành viên lớp.'
-          : 'Các thông báo công khai và tin nhắn gửi riêng cho bạn sẽ tự động hiển thị tại đây.'
-      }
-    />
+    <View style={styles.emptyWrap}>
+      <EmptyState
+        icon={'newspaper-outline'}
+        title={'Chưa có bài đăng phù hợp'}
+        message={
+          hasActiveFilters
+            ? 'Thử đổi bộ lọc hoặc xoá từ khoá tìm kiếm nhé.'
+            : canPostAnnouncements
+              ? 'Chạm vào ô “Tạo bài viết / thông báo mới” ở trên để chia sẻ với cả lớp.'
+              : 'Các thông báo công khai và tin nhắn gửi riêng cho bạn sẽ hiển thị tại đây.'
+        }
+      />
+      {hasActiveFilters ? (
+        <Button
+          label={'Đặt lại bộ lọc'}
+          variant={'soft'}
+          size={'sm'}
+          icon={'refresh-outline'}
+          onPress={() => {
+            setQuery('');
+            setFilter('all');
+            setTagFilter('all');
+          }}
+        />
+      ) : null}
+    </View>
   );
 
   const renderPostItem = ({ item }: { item: Announcement }) => {
@@ -1585,526 +1817,528 @@ export function AnnouncementsHub({
     const audienceOpen = editingAudienceId === item.id;
     const delPostKey = `ann:${item.id}`;
     const confirmingDelPost = isDeleteArmed(delPostKey);
+    const menuExpanded = openMenuId === item.id || audienceOpen || confirmingDelPost;
 
     const recipientNames = (item.visibleToStudentIds ?? [])
       .map((sid) => rosterById.get(sid)?.name ?? 'Thành viên')
       .filter(Boolean);
 
+    const visLabel =
+      vis === 'private'
+        ? 'Riêng tư'
+        : vis === 'selected'
+          ? `Chọn ${selectedCount} người`
+          : 'Công khai';
+    const visIcon: IoniconName =
+      vis === 'private'
+        ? 'lock-closed-outline'
+        : vis === 'selected'
+          ? 'people-outline'
+          : 'globe-outline';
+
+    const authorBadge = item.subject
+      ? { label: `GV ${item.subject}`, color: 'success' as ThemeColor, soft: 'successSoft' as ThemeColor, verified: true }
+      : isFromOfficer
+        ? { label: item.authorPosition || 'Ban cán sự', color: 'purple' as ThemeColor, soft: 'purpleSoft' as ThemeColor, verified: false }
+        : { label: 'GVCN', color: 'accentText' as ThemeColor, soft: 'accentSoft' as ThemeColor, verified: true };
+
     return (
-      <Card
-        style={[
-          styles.postCard,
-          item.pinned && { borderColor: theme.accent, borderWidth: 1.5 },
-          vis === 'private' &&
-            !item.pinned && { borderColor: `${theme.warning}88`, borderWidth: 1.2 },
-          vis === 'selected' &&
-            !item.pinned && { borderColor: `${theme.purple}88`, borderWidth: 1.2 },
-        ]}>
-                {/* Top Metadata & Visibility Badges */}
-                <View style={styles.topRow}>
-                  <Badge
-                    label={
-                      vis === 'private'
-                        ? 'Không công khai'
-                        : vis === 'selected'
-                          ? `Chọn ${selectedCount} người`
-                          : 'Công khai'
-                    }
-                    color={vis === 'private' ? 'warning' : vis === 'selected' ? 'purple' : 'success'}
-                    soft={
-                      vis === 'private'
-                        ? 'warningSoft'
-                        : vis === 'selected'
-                          ? 'purpleSoft'
-                          : 'successSoft'
-                    }
-                    icon={
-                      vis === 'private'
-                        ? 'lock-closed'
-                        : vis === 'selected'
-                          ? 'people'
-                          : 'globe-outline'
-                    }
-                  />
-                  <Badge label={meta.label} color={meta.color} soft={meta.soft} icon={meta.icon} />
-                  {item.subject ? (
-                    <Badge
-                      label={`${subjectEmojiOf(item.subject)} Môn ${item.subject}`}
-                      color={'success'}
-                      soft={'successSoft'}
-                    />
-                  ) : isFromOfficer ? (
-                    <Badge
-                      label={item.authorPosition || 'Ban cán sự'}
-                      color={'purple'}
-                      soft={'purpleSoft'}
-                      icon={'ribbon'}
-                    />
-                  ) : (
-                    <Badge
-                      label={'GV Chủ nhiệm'}
-                      color={'accentText'}
-                      soft={'accentSoft'}
-                      icon={'shield-checkmark'}
-                    />
-                  )}
-                  {deptMeta ? (
-                    <Badge
-                      label={deptMeta.short}
-                      color={deptMeta.color}
-                      soft={softToneOf(deptMeta.color)}
-                      icon={deptMeta.icon as IoniconName}
-                    />
-                  ) : null}
-                  {item.pinned ? (
-                    <Badge label={'Đã ghim'} color={'gold'} soft={'goldSoft'} icon={'pin'} />
-                  ) : null}
-                  {item.eventDate ? (
-                    <Badge
-                      label={`${relativeDay(item.eventDate)} · ${formatDate(item.eventDate)}`}
-                      color={'accentText'}
-                      soft={'accentSoft'}
-                      icon={'calendar-outline'}
-                    />
-                  ) : null}
-                </View>
-
-                {/* Author Line */}
-                <View style={styles.authorRow}>
-                  <Avatar name={item.author} size={30} />
-                  <View style={styles.flex}>
-                    <Text style={[styles.authorName, { color: theme.text }]} numberOfLines={1}>
-                      {item.author}
-                    </Text>
-                    <Text style={{ color: theme.textMuted, fontSize: 11 }} numberOfLines={1}>
-                      {[
-                        isFromSubjectTeacher && item.subject
-                          ? `GV ${item.subject}`
-                          : item.authorPosition || null,
-                        formatShortTimestamp(item.createdAt),
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </Text>
-                  </View>
-                </View>
-
-                {/* Recipient Pills for Selected-Audience Posts (Author / GVCN) */}
-                {(isAuthor || isTeacher) && vis === 'selected' && recipientNames.length > 0 ? (
-                  <View
-                    style={[
-                      styles.recipientsBar,
-                      { backgroundColor: theme.purpleSoft, borderColor: `${theme.purple}44` },
-                    ]}>
-                    <Ionicons name="people" size={13} color={theme.purple} />
-                    <Text style={[styles.recipientsLabel, { color: theme.purple }]}>
-                      {`Người xem: ${recipientNames.slice(0, 6).join(', ')}${recipientNames.length > 6 ? ` +${recipientNames.length - 6} khác` : ''}`}
-                    </Text>
-                  </View>
+      <Card style={styles.postCard}>
+        {/* Clean Social Post Header: Avatar + Name + Subtle Role Badge + Timestamp + Pinned + Menu */}
+        <View style={styles.postHeader}>
+          <Avatar name={item.author} size={40} />
+          <View style={styles.postHeaderBody}>
+            <View style={styles.authorTitleRow}>
+              <Text style={[styles.authorName, { color: theme.text }]} numberOfLines={1}>
+                {item.author}
+              </Text>
+              <View style={[styles.verifiedBadge, { backgroundColor: theme[authorBadge.soft] }]}>
+                {authorBadge.verified ? (
+                  <Ionicons name="checkmark-circle" size={11} color={theme[authorBadge.color]} />
                 ) : null}
-
-                {/* Title & Body */}
-                <Text style={[styles.postTitle, { color: theme.text }]}>{item.title}</Text>
-                <Text style={[styles.postBody, { color: theme.textSecondary }]}>
-                  {item.content}
+                <Text
+                  style={[styles.verifiedBadgeText, { color: theme[authorBadge.color] }]}
+                  numberOfLines={1}>
+                  {authorBadge.label}
                 </Text>
+              </View>
+            </View>
 
-                {/* Drive Attachments (Photos, Videos, Documents) */}
-                {item.attachments && item.attachments.length > 0 ? (
-                  <DriveAttachmentList
-                    attachments={item.attachments}
-                    editable={manageable}
-                    confirmBeforeRemove
-                    deletingIds={deletingAttachmentIds}
-                    onRemove={(attId) => {
-                      const found = item.attachments?.find((a) => a.id === attId);
-                      if (found) {
-                        void handleRemovePublishedAttachment(item.id, found);
-                      }
-                    }}
-                  />
-                ) : null}
+            <View style={styles.postMetaLine}>
+              <Text style={[styles.metaMutedText, { color: theme.textMuted }]} numberOfLines={1}>
+                {[
+                  formatShortTimestamp(item.createdAt),
+                  isFromSubjectTeacher && item.subject ? null : deptMeta?.short ?? null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </Text>
+              <Text style={[styles.metaMutedText, { color: theme.textMuted }]}>·</Text>
+              <Ionicons
+                name={visIcon}
+                size={11.5}
+                color={
+                  vis === 'private'
+                    ? theme.warning
+                    : vis === 'selected'
+                      ? theme.purple
+                      : theme.textMuted
+                }
+              />
+              <Text
+                style={[
+                  styles.metaMutedText,
+                  {
+                    color:
+                      vis === 'private'
+                        ? theme.warning
+                        : vis === 'selected'
+                          ? theme.purple
+                          : theme.textMuted,
+                  },
+                ]}
+                numberOfLines={1}>
+                {visLabel}
+              </Text>
+            </View>
+          </View>
 
-                {/* Inline Audience Switcher (Author / GVCN / Lớp trưởng) */}
-                {audienceOpen && canEditAudience ? (
-                  <View
-                    style={[
-                      styles.inlineDrawer,
-                      { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-                    ]}>
-                    <AudienceSelector
-                      compact
-                      visibility={audienceDraftVis}
-                      selectedIds={audienceDraftIds}
-                      roster={classRosterPublic}
-                      onChangeVisibility={setAudienceDraftVis}
-                      onChangeSelectedIds={setAudienceDraftIds}
-                    />
-                    <View style={styles.drawerBtns}>
-                      <Button
-                        label={'Lưu quyền xem'}
-                        size={'sm'}
-                        icon={'checkmark'}
-                        style={styles.flex}
-                        onPress={() => handleSaveAudience(item.id)}
-                      />
-                      <Button
-                        label={'Huỷ'}
-                        size={'sm'}
-                        variant={'soft'}
-                        onPress={() => setEditingAudienceId(null)}
-                      />
-                    </View>
-                  </View>
-                ) : null}
+          <View style={styles.postHeaderRight}>
+            {item.pinned ? (
+              <View style={[styles.pinnedPill, { backgroundColor: theme.accentSoft }]}>
+                <Ionicons name="pin" size={11} color={theme.accentText} />
+                <Text style={[styles.pinnedPillText, { color: theme.accentText }]}>Ghim</Text>
+              </View>
+            ) : null}
 
-                {/* Management Actions Row (Audience Switcher, Pin, 2-Tap Delete) */}
-                {canEditAudience || manageable ? (
-                  <View style={[styles.manageBar, { borderTopColor: theme.border }]}>
-                    {canEditAudience ? (
-                      <Pressable
-                        onPress={() => handleOpenAudienceEditor(item)}
-                        hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                        accessibilityRole="button"
-                        accessibilityLabel="Chỉnh quyền xem bài đăng"
-                        style={({ pressed }) => [
-                          styles.manageBtn,
-                          {
-                            backgroundColor: audienceOpen ? theme.purple : theme.purpleSoft,
-                            borderColor: theme.purple,
-                          },
-                          pressed && styles.pressed,
-                        ]}>
-                        <Ionicons
-                          name="eye-outline"
-                          size={13}
-                          color={audienceOpen ? '#FFFFFF' : theme.purple}
-                        />
-                        <Text
-                          style={[
-                            styles.manageBtnText,
-                            { color: audienceOpen ? '#FFFFFF' : theme.purple },
-                          ]}>
-                          {audienceOpen ? 'Đóng quyền xem' : 'Quyền xem'}
-                        </Text>
-                      </Pressable>
-                    ) : null}
+            {canEditAudience || manageable ? (
+              <Pressable
+                onPress={() =>
+                  setOpenMenuId((cur) => (cur === item.id ? null : item.id))
+                }
+                hitSlop={10}
+                accessibilityRole="button"
+                accessibilityLabel="Tuỳ chọn bài đăng"
+                style={({ pressed }) => [
+                  styles.moreIconBtn,
+                  {
+                    backgroundColor: menuExpanded ? theme.backgroundElement : 'transparent',
+                  },
+                  pressed && styles.pressedSoft,
+                ]}>
+                <Ionicons name="ellipsis-horizontal" size={18} color={theme.textSecondary} />
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
 
-                    {manageable && (isTeacher || isClassMonitor) ? (
-                      <Pressable
-                        onPress={() => {
-                          togglePinAnnouncement(item.id);
-                          showToast(item.pinned ? 'Đã bỏ ghim bài đăng' : 'Đã ghim bài đăng', 'info');
-                        }}
-                        hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                        accessibilityRole="button"
-                        accessibilityLabel={item.pinned ? 'Bỏ ghim bài đăng' : 'Ghim bài đăng'}
-                        style={({ pressed }) => [
-                          styles.manageBtn,
-                          {
-                            backgroundColor: item.pinned ? theme.goldSoft : theme.backgroundElement,
-                            borderColor: item.pinned ? theme.gold : theme.border,
-                          },
-                          pressed && styles.pressed,
-                        ]}>
-                        <Ionicons
-                          name={item.pinned ? 'pin' : 'pin-outline'}
-                          size={13}
-                          color={item.pinned ? theme.gold : theme.textSecondary}
-                        />
-                        <Text
-                          style={[
-                            styles.manageBtnText,
-                            { color: item.pinned ? theme.gold : theme.textSecondary },
-                          ]}>
-                          {item.pinned ? 'Bỏ ghim' : 'Ghim'}
-                        </Text>
-                      </Pressable>
-                    ) : null}
+        {/* Subtle Expandable Management Bar (opened via `...`) */}
+        {menuExpanded && (canEditAudience || manageable) ? (
+          <View style={[styles.manageBar, { backgroundColor: theme.backgroundElement }]}>
+            {canEditAudience ? (
+              <Pressable
+                onPress={() => handleOpenAudienceEditor(item)}
+                hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                accessibilityRole="button"
+                accessibilityLabel="Chỉnh quyền xem bài đăng"
+                style={({ pressed }) => [
+                  styles.manageBtn,
+                  {
+                    backgroundColor: audienceOpen ? theme.purple : theme.card,
+                  },
+                  pressed && styles.pressedSoft,
+                ]}>
+                <Ionicons
+                  name="eye-outline"
+                  size={13}
+                  color={audienceOpen ? '#FFFFFF' : theme.purple}
+                />
+                <Text
+                  style={[
+                    styles.manageBtnText,
+                    { color: audienceOpen ? '#FFFFFF' : theme.purple },
+                  ]}>
+                  {audienceOpen ? 'Đóng quyền xem' : 'Quyền xem'}
+                </Text>
+              </Pressable>
+            ) : null}
 
-                    {manageable ? (
-                      <Pressable
-                        onPress={() =>
-                          armOrConfirmDelete(
-                            delPostKey,
-                            'Bấm lại lần nữa để xoá bài đăng & tệp đính kèm',
-                            () => {
-                              removeAnnouncement(item.id);
-                              showToast(
-                                'Đã xoá bài đăng & tệp đính kèm khỏi App, Drive & Excel',
-                                'warning',
-                              );
-                            },
-                          )
-                        }
-                        hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                        accessibilityRole="button"
-                        accessibilityLabel={confirmingDelPost ? 'Xác nhận xoá bài đăng' : 'Xoá bài đăng'}
-                        style={({ pressed }) => [
-                          styles.manageBtn,
-                          {
-                            backgroundColor: confirmingDelPost ? '#DC2626' : theme.dangerSoft,
-                            borderColor: confirmingDelPost ? '#DC2626' : theme.danger,
-                          },
-                          pressed && styles.pressed,
-                        ]}>
-                        <Ionicons
-                          name={confirmingDelPost ? 'alert-circle' : 'trash-outline'}
-                          size={13}
-                          color={confirmingDelPost ? '#FFFFFF' : theme.danger}
-                        />
-                        <Text
-                          style={[
-                            styles.manageBtnText,
-                            { color: confirmingDelPost ? '#FFFFFF' : theme.danger },
-                          ]}>
-                          {confirmingDelPost ? 'Xác nhận?' : 'Xoá'}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                ) : null}
+            {manageable && (isTeacher || isClassMonitor) ? (
+              <Pressable
+                onPress={() => {
+                  togglePinAnnouncement(item.id);
+                  showToast(item.pinned ? 'Đã bỏ ghim bài đăng' : 'Đã ghim bài đăng', 'info');
+                }}
+                hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                accessibilityRole="button"
+                accessibilityLabel={item.pinned ? 'Bỏ ghim bài đăng' : 'Ghim bài đăng'}
+                style={({ pressed }) => [
+                  styles.manageBtn,
+                  {
+                    backgroundColor: item.pinned ? theme.accentSoft : theme.card,
+                  },
+                  pressed && styles.pressedSoft,
+                ]}>
+                <Ionicons
+                  name={item.pinned ? 'pin' : 'pin-outline'}
+                  size={13}
+                  color={item.pinned ? theme.accentText : theme.textSecondary}
+                />
+                <Text
+                  style={[
+                    styles.manageBtnText,
+                    { color: item.pinned ? theme.accentText : theme.textSecondary },
+                  ]}>
+                  {item.pinned ? 'Bỏ ghim' : 'Ghim bài'}
+                </Text>
+              </Pressable>
+            ) : null}
 
-                {/* Interactive Footer: Like | Đã xem ✓ | Tin nhắn (Replies) */}
-                <View style={[styles.footer, { borderColor: theme.border }]}>
-                  <Pressable
-                    onPress={() => handleLike(item.id)}
-                    hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Thích bài đăng (${item.likes})`}
-                    style={({ pressed }) => [
-                      styles.footerPill,
-                      {
-                        backgroundColor: liked ? theme.dangerSoft : theme.backgroundElement,
-                        borderColor: liked ? theme.danger : 'transparent',
-                      },
-                      pressed && styles.pressed,
-                    ]}>
-                    <Ionicons
-                      name={liked ? 'heart' : 'heart-outline'}
-                      size={14}
-                      color={liked ? theme.danger : theme.textSecondary}
-                    />
-                    <Text
-                      style={[
-                        styles.footerPillText,
-                        { color: liked ? theme.danger : theme.textSecondary },
-                      ]}>
-                      {`Thích (${item.likes})`}
-                    </Text>
-                  </Pressable>
+            {manageable ? (
+              <Pressable
+                onPress={() =>
+                  armOrConfirmDelete(
+                    delPostKey,
+                    'Bấm lại lần nữa để xoá bài đăng & tệp đính kèm',
+                    () => {
+                      removeAnnouncement(item.id);
+                      setOpenMenuId(null);
+                      showToast(
+                        'Đã xoá bài đăng & tệp đính kèm khỏi App, Drive & Excel',
+                        'warning',
+                      );
+                    },
+                  )
+                }
+                hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                accessibilityRole="button"
+                accessibilityLabel={confirmingDelPost ? 'Xác nhận xoá bài đăng' : 'Xoá bài đăng'}
+                style={({ pressed }) => [
+                  styles.manageBtn,
+                  {
+                    backgroundColor: confirmingDelPost ? theme.danger : theme.dangerSoft,
+                  },
+                  pressed && styles.pressedSoft,
+                ]}>
+                <Ionicons
+                  name={confirmingDelPost ? 'alert-circle' : 'trash-outline'}
+                  size={13}
+                  color={confirmingDelPost ? '#FFFFFF' : theme.danger}
+                />
+                <Text
+                  style={[
+                    styles.manageBtnText,
+                    { color: confirmingDelPost ? '#FFFFFF' : theme.danger },
+                  ]}>
+                  {confirmingDelPost ? 'Xác nhận xoá?' : 'Xoá bài'}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
 
-                  <Pressable
-                    onPress={() => handleAcknowledge(item.id, hasAcked)}
-                    hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                    accessibilityRole="button"
-                    accessibilityLabel={hasAcked ? 'Đã xác nhận xem' : 'Đánh dấu đã xem'}
-                    style={({ pressed }) => [
-                      styles.footerPill,
-                      {
-                        backgroundColor: hasAcked ? theme.successSoft : theme.backgroundElement,
-                        borderColor: hasAcked ? theme.success : 'transparent',
-                      },
-                      pressed && styles.pressed,
-                    ]}>
-                    <Ionicons
-                      name={hasAcked ? 'checkmark-done' : 'checkmark-outline'}
-                      size={14}
-                      color={hasAcked ? theme.success : theme.textSecondary}
-                    />
-                    <Text
-                      style={[
-                        styles.footerPillText,
-                        { color: hasAcked ? theme.success : theme.textSecondary },
-                      ]}>
-                      {hasAcked ? 'Đã xem ✓' : 'Đã xem'}
-                    </Text>
-                  </Pressable>
+        {/* Recipient Info for Selected-Audience Posts */}
+        {(isAuthor || isTeacher) && vis === 'selected' && recipientNames.length > 0 ? (
+          <View style={[styles.recipientsBar, { backgroundColor: theme.purpleSoft }]}>
+            <Ionicons name="people-outline" size={13} color={theme.purple} />
+            <Text style={[styles.recipientsLabel, { color: theme.purple }]} numberOfLines={2}>
+              {`Người xem: ${recipientNames.slice(0, 6).join(', ')}${recipientNames.length > 6 ? ` +${recipientNames.length - 6} khác` : ''}`}
+            </Text>
+          </View>
+        ) : null}
 
-                  {(isAuthor || isTeacher) && ackList.length > 0 ? (
-                    <Pressable
-                      onPress={() => setOpenReadersId((cur) => (cur === item.id ? null : item.id))}
-                      hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Xem ${ackList.length} người đã xác nhận đọc`}
-                      style={({ pressed }) => [
-                        styles.footerPill,
-                        {
-                          backgroundColor: readersOpen ? theme.accentSoft : theme.backgroundElement,
-                          borderColor: readersOpen ? theme.accent : 'transparent',
-                        },
-                        pressed && styles.pressed,
-                      ]}>
-                      <Ionicons
-                        name="eye-outline"
-                        size={14}
-                        color={readersOpen ? theme.accentText : theme.textSecondary}
-                      />
-                      <Text
-                        style={[
-                          styles.footerPillText,
-                          { color: readersOpen ? theme.accentText : theme.textSecondary },
-                        ]}>
-                        {`Đã xem: ${ackList.length}`}
-                      </Text>
-                    </Pressable>
-                  ) : null}
+        {/* Crisp Readable Post Content */}
+        <View style={styles.postBodyWrap}>
+          <Text style={[styles.postTitle, { color: theme.text }]}>{item.title}</Text>
+          {item.content && item.content.trim() !== item.title.trim() ? (
+            <Text style={[styles.postBody, { color: theme.textSecondary }]}>{item.content}</Text>
+          ) : null}
+        </View>
 
-                  <Pressable
-                    onPress={() =>
-                      setOpenRepliesIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
-                    }
-                    hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Mở tin nhắn trao đổi (${replies.length})`}
-                    style={({ pressed }) => [
-                      styles.footerPill,
-                      {
-                        backgroundColor: repliesOpen ? theme.accentSoft : theme.backgroundElement,
-                        borderColor: repliesOpen ? theme.accent : 'transparent',
-                      },
-                      pressed && styles.pressed,
-                    ]}>
-                    <Ionicons
-                      name={repliesOpen ? 'chatbubbles' : 'chatbubble-ellipses-outline'}
-                      size={14}
-                      color={repliesOpen ? theme.accentText : theme.textSecondary}
-                    />
-                    <Text
-                      style={[
-                        styles.footerPillText,
-                        { color: repliesOpen ? theme.accentText : theme.textSecondary },
-                      ]}>
-                      {`Tin nhắn (${replies.length})`}
-                    </Text>
-                  </Pressable>
+        {/* Drive Attachments (Photos, Videos, Documents) */}
+        {item.attachments && item.attachments.length > 0 ? (
+          <DriveAttachmentList
+            attachments={item.attachments}
+            editable={manageable}
+            confirmBeforeRemove
+            deletingIds={deletingAttachmentIds}
+            onRemove={(attId) => {
+              const found = item.attachments?.find((a) => a.id === attId);
+              if (found) {
+                void handleRemovePublishedAttachment(item.id, found);
+              }
+            }}
+          />
+        ) : null}
+
+        {/* Subtle Bottom Meta Strip: Tag Pill + Event Date + Views */}
+        <View style={styles.postMetaFooter}>
+          <View style={styles.postMetaChips}>
+            <View style={[styles.softTagPill, { backgroundColor: theme[meta.soft] }]}>
+              <Ionicons name={meta.icon} size={11.5} color={theme[meta.color]} />
+              <Text style={[styles.softTagText, { color: theme[meta.color] }]}>
+                {meta.label}
+              </Text>
+            </View>
+            {item.eventDate ? (
+              <View style={[styles.softTagPill, { backgroundColor: theme.backgroundElement }]}>
+                <Ionicons name="calendar-outline" size={11.5} color={theme.textSecondary} />
+                <Text style={[styles.softTagText, { color: theme.textSecondary }]}>
+                  {`${relativeDay(item.eventDate)} · ${formatDate(item.eventDate)}`}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          {(isAuthor || isTeacher) && ackList.length > 0 ? (
+            <Pressable
+              onPress={() => setOpenReadersId((cur) => (cur === item.id ? null : item.id))}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={`Xem ${ackList.length} người đã xác nhận đọc`}
+              style={({ pressed }) => [styles.readersCountBtn, pressed && styles.pressedSoft]}>
+              <Ionicons
+                name="eye-outline"
+                size={13}
+                color={readersOpen ? theme.accentText : theme.textMuted}
+              />
+              <Text
+                style={[
+                  styles.readersCountText,
+                  { color: readersOpen ? theme.accentText : theme.textMuted },
+                ]}>
+                {`${ackList.length} đã xem`}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        {/* Inline Audience Switcher (Author / GVCN / Lớp trưởng) */}
+        {audienceOpen && canEditAudience ? (
+          <View
+            style={[
+              styles.inlineDrawer,
+              { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            ]}>
+            <AudienceSelector
+              compact
+              visibility={audienceDraftVis}
+              selectedIds={audienceDraftIds}
+              roster={classRosterPublic}
+              onChangeVisibility={setAudienceDraftVis}
+              onChangeSelectedIds={setAudienceDraftIds}
+            />
+            <View style={styles.drawerBtns}>
+              <Button
+                label={'Lưu quyền xem'}
+                size={'sm'}
+                icon={'checkmark'}
+                style={styles.flex}
+                onPress={() => handleSaveAudience(item.id)}
+              />
+              <Button
+                label={'Huỷ'}
+                size={'sm'}
+                variant={'soft'}
+                onPress={() => setEditingAudienceId(null)}
+              />
+            </View>
+          </View>
+        ) : null}
+
+        {/* Social Interaction Bar: Thích | Tin nhắn | Đã xem */}
+        <View style={[styles.footer, { borderTopColor: theme.border }]}>
+          <Pressable
+            onPress={() => handleLike(item.id)}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={`Thích bài đăng (${item.likes})`}
+            style={({ pressed }) => [
+              styles.footerAction,
+              liked && { backgroundColor: theme.dangerSoft },
+              pressed && styles.pressedSoft,
+            ]}>
+            <Ionicons
+              name={liked ? 'heart' : 'heart-outline'}
+              size={16}
+              color={liked ? theme.danger : theme.textSecondary}
+            />
+            <Text
+              style={[
+                styles.footerActionText,
+                { color: liked ? theme.danger : theme.textSecondary },
+              ]}>
+              {item.likes > 0 ? `Thích (${item.likes})` : 'Thích'}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() =>
+              setOpenRepliesIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+            }
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={`Mở tin nhắn trao đổi (${replies.length})`}
+            style={({ pressed }) => [
+              styles.footerAction,
+              repliesOpen && { backgroundColor: theme.accentSoft },
+              pressed && styles.pressedSoft,
+            ]}>
+            <Ionicons
+              name={repliesOpen ? 'chatbubbles' : 'chatbubble-outline'}
+              size={15.5}
+              color={repliesOpen ? theme.accentText : theme.textSecondary}
+            />
+            <Text
+              style={[
+                styles.footerActionText,
+                { color: repliesOpen ? theme.accentText : theme.textSecondary },
+              ]}>
+              {replies.length > 0 ? `Bình luận (${replies.length})` : 'Bình luận'}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => handleAcknowledge(item.id, hasAcked)}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={hasAcked ? 'Đã xác nhận xem' : 'Đánh dấu đã xem'}
+            style={({ pressed }) => [
+              styles.footerAction,
+              hasAcked && { backgroundColor: theme.successSoft },
+              pressed && styles.pressedSoft,
+            ]}>
+            <Ionicons
+              name={hasAcked ? 'checkmark-done' : 'checkmark-outline'}
+              size={16}
+              color={hasAcked ? theme.success : theme.textSecondary}
+            />
+            <Text
+              style={[
+                styles.footerActionText,
+                { color: hasAcked ? theme.success : theme.textSecondary },
+              ]}>
+              {hasAcked ? 'Đã xem ✓' : 'Đã xem'}
+            </Text>
+          </Pressable>
+        </View>
+
+        {/* Readers Drawer (for Author & GVCN) */}
+        {readersOpen && (isAuthor || isTeacher) ? (
+          <View
+            style={[
+              styles.inlineDrawer,
+              { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            ]}>
+            <Text style={[styles.drawerHeading, { color: theme.text }]}>
+              {`Thành viên đã xác nhận xem (${ackList.length})`}
+            </Text>
+            <View style={styles.readersWrap}>
+              {ackList.map((key) => (
+                <View key={key} style={[styles.readerChip, { backgroundColor: theme.successSoft }]}>
+                  <Ionicons name="checkmark-circle-outline" size={12} color={theme.success} />
+                  <Text style={[styles.readerChipText, { color: theme.success }]}>
+                    {resolveAckName(key)}
+                  </Text>
                 </View>
+              ))}
+            </View>
+          </View>
+        ) : null}
 
-                {/* Readers Drawer (for Author & GVCN) */}
-                {readersOpen && (isAuthor || isTeacher) ? (
-                  <View
-                    style={[
-                      styles.inlineDrawer,
-                      { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-                    ]}>
-                    <Text style={[styles.drawerHeading, { color: theme.text }]}>
-                      {`Thành viên đã xác nhận xem (${ackList.length})`}
-                    </Text>
-                    <View style={styles.readersWrap}>
-                      {ackList.map((key) => (
-                        <Badge
-                          key={key}
-                          label={resolveAckName(key)}
-                          color={'success'}
-                          soft={'successSoft'}
-                          icon={'checkmark-circle-outline'}
-                        />
-                      ))}
-                    </View>
-                  </View>
-                ) : null}
-
-                {/* Inline Message / Reply Thread */}
-                {repliesOpen ? (
-                  <View
-                    style={[
-                      styles.replySection,
-                      { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-                    ]}>
-                    <Text style={[styles.drawerHeading, { color: theme.text }]}>
-                      {`Trao đổi & Tin nhắn (${replies.length})`}
-                    </Text>
-
-                    {replies.length === 0 ? (
-                      <Text style={{ color: theme.textMuted, fontSize: 12 }}>
-                        Chưa có tin nhắn nào — hãy gửi phản hồi đầu tiên bên dưới!
-                      </Text>
-                    ) : (
-                      <View style={styles.replyList}>
-                        {replies.map((rep) => {
-                          const canDelRep = canDeleteReply(item, rep);
-                          const delRepKey = `rep:${item.id}:${rep.id}`;
-                          const confirmingRep = isDeleteArmed(delRepKey);
-                          return (
-                            <View
-                              key={rep.id}
-                              style={[
-                                styles.replyBubble,
-                                { backgroundColor: theme.card, borderColor: theme.border },
-                              ]}>
-                              <Avatar name={rep.authorName} size={26} />
-                              <View style={styles.flex}>
-                                <View style={styles.replyHead}>
-                                  <Text
-                                    style={[styles.replyAuthor, { color: theme.text }]}
-                                    numberOfLines={1}>
-                                    {rep.authorName}
-                                  </Text>
-                                  {rep.authorPosition ? (
-                                    <Text
-                                      style={{ color: theme.purple, fontSize: 10.5, fontWeight: '800' }}
-                                      numberOfLines={1}>
-                                      {`· ${rep.authorPosition}`}
-                                    </Text>
-                                  ) : null}
-                                  <Text style={{ color: theme.textMuted, fontSize: 10 }}>
-                                    {formatShortTimestamp(rep.createdAt)}
-                                  </Text>
-                                </View>
-                                <Text style={[styles.replyContent, { color: theme.textSecondary }]}>
-                                  {rep.content}
-                                </Text>
-                              </View>
-                              {canDelRep ? (
-                                <Pressable
-                                  onPress={() =>
-                                    armOrConfirmDelete(
-                                      delRepKey,
-                                      'Bấm lại lần nữa để xoá tin nhắn này',
-                                      () => {
-                                        removeAnnouncementReply(item.id, rep.id);
-                                        showToast('Đã xoá tin nhắn', 'info');
-                                      },
-                                    )
-                                  }
-                                  hitSlop={10}
-                                  accessibilityRole="button"
-                                  accessibilityLabel={
-                                    confirmingRep ? 'Xác nhận xoá tin nhắn' : 'Xoá tin nhắn'
-                                  }
-                                  style={[
-                                    styles.replyDelBtn,
-                                    {
-                                      backgroundColor: confirmingRep
-                                        ? '#DC2626'
-                                        : theme.dangerSoft,
-                                      borderColor: confirmingRep ? '#DC2626' : theme.danger,
-                                    },
-                                  ]}>
-                                  <Text
-                                    style={{
-                                      color: confirmingRep ? '#FFFFFF' : theme.danger,
-                                      fontSize: 10.5,
-                                      fontWeight: '800',
-                                    }}>
-                                    {confirmingRep ? 'Xác nhận?' : 'Xoá'}
-                                  </Text>
-                                </Pressable>
-                              ) : null}
-                            </View>
-                          );
-                        })}
+        {/* Inline Message / Reply Thread */}
+        {repliesOpen ? (
+          <View
+            style={[
+              styles.replySection,
+              { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            ]}>
+            {replies.length === 0 ? (
+              <Text style={{ color: theme.textMuted, fontSize: 12.5 }}>
+                Chưa có bình luận nào — hãy gửi phản hồi đầu tiên nhé.
+              </Text>
+            ) : (
+              <View style={styles.replyList}>
+                {replies.map((rep) => {
+                  const canDelRep = canDeleteReply(item, rep);
+                  const delRepKey = `rep:${item.id}:${rep.id}`;
+                  const confirmingRep = isDeleteArmed(delRepKey);
+                  return (
+                    <View key={rep.id} style={styles.replyRow}>
+                      <Avatar name={rep.authorName} size={28} />
+                      <View
+                        style={[
+                          styles.replyBubble,
+                          { backgroundColor: theme.card, borderColor: theme.border },
+                        ]}>
+                        <View style={styles.replyHead}>
+                          <Text
+                            style={[styles.replyAuthor, { color: theme.text }]}
+                            numberOfLines={1}>
+                            {rep.authorName}
+                          </Text>
+                          {rep.authorPosition ? (
+                            <Text
+                              style={{ color: theme.purple, fontSize: 10.5, fontWeight: '700' }}
+                              numberOfLines={1}>
+                              {`· ${rep.authorPosition}`}
+                            </Text>
+                          ) : null}
+                          <Text style={{ color: theme.textMuted, fontSize: 10.5 }}>
+                            {formatShortTimestamp(rep.createdAt)}
+                          </Text>
+                        </View>
+                        <Text style={[styles.replyContent, { color: theme.textSecondary }]}>
+                          {rep.content}
+                        </Text>
                       </View>
-                    )}
+                      {canDelRep ? (
+                        <Pressable
+                          onPress={() =>
+                            armOrConfirmDelete(
+                              delRepKey,
+                              'Bấm lại lần nữa để xoá tin nhắn này',
+                              () => {
+                                removeAnnouncementReply(item.id, rep.id);
+                                showToast('Đã xoá tin nhắn', 'info');
+                              },
+                            )
+                          }
+                          hitSlop={10}
+                          accessibilityRole="button"
+                          accessibilityLabel={
+                            confirmingRep ? 'Xác nhận xoá tin nhắn' : 'Xoá tin nhắn'
+                          }
+                          style={({ pressed }) => [
+                            styles.replyDelBtn,
+                            {
+                              backgroundColor: confirmingRep
+                                ? theme.danger
+                                : theme.dangerSoft,
+                            },
+                            pressed && styles.pressedSoft,
+                          ]}>
+                          <Text
+                            style={{
+                              color: confirmingRep ? '#FFFFFF' : theme.danger,
+                              fontSize: 10.5,
+                              fontWeight: '700',
+                            }}>
+                            {confirmingRep ? 'Xác nhận?' : 'Xoá'}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            )}
 
-                    {/* Reply Input Row (isolated local draft state) */}
-                    <AnnouncementReplyComposer
-                      announcementId={item.id}
-                      onSend={handleSendReply}
-                    />
-                  </View>
-                ) : null}
-              </Card>
+            {/* Reply Input Row (isolated local draft state) */}
+            <AnnouncementReplyComposer announcementId={item.id} onSend={handleSendReply} />
+          </View>
+        ) : null}
+      </Card>
     );
   };
 
@@ -2133,119 +2367,98 @@ export function AnnouncementsHub({
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  pressed: { opacity: 0.82, transform: [{ scale: 0.97 }] },
+  pressedSoft: { opacity: 0.76 },
 
-  /* Hero */
-  hero: {
-    borderRadius: Radius.xl,
-    padding: Spacing.four,
-    gap: Spacing.two + 2,
-    overflow: 'hidden',
-  },
-  heroOrbA: {
-    position: 'absolute',
-    width: 190,
-    height: 190,
-    borderRadius: 95,
-    top: -75,
-    right: -45,
-    backgroundColor: 'rgba(255,255,255,0.14)',
-  },
-  heroOrbB: {
-    position: 'absolute',
-    width: 130,
-    height: 130,
-    borderRadius: 65,
-    bottom: -55,
-    left: -35,
-    backgroundColor: 'rgba(255,255,255,0.1)',
-  },
-  heroTopRow: {
+  /* Wall Header */
+  wallHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 6,
-    flexWrap: 'wrap',
+    gap: Spacing.two,
   },
-  heroPill: {
+  wallHeaderTexts: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  wallTitle: {
+    fontSize: 24,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+  },
+  wallSubtitle: {
+    fontSize: 12.5,
+    fontWeight: '500',
+  },
+  headerRoleChip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    backgroundColor: 'rgba(255,255,255,0.18)',
-    borderColor: 'rgba(255,255,255,0.32)',
-    borderWidth: 1,
     paddingHorizontal: 10,
-    paddingVertical: 4,
+    paddingVertical: 6,
     borderRadius: Radius.pill,
+    maxWidth: 160,
   },
-  heroPillText: {
-    color: '#FFFFFF',
-    fontSize: 10,
-    fontWeight: '900',
-    letterSpacing: 0.6,
+  headerRoleChipText: {
+    fontSize: 11.5,
+    fontWeight: '700',
   },
-  heroRolePill: {
+
+  /* Compact Composer Prompt Card */
+  promptCard: {
+    gap: 12,
+    padding: 14,
+  },
+  promptTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(0,0,0,0.2)',
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: Radius.pill,
+    gap: 10,
   },
-  heroRoleText: { color: '#ECFDF5', fontSize: 10.5, fontWeight: '800' },
-  heroTitle: {
-    color: '#FFFFFF',
-    fontSize: 21,
-    fontWeight: '900',
-    letterSpacing: -0.4,
-  },
-  heroSub: {
-    color: 'rgba(255,255,255,0.9)',
-    fontSize: 12.5,
-    lineHeight: 18,
-  },
-  heroKpiRow: { flexDirection: 'row', gap: Spacing.two },
-  heroKpiBox: {
+  promptInputPill: {
     flex: 1,
-    backgroundColor: 'rgba(255,255,255,0.16)',
-    borderColor: 'rgba(255,255,255,0.24)',
-    borderWidth: 1,
-    borderRadius: Radius.md,
-    paddingVertical: 8,
-    paddingHorizontal: 6,
-    alignItems: 'center',
-    gap: 1,
+    height: 40,
+    borderRadius: Radius.pill,
+    paddingHorizontal: 14,
+    justifyContent: 'center',
   },
-  heroKpiVal: { color: '#FFFFFF', fontSize: 19, fontWeight: '900' },
-  heroKpiLab: { color: 'rgba(255,255,255,0.88)', fontSize: 10.5, fontWeight: '700' },
-  heroWhiteBtn: {
+  promptPlaceholder: {
+    fontSize: 14,
+    fontWeight: '500',
+  },
+  promptActionsRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    gap: 7,
-    backgroundColor: '#FFFFFF',
-    paddingVertical: 11,
-    paddingHorizontal: 14,
-    borderRadius: Radius.md,
-    marginTop: 2,
+    justifyContent: 'space-around',
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
-  heroWhiteBtnText: { fontSize: 13.5, fontWeight: '900' },
+  promptActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: Radius.pill,
+  },
+  promptActionText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
 
   /* Subject Teacher Portal */
-  portalCard: { gap: Spacing.two + 2 },
-  portalHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two + 2 },
+  portalCard: { gap: 10, padding: 14 },
+  portalHead: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   portalIcon: {
     width: 38,
     height: 38,
-    borderRadius: Radius.md,
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  portalTitle: { fontSize: 14, fontWeight: '800' },
+  portalTitle: { fontSize: 14.5, fontWeight: '700' },
   portalForm: {
-    gap: Spacing.two + 2,
-    paddingTop: Spacing.two + 2,
+    gap: 10,
+    paddingTop: 12,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   passBox: {
@@ -2253,69 +2466,136 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: Spacing.two,
     borderRadius: Radius.md,
-    borderWidth: 1.2,
+    borderWidth: 1,
     paddingHorizontal: Spacing.three,
     height: 46,
   },
-  passInput: { flex: 1, fontSize: 14, fontWeight: '600' },
+  passInput: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '500',
+    ...({ outlineStyle: 'none' } as object),
+  },
 
-  /* Composer & Audience Picker */
-  composer: { gap: Spacing.three },
+  /* Expanded Composer */
+  composer: { gap: 12, padding: Spacing.three },
   compHead: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: Spacing.two,
-    flexWrap: 'wrap',
   },
-  compTitle: { fontSize: 15.5, fontWeight: '900' },
-  blockGap: { gap: Spacing.one + 2 },
-  fieldLabel: {
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 0.5,
-  },
-  chips: { gap: Spacing.two, paddingRight: Spacing.two },
-  audienceWrap: { gap: Spacing.two },
-  visCardsCol: { gap: Spacing.one + 2 },
-  visCard: {
+  compAuthorLead: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.two + 2,
-    padding: Spacing.two + 2,
-    borderRadius: Radius.md,
-    borderWidth: 1.2,
+    gap: 10,
+    minWidth: 0,
   },
-  visCardCompact: { paddingVertical: 8 },
-  visIconBox: {
-    width: 34,
-    height: 34,
-    borderRadius: Radius.sm,
+  compAuthorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  compAuthorName: { fontSize: 14.5, fontWeight: '700', flexShrink: 1 },
+  rolePill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2.5,
+    borderRadius: Radius.pill,
+  },
+  rolePillText: { fontSize: 11, fontWeight: '700' },
+  closeCircleBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  visTitle: { fontSize: 13.5, fontWeight: '800' },
-  pickerBox: {
-    gap: Spacing.two,
-    padding: Spacing.two + 2,
-    borderRadius: Radius.md,
+  composerInputBox: {
+    borderRadius: 14,
     borderWidth: 1,
+    overflow: 'hidden',
+  },
+  composerTitleInput: {
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    fontSize: 15,
+    fontWeight: '700',
+    ...({ outlineStyle: 'none' } as object),
+  },
+  inputHairline: {
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: 13,
+  },
+  composerBodyInput: {
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    fontSize: 14.5,
+    lineHeight: 20,
+    minHeight: 84,
+    ...({ outlineStyle: 'none' } as object),
+  },
+  blockGap: { gap: 6 },
+  fieldLabel: { fontSize: 12, fontWeight: '700' },
+  chips: { gap: 7, paddingRight: Spacing.two },
+  tagOptionPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    height: 32,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  tagOptionText: { fontSize: 12.5, fontWeight: '700' },
+
+  /* Audience Selector */
+  audienceWrap: { gap: 6 },
+  audienceSegmentRow: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  visSegmentBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    height: 36,
+    paddingHorizontal: 8,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  visSegmentBtnCompact: { height: 32 },
+  visSegmentText: { fontSize: 12, fontWeight: '700' },
+  audienceHint: { fontSize: 11.5, paddingHorizontal: 2 },
+  pickerBox: {
+    gap: 8,
+    padding: 10,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   pickerHeadRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 6,
-    flexWrap: 'wrap',
   },
-  pickerTitle: { fontSize: 13, fontWeight: '800' },
+  pickerTitle: { fontSize: 13, fontWeight: '700' },
+  countPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: Radius.pill,
+  },
+  countPillText: { fontSize: 11.5, fontWeight: '700' },
   shortcutPill: {
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: Radius.pill,
     borderWidth: 1,
   },
-  shortcutPillText: { fontSize: 11.5, fontWeight: '800' },
+  shortcutPillText: { fontSize: 11.5, fontWeight: '700' },
   memberChipWrap: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -2332,55 +2612,156 @@ const styles = StyleSheet.create({
     maxWidth: '100%',
   },
   memberChipTexts: { maxWidth: 180 },
-  memberChipName: { fontSize: 12, fontWeight: '800' },
-  pinToggle: {
+  memberChipName: { fontSize: 12, fontWeight: '700' },
+  compExtraRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  inlineTogglePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.two,
-    padding: Spacing.three,
-    borderRadius: Radius.md,
+    gap: 5,
+    paddingHorizontal: 11,
+    height: 32,
+    borderRadius: Radius.pill,
   },
-  pinToggleText: { flex: 1, fontSize: 13, fontWeight: '700' },
+  inlineToggleText: { fontSize: 12, fontWeight: '700' },
+  moreOptionsBox: {
+    gap: 10,
+    padding: 12,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  primaryPostBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    height: 44,
+    borderRadius: Radius.pill,
+  },
+  primaryPostBtnText: {
+    fontSize: 14.5,
+    fontWeight: '700',
+  },
 
-  /* Filter Card */
-  filterCard: { gap: Spacing.two + 2 },
+  /* Search & Filter Strip */
+  searchPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 13,
+    height: 42,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 14,
+    paddingVertical: 0,
+    ...({ outlineStyle: 'none' } as object),
+  },
+  filterStrip: { gap: 7, paddingRight: Spacing.three },
+  filterPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 13,
+    height: 34,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  filterPillText: { fontSize: 13, fontWeight: '700' },
+  subTagPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    height: 30,
+    borderRadius: Radius.pill,
+  },
+  subTagPillText: { fontSize: 12, fontWeight: '700' },
 
-  /* Post Cards */
-  postCard: { gap: Spacing.two + 2 },
-  topRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' },
-  authorRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
-  authorName: { fontSize: 13, fontWeight: '800' },
-  recipientsBar: {
+  /* Social Post Card */
+  postCard: { gap: 11 },
+  postHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  postHeaderBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  authorTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: Radius.sm,
-    borderWidth: StyleSheet.hairlineWidth,
+    flexWrap: 'wrap',
   },
-  recipientsLabel: { flex: 1, fontSize: 11.5, fontWeight: '700', lineHeight: 16 },
-  postTitle: { fontSize: 16, fontWeight: '900', lineHeight: 22 },
-  postBody: { fontSize: 13.5, lineHeight: 20 },
-
-  /* Inline Drawers */
-  inlineDrawer: {
-    gap: Spacing.two,
-    padding: Spacing.two + 2,
-    borderRadius: Radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
+  authorName: {
+    fontSize: 14.5,
+    fontWeight: '700',
+    flexShrink: 1,
   },
-  drawerHeading: { fontSize: 12.5, fontWeight: '800' },
-  drawerBtns: { flexDirection: 'row', gap: Spacing.two },
-  readersWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  verifiedBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: Radius.pill,
+    maxWidth: 140,
+  },
+  verifiedBadgeText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  postMetaLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    flexWrap: 'wrap',
+  },
+  metaMutedText: {
+    fontSize: 11.5,
+    fontWeight: '500',
+  },
+  postHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  pinnedPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+    borderRadius: Radius.pill,
+  },
+  pinnedPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  moreIconBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 
-  /* Management Row */
+  /* Expandable Management Strip */
   manageBar: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 6,
-    paddingTop: Spacing.two,
-    borderTopWidth: StyleSheet.hairlineWidth,
+    padding: 8,
+    borderRadius: 12,
   },
   manageBtn: {
     flexDirection: 'row',
@@ -2389,68 +2770,135 @@ const styles = StyleSheet.create({
     minHeight: 30,
     gap: 4,
     paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingVertical: 5,
     borderRadius: Radius.pill,
-    borderWidth: 1,
   },
-  manageBtnText: { fontSize: 11.5, fontWeight: '800' },
+  manageBtnText: { fontSize: 12, fontWeight: '700' },
 
-  /* Footer */
-  footer: {
+  recipientsBar: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
     alignItems: 'center',
     gap: 6,
-    paddingTop: Spacing.two,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+  },
+  recipientsLabel: { flex: 1, fontSize: 12, fontWeight: '600', lineHeight: 17 },
+  postBodyWrap: { gap: 4 },
+  postTitle: { fontSize: 16, fontWeight: '700', lineHeight: 22 },
+  postBody: { fontSize: 14, lineHeight: 21 },
+
+  /* Bottom Meta Row (Tag + Event Date + Readers) */
+  postMetaFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  postMetaChips: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexWrap: 'wrap',
+    flex: 1,
+  },
+  softTagPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: Radius.pill,
+  },
+  softTagText: { fontSize: 11.5, fontWeight: '700' },
+  readersCountBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 2,
+  },
+  readersCountText: { fontSize: 12, fontWeight: '600' },
+
+  /* Inline Drawers */
+  inlineDrawer: {
+    gap: Spacing.two,
+    padding: 11,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  drawerHeading: { fontSize: 12.5, fontWeight: '700' },
+  drawerBtns: { flexDirection: 'row', gap: Spacing.two },
+  readersWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  readerChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: Radius.pill,
+  },
+  readerChipText: { fontSize: 11.5, fontWeight: '700' },
+
+  /* Social Interaction Bar */
+  footer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 4,
+    paddingTop: 9,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
-  footerPill: {
+  footerAction: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    minHeight: 30,
+    minHeight: 34,
     gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
     borderRadius: Radius.pill,
-    borderWidth: 1,
   },
-  footerPillText: { fontSize: 12, fontWeight: '800' },
+  footerActionText: { fontSize: 12.5, fontWeight: '600' },
 
   /* Replies Thread */
   replySection: {
-    gap: Spacing.two,
-    padding: Spacing.two + 2,
-    borderRadius: Radius.md,
+    gap: 10,
+    padding: 11,
+    borderRadius: 14,
     borderWidth: StyleSheet.hairlineWidth,
   },
-  replyList: { gap: 6 },
-  replyBubble: {
+  replyList: { gap: 8 },
+  replyRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    gap: Spacing.two,
-    padding: Spacing.two,
-    borderRadius: Radius.sm,
+    gap: 8,
+  },
+  replyBubble: {
+    flex: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 14,
     borderWidth: StyleSheet.hairlineWidth,
   },
   replyHead: { flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap' },
-  replyAuthor: { fontSize: 12, fontWeight: '800' },
-  replyContent: { fontSize: 12.5, lineHeight: 18, marginTop: 2 },
+  replyAuthor: { fontSize: 12.5, fontWeight: '700' },
+  replyContent: { fontSize: 13, lineHeight: 18.5, marginTop: 2 },
   replyDelBtn: {
     minHeight: 28,
-    minWidth: 40,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 9,
-    paddingVertical: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
     borderRadius: Radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
+    alignSelf: 'center',
   },
   replyComposerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.two,
-    paddingLeft: Spacing.three,
+    paddingLeft: 14,
     paddingRight: 5,
     paddingVertical: 4,
     borderRadius: Radius.pill,
@@ -2458,17 +2906,21 @@ const styles = StyleSheet.create({
   },
   replyInput: {
     flex: 1,
-    fontSize: 13,
+    fontSize: 13.5,
     minHeight: 36,
     paddingVertical: 4,
+    ...({ outlineStyle: 'none' } as object),
   },
   replySendBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
   },
+
+  /* List Layout */
+  emptyWrap: { alignItems: 'center', gap: Spacing.two },
   list: { flex: 1 },
   listContent: {
     width: '100%',
@@ -2477,10 +2929,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.three,
   },
   listHeader: {
-    gap: Spacing.three,
-    marginBottom: Spacing.three,
+    gap: 12,
+    marginBottom: 14,
   },
   itemGap: {
-    height: Spacing.three,
+    height: 12,
   },
 });

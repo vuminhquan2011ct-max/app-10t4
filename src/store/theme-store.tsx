@@ -47,10 +47,10 @@ export type ThemePreference = {
 const NOOP = () => {};
 
 const FALLBACK_THEME_PREFERENCE: ThemePreference = (() => {
-  const preset = ACCENT_PRESETS.amber.light;
+  const preset = ACCENT_PRESETS.ocean.light;
   return {
     mode: 'system',
-    accentKey: 'amber',
+    accentKey: 'ocean',
     scheme: 'light',
     isDark: false,
     theme: { ...Colors.light, ...preset },
@@ -74,7 +74,7 @@ function isAccent(v: unknown): v is AccentKey {
 export function ThemePreferenceProvider({ children }: { children: ReactNode }) {
   const systemScheme = useColorScheme();
   const [mode, setModeState] = useState<ThemeMode>('system');
-  const [accentKey, setAccentState] = useState<AccentKey>('amber');
+  const [accentKey, setAccentState] = useState<AccentKey>('ocean');
   const [loaded, setLoaded] = useState(false);
 
   const systemSchemeRef = useRef(systemScheme);
@@ -135,7 +135,7 @@ export function ThemePreferenceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<ThemePreference>(() => {
-    const preset = ACCENT_PRESETS[accentKey] ?? ACCENT_PRESETS.amber;
+    const preset = ACCENT_PRESETS[accentKey] ?? ACCENT_PRESETS.ocean;
     const override = preset[scheme];
     const theme: ThemePalette = {
       ...Colors[scheme],

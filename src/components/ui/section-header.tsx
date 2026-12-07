@@ -4,48 +4,38 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 
-type SectionHeaderProps = {
+export type SectionHeaderProps = {
   title: string;
   subtitle?: string;
   actionLabel?: string;
   onAction?: () => void;
-  /** Bigger page-title style used at the top of tab screens. */
+  /** Larger page-title treatment used at the top of tab screens. */
   large?: boolean;
 };
 
-/** Editorial title row above a block of content, with an accent indicator bar and optional action pill. */
+/** Clean, minimal typographic section heading with optional inline action link. */
 export function SectionHeader({ title, subtitle, actionLabel, onAction, large }: SectionHeaderProps) {
   const theme = useTheme();
 
   return (
     <View style={[styles.row, large && styles.rowLarge]}>
       <View style={styles.texts}>
-        <View style={styles.titleRow}>
-          {!large ? (
-            <View style={[styles.accentBar, { backgroundColor: theme.accent }]} />
-          ) : null}
-          <Text style={[styles.title, large && styles.titleLarge, { color: theme.text }]}>
-            {title}
-          </Text>
-        </View>
+        <Text style={[styles.title, large && styles.titleLarge, { color: theme.text }]}>
+          {title}
+        </Text>
         {subtitle ? (
-          <Text style={[styles.subtitle, { color: theme.textSecondary }]}>{subtitle}</Text>
+          <Text style={[styles.subtitle, { color: theme.textMuted }]}>{subtitle}</Text>
         ) : null}
       </View>
       {actionLabel && onAction ? (
         <Pressable
           onPress={onAction}
           hitSlop={8}
-          style={({ pressed }) => [
-            styles.actionWrap,
-            {
-              backgroundColor: theme.accentSoft,
-              borderColor: `${theme.accent}2E`,
-            },
-            pressed && styles.pressed,
-          ]}>
+          accessibilityRole="button"
+          accessibilityLabel={actionLabel}
+          style={({ pressed }) => [styles.actionWrap, pressed && styles.pressed]}>
           <Text style={[styles.action, { color: theme.accentText }]}>{actionLabel}</Text>
-          <Ionicons name="chevron-forward" size={13} color={theme.accentText} />
+          <Ionicons name="chevron-forward" size={14} color={theme.accentText} />
         </Pressable>
       ) : null}
     </View>
@@ -58,33 +48,45 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
     justifyContent: 'space-between',
     gap: Spacing.three,
-    marginTop: Spacing.two,
+    marginTop: Spacing.one,
   },
-  rowLarge: { marginTop: Spacing.one },
-  texts: { flex: 1, gap: 3 },
-  titleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
+  rowLarge: {
+    marginTop: 0,
   },
-  accentBar: {
-    width: 4,
-    height: 16,
-    borderRadius: 2,
+  texts: {
+    flex: 1,
+    gap: 2,
   },
-  title: { fontSize: 18, fontWeight: '800', letterSpacing: -0.3 },
-  titleLarge: { fontSize: 28, fontWeight: '900', letterSpacing: -0.7 },
-  subtitle: { fontSize: 13, lineHeight: 18 },
+  title: {
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: -0.25,
+    lineHeight: 22,
+  },
+  titleLarge: {
+    fontSize: 24,
+    fontWeight: '800',
+    letterSpacing: -0.6,
+    lineHeight: 30,
+  },
+  subtitle: {
+    fontSize: 13,
+    fontWeight: '400',
+    lineHeight: 18,
+  },
   actionWrap: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
-    paddingLeft: 12,
-    paddingRight: 9,
-    paddingVertical: 6,
+    gap: 2,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
     borderRadius: Radius.pill,
-    borderWidth: 1,
   },
-  action: { fontSize: 12.5, fontWeight: '800' },
-  pressed: { opacity: 0.75, transform: [{ scale: 0.97 }] },
+  action: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  pressed: {
+    opacity: 0.65,
+  },
 });

@@ -1,30 +1,28 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
-import { useMemo } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { useDeferredValue, useMemo, useState } from 'react';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { CategoryBars } from '@/components/charts/category-bars';
 import { useCommandPalette } from '@/components/command-palette';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import { FadeIn } from '@/components/ui/fade-in';
+import { EmptyState } from '@/components/ui/empty-state';
 import { Screen } from '@/components/ui/screen';
-import { SectionHeader } from '@/components/ui/section-header';
 import { useToast } from '@/components/ui/toast';
 import { MASCOTS, STICKER_CATALOG } from '@/constants/decor-meta';
 import { STUDENT_MISSIONS } from '@/constants/rewards-meta';
 import { Radius, Shadow, Spacing, type ThemeColor } from '@/constants/theme';
-import { useBrandGradient, useTheme } from '@/hooks/use-theme';
+import { useTheme } from '@/hooks/use-theme';
 import { currentSchoolWeekday, todayIso } from '@/lib/date';
 import { buildClassSummaryReport, formatVnd, shareOrCopyText } from '@/lib/export';
-import { computeClassHealth, getLivePeriodStatus } from '@/lib/intelligence';
+import { computeClassHealth, getLivePeriodStatus, stripVietnamese } from '@/lib/intelligence';
 import { useClassStore } from '@/store/class-store';
 import { useDecor } from '@/store/decor-store';
 
 type IoniconName = keyof typeof Ionicons.glyphMap;
 
-type ToolCardItem = {
+type ToolRowItem = {
   title: string;
   desc: string;
   kpi: string;
@@ -34,6 +32,12 @@ type ToolCardItem = {
   route: string;
   tag?: string;
   onPress?: () => void;
+};
+
+type ToolSection = {
+  key: string;
+  title: string;
+  items: ToolRowItem[];
 };
 
 export default function ToolsScreen() {
@@ -66,11 +70,13 @@ export default function ToolsScreen() {
     pullNow,
   } = store;
   const theme = useTheme();
-  const gradient = useBrandGradient();
   const { openPalette } = useCommandPalette();
   const { showToast } = useToast();
   const decor = useDecor();
   const mascot = MASCOTS[decor.mascotId] ?? MASCOTS.foxy;
+
+  const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
 
   const health = useMemo(() => computeClassHealth(store), [store]);
   const livePeriod = useMemo(() => getLivePeriodStatus(schedule), [schedule]);
@@ -90,82 +96,7 @@ export default function ToolsScreen() {
   const todoTasks = tasks.filter((t) => !doneTaskIds[t.id]).length;
   const seatedCount = Object.keys(seating.seats).length;
 
-  const creativeTools: ToolCardItem[] = [
-    {
-      title: 'Nhiệm vụ Săn Sticker',
-      desc: 'Hoàn thành nhiệm vụ thật trong lớp để mở 16 Sticker Hiếm - Thần Thoại & kiếm Xu!',
-      kpi:
-        decor.claimableMissionCount > 0
-          ? `🎁 ${decor.claimableMissionCount} phần thưởng sẵn sàng!`
-          : `⚔️ ${decor.claimedMissions.length}/${STUDENT_MISSIONS.length} NV · 🪙 ${decor.coins} Xu`,
-      icon: 'trophy',
-      color: 'warning',
-      soft: 'warningSoft',
-      route: '__missions__',
-      tag: 'HOT',
-      onPress: () => router.push({ pathname: '/creative', params: { tab: 'missions' } } as never),
-    },
-    {
-      title: 'Kho Sticker & Rương Xu',
-      desc: '45 Sticker cực ngầu, Rương Vàng/Vũ Trụ, Bảng dán kéo-thả & Xưởng làm Thiệp',
-      kpi: decor.canClaimLoginReward
-        ? '🪙 Có Quà Đăng Nhập!'
-        : `${decor.unlockedStickers.length}/${STICKER_CATALOG.length} Sticker`,
-      icon: 'sparkles',
-      color: 'danger',
-      soft: 'dangerSoft',
-      route: '/creative',
-      tag: 'MỚI',
-      onPress: () => router.push({ pathname: '/creative', params: { tab: 'vault' } } as never),
-    },
-    {
-      title: 'Quà Đăng Nhập 7 Ngày',
-      desc: 'Điểm danh mỗi ngày thưởng Tiền Xu 🪙 và Sticker Hiếm, Sử Thi, Huyền Thoại 👑',
-      kpi: decor.canClaimLoginReward
-        ? '🎁 Chưa nhận hôm nay!'
-        : `🔥 Chuỗi ${decor.loginStreak} ngày`,
-      icon: 'gift',
-      color: 'success',
-      soft: 'successSoft',
-      route: '__daily_login__',
-      tag: 'HOT',
-      onPress: () => decor.openLoginRewardModal(),
-    },
-    {
-      title: 'Studio Trang Trí App',
-      desc: '10 bảng màu, họa tiết nền, hiệu ứng hoa/tuyết, kiểu thẻ & khung Avatar',
-      kpi: `Linh vật ${mascot.name} ${mascot.emoji}`,
-      icon: 'color-wand',
-      color: 'purple',
-      soft: 'purpleSoft',
-      route: '/studio',
-      tag: 'MỚI',
-    },
-    {
-      title: 'Hướng dẫn viên 7 bước',
-      desc: 'Linh vật trực tiếp dẫn bạn tham quan từng khu vực & bật mí mẹo pro',
-      kpi: decor.tourCompleted ? 'Đã hoàn thành 🧭' : 'Nhận Sticker Explorer',
-      icon: 'compass',
-      color: 'success',
-      soft: 'successSoft',
-      route: '__tour__',
-      tag: 'TOUR',
-      onPress: () => decor.startTour(),
-    },
-    {
-      title: 'Trợ lý Linh vật Chat',
-      desc: 'Hỏi đáp dữ liệu lớp, soạn tin Zalo & ra lệnh đổi theme trong 1 câu',
-      kpi: `${mascot.emoji} Luôn sẵn sàng`,
-      icon: 'chatbubbles',
-      color: 'accent',
-      soft: 'accentSoft',
-      route: '__assistant__',
-      tag: 'AI',
-      onPress: () => decor.openAssistant('chat'),
-    },
-  ];
-
-  const learningTools: ToolCardItem[] = [
+  const learningTools: ToolRowItem[] = [
     {
       title: 'Học tập & Phát biểu Môn',
       desc: 'Ghi nhận 1 chạm phát biểu theo từng môn, thống kê Tuần & Cộng dồn cuối Học kỳ I',
@@ -178,10 +109,10 @@ export default function ToolsScreen() {
     },
     {
       title: 'Kho Ảnh & File Drive',
-      desc: 'Học sinh & Thầy Cô cùng tải ảnh, video, tài liệu (GB) thẳng lên Google Drive K8T4_app',
-      kpi: 'Google Drive · K8T4_app ☁️',
+      desc: 'Tải ảnh, video, tài liệu lên Google Drive K8T4_app',
+      kpi: 'Google Drive · K8T4_app',
       icon: 'cloud-upload',
-      color: 'accent',
+      color: 'accentText',
       soft: 'accentSoft',
       route: '/gallery',
       tag: 'HOT',
@@ -189,7 +120,7 @@ export default function ToolsScreen() {
     {
       title: 'Trợ lý Thông minh',
       desc: 'Điểm sức khoẻ lớp, cảnh báo sớm & hỏi đáp tiếng Việt tức thì',
-      kpi: `Hạng ${health.grade} · ${health.score}/100`,
+      kpi: `Hạng ${health.grade} · ${health.score}/100 điểm`,
       icon: 'sparkles',
       color: 'purple',
       soft: 'purpleSoft',
@@ -201,10 +132,9 @@ export default function ToolsScreen() {
       desc: 'Lưu trữ đề cương ôn thi, slide bài giảng & tài liệu chung',
       kpi: `${resources.length} tài liệu học tập`,
       icon: 'library',
-      color: 'accent',
+      color: 'accentText',
       soft: 'accentSoft',
       route: '/resources',
-      tag: 'MỚI',
     },
     {
       title: 'Phòng Tập trung',
@@ -214,12 +144,11 @@ export default function ToolsScreen() {
       color: 'warning',
       soft: 'warningSoft',
       route: '/focus',
-      tag: 'HOT',
     },
     {
       title: 'Nhiệm vụ & Deadline',
       desc: 'Theo dõi bài tập, dự án nhóm & tích hoàn thành cá nhân',
-      kpi: todoTasks > 0 ? `Còn ${todoTasks} việc cần làm` : 'Đã xong hết 🎉',
+      kpi: todoTasks > 0 ? `Còn ${todoTasks} việc cần làm` : 'Đã hoàn thành hết',
       icon: 'list-circle',
       color: 'success',
       soft: 'successSoft',
@@ -227,13 +156,13 @@ export default function ToolsScreen() {
     },
   ];
 
-  const coreTools: ToolCardItem[] = [
+  const coreTools: ToolRowItem[] = [
     ...(isTeacher || isSubjectTeacher
       ? [
           {
             title: 'Tạo Tài khoản Giáo viên',
             desc: 'Tạo tài khoản mới cho GV Chủ nhiệm / GV Bộ môn với Mã ID & mật khẩu riêng',
-            kpi: 'Mã ID & MK riêng 🛡️',
+            kpi: 'Mã ID & mật khẩu riêng',
             icon: 'person-add' as IoniconName,
             color: 'warning' as ThemeColor,
             soft: 'warningSoft' as ThemeColor,
@@ -247,9 +176,9 @@ export default function ToolsScreen() {
           {
             title: 'Tài khoản & Nhật ký lớp',
             desc: 'Quản lý tài khoản Giáo viên, Học sinh (ID & MK) và lịch sử chỉnh sửa lớp',
-            kpi: 'Quản lý GV & HS 🔒',
+            kpi: 'Quản lý GV & Học sinh',
             icon: 'shield-checkmark' as IoniconName,
-            color: 'accent' as ThemeColor,
+            color: 'accentText' as ThemeColor,
             soft: 'accentSoft' as ThemeColor,
             route: '/members',
           },
@@ -263,14 +192,13 @@ export default function ToolsScreen() {
       color: 'purple',
       soft: 'purpleSoft',
       route: '/seating',
-      tag: 'MỚI',
     },
     {
       title: 'Điểm danh ngày',
       desc: 'Chấm chuyên cần 1 chạm, ghi lý do vắng & xuất báo cáo Zalo',
       kpi:
         presentToday === null
-          ? 'Chưa điểm danh'
+          ? 'Chưa điểm danh hôm nay'
           : `${presentToday}/${students.length} có mặt`,
       icon: 'checkbox',
       color: 'success',
@@ -289,9 +217,9 @@ export default function ToolsScreen() {
     {
       title: 'Thời khóa biểu',
       desc: 'Lịch học T2–T7 & phân công trực nhật theo từng Tổ',
-      kpi: `${todayLessons} tiết · ${todayDutyGroup}`,
+      kpi: `${todayLessons} tiết hôm nay · Trực ${todayDutyGroup}`,
       icon: 'calendar',
-      color: 'accent',
+      color: 'accentText',
       soft: 'accentSoft',
       route: '/schedule',
     },
@@ -300,9 +228,9 @@ export default function ToolsScreen() {
           {
             title: 'Thêm học sinh',
             desc: 'Tạo tài khoản học sinh mới kèm Số ID & mật khẩu riêng tự đặt',
-            kpi: canViewAll ? `${students.length} học sinh` : 'ID & Mật khẩu riêng',
+            kpi: canViewAll ? `${students.length} học sinh` : 'Tạo ID & mật khẩu riêng',
             icon: 'person-add' as IoniconName,
-            color: 'accent' as ThemeColor,
+            color: 'accentText' as ThemeColor,
             soft: 'accentSoft' as ThemeColor,
             route: '/student-form',
           },
@@ -313,7 +241,7 @@ export default function ToolsScreen() {
           {
             title: 'Nhập nhanh cả lớp',
             desc: 'Dán danh sách tên nhiều học sinh để thêm tự động',
-            kpi: 'Tự tạo mã & chia tổ',
+            kpi: 'Tự tạo mã & chia tổ nhanh',
             icon: 'people-circle' as IoniconName,
             color: 'success' as ThemeColor,
             soft: 'successSoft' as ThemeColor,
@@ -328,7 +256,7 @@ export default function ToolsScreen() {
             desc: 'Gửi thành tích học tập, CLB lên để giáo viên duyệt',
             kpi: `${totals.approved} mục đã duyệt`,
             icon: 'trophy' as IoniconName,
-            color: 'accent' as ThemeColor,
+            color: 'accentText' as ThemeColor,
             soft: 'accentSoft' as ThemeColor,
             route: '/entry-form',
           },
@@ -336,11 +264,11 @@ export default function ToolsScreen() {
       : []),
   ];
 
-  const adminTools: ToolCardItem[] = [
+  const adminTools: ToolRowItem[] = [
     {
       title: 'Bức tường Kudos',
       desc: 'Gửi thiệp khen, cảm ơn & lan toả năng lượng tích cực',
-      kpi: `${kudos.length} lời khen 💖`,
+      kpi: `${kudos.length} lời khen`,
       icon: 'heart',
       color: 'danger',
       soft: 'dangerSoft',
@@ -365,7 +293,7 @@ export default function ToolsScreen() {
       desc: 'Lấy ý kiến tập thể nhanh chóng, biểu quyết trực tuyến',
       kpi: openPolls > 0 ? `${openPolls} khảo sát đang mở` : `${polls.length} cuộc bình chọn`,
       icon: 'bar-chart',
-      color: 'accent',
+      color: 'accentText',
       soft: 'accentSoft',
       route: '/polls',
     },
@@ -379,7 +307,7 @@ export default function ToolsScreen() {
       route: '/announcements',
     },
     {
-      title: 'Hộp thư góp ý 🔒',
+      title: 'Hộp thư góp ý',
       desc: 'Nhắn riêng hoặc góp ý ẩn danh trực tiếp tới GVCN',
       kpi: isTeacher
         ? `${feedback.filter((f) => !f.resolved).length} chưa trả lời`
@@ -391,86 +319,167 @@ export default function ToolsScreen() {
     },
   ];
 
-  const getTagColor = (tag?: string): { bg: ThemeColor; fg: string } => {
-    if (tag === 'HOT') return { bg: 'danger', fg: '#FFFFFF' };
-    if (tag === 'AI') return { bg: 'purple', fg: '#FFFFFF' };
-    if (tag === 'TOUR') return { bg: 'success', fg: '#FFFFFF' };
-    return { bg: 'accent', fg: '#FFFFFF' };
+  const creativeTools: ToolRowItem[] = [
+    {
+      title: 'Nhiệm vụ Săn Sticker',
+      desc: 'Hoàn thành nhiệm vụ thật trong lớp để mở Sticker Hiếm - Thần Thoại & kiếm Xu',
+      kpi:
+        decor.claimableMissionCount > 0
+          ? `${decor.claimableMissionCount} phần thưởng sẵn sàng`
+          : `${decor.claimedMissions.length}/${STUDENT_MISSIONS.length} NV · ${decor.coins} Xu`,
+      icon: 'trophy',
+      color: 'warning',
+      soft: 'warningSoft',
+      route: '__missions__',
+      tag: 'HOT',
+      onPress: () => router.push({ pathname: '/creative', params: { tab: 'missions' } } as never),
+    },
+    {
+      title: 'Kho Sticker & Rương Xu',
+      desc: '45 Sticker, Rương Vàng/Vũ Trụ, Bảng dán kéo-thả & Xưởng làm Thiệp',
+      kpi: decor.canClaimLoginReward
+        ? 'Có Quà Đăng Nhập hôm nay'
+        : `${decor.unlockedStickers.length}/${STICKER_CATALOG.length} Sticker`,
+      icon: 'sparkles',
+      color: 'danger',
+      soft: 'dangerSoft',
+      route: '/creative',
+      tag: 'MỚI',
+      onPress: () => router.push({ pathname: '/creative', params: { tab: 'vault' } } as never),
+    },
+    {
+      title: 'Quà Đăng Nhập 7 Ngày',
+      desc: 'Điểm danh mỗi ngày thưởng Xu và Sticker Hiếm, Sử Thi, Huyền Thoại',
+      kpi: decor.canClaimLoginReward
+        ? 'Chưa nhận hôm nay'
+        : `Chuỗi ${decor.loginStreak} ngày`,
+      icon: 'gift',
+      color: 'success',
+      soft: 'successSoft',
+      route: '__daily_login__',
+      onPress: () => decor.openLoginRewardModal(),
+    },
+    {
+      title: 'Studio Trang Trí App',
+      desc: '10 bảng màu, họa tiết nền, hiệu ứng hoa/tuyết, kiểu thẻ & khung Avatar',
+      kpi: `Linh vật ${mascot.name} ${mascot.emoji}`,
+      icon: 'color-wand',
+      color: 'purple',
+      soft: 'purpleSoft',
+      route: '/studio',
+    },
+    {
+      title: 'Hướng dẫn viên 7 bước',
+      desc: 'Linh vật trực tiếp dẫn bạn tham quan từng khu vực & bật mí mẹo pro',
+      kpi: decor.tourCompleted ? 'Đã hoàn thành' : 'Nhận Sticker Explorer',
+      icon: 'compass',
+      color: 'success',
+      soft: 'successSoft',
+      route: '__tour__',
+      tag: 'TOUR',
+      onPress: () => decor.startTour(),
+    },
+    {
+      title: 'Trợ lý Linh vật Chat',
+      desc: 'Hỏi đáp dữ liệu lớp, soạn tin Zalo & ra lệnh đổi theme trong 1 câu',
+      kpi: `${mascot.emoji} Luôn sẵn sàng`,
+      icon: 'chatbubbles',
+      color: 'accentText',
+      soft: 'accentSoft',
+      route: '__assistant__',
+      tag: 'AI',
+      onPress: () => decor.openAssistant('chat'),
+    },
+  ];
+
+  const sections: ToolSection[] = [
+    { key: 'learning', title: 'Học tập & Trí tuệ', items: learningTools },
+    { key: 'core', title: 'Điều hành lớp học', items: coreTools },
+    { key: 'community', title: 'Cộng đồng & Tương tác', items: adminTools },
+    { key: 'creative', title: 'Sáng tạo & Trang trí', items: creativeTools },
+  ];
+
+  const normalizedQuery = stripVietnamese(deferredQuery);
+  const filteredSections = normalizedQuery
+    ? sections
+        .map((sec) => ({
+          ...sec,
+          items: sec.items.filter((item) =>
+            stripVietnamese(`${item.title} ${item.desc} ${item.kpi} ${item.tag ?? ''}`).includes(
+              normalizedQuery,
+            ),
+          ),
+        }))
+        .filter((sec) => sec.items.length > 0)
+    : sections;
+
+  const getTagTone = (tag?: string): { soft: ThemeColor; fg: ThemeColor } => {
+    if (tag === 'HOT') return { soft: 'dangerSoft', fg: 'danger' };
+    if (tag === 'AI') return { soft: 'purpleSoft', fg: 'purple' };
+    if (tag === 'TOUR') return { soft: 'successSoft', fg: 'success' };
+    return { soft: 'accentSoft', fg: 'accentText' };
   };
 
-  const renderGrid = (items: ToolCardItem[]) => (
-    <View style={styles.bentoGrid}>
-      {items.map((item) => {
-        const tagTheme = getTagColor(item.tag);
-        return (
-          <Pressable
-            key={item.route}
-            onPress={() => {
-              if (item.onPress) item.onPress();
-              else router.push(item.route as never);
-            }}
-            style={({ pressed }) => [
-              styles.toolCard,
-              Shadow.card,
-              { backgroundColor: theme.card, borderColor: theme.border },
-              pressed && styles.pressed,
-            ]}>
-            {/* Decorative Corner Glow */}
-            <View style={[styles.toolGlow, { backgroundColor: theme[item.soft] }]} />
-            <View style={[styles.toolGlowInner, { backgroundColor: theme[item.color] }]} />
-
-            {/* Top Row: Crisp Squircle Icon with Border + Ribbon Tag */}
-            <View style={styles.toolTop}>
-              <View
-                style={[
-                  styles.toolIcon,
-                  {
-                    backgroundColor: theme[item.soft],
-                    borderColor: theme[item.color],
-                  },
+  const renderSection = (section: ToolSection) => (
+    <View key={section.key} style={styles.sectionBlock}>
+      <Text style={[styles.sectionTitle, { color: theme.textMuted }]}>{section.title}</Text>
+      <View
+        style={[
+          styles.groupCard,
+          Shadow.card,
+          { backgroundColor: theme.card, borderColor: theme.border },
+        ]}>
+        {section.items.map((item, idx) => {
+          const isLast = idx === section.items.length - 1;
+          const tagTone = getTagTone(item.tag);
+          return (
+            <View key={item.route}>
+              <Pressable
+                onPress={() => {
+                  if (item.onPress) item.onPress();
+                  else router.push(item.route as never);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`${item.title}: ${item.kpi}`}
+                style={({ pressed }) => [
+                  styles.menuRow,
+                  pressed && { backgroundColor: theme.backgroundElement },
                 ]}>
-                <Ionicons name={item.icon} size={22} color={theme[item.color]} />
-              </View>
-              {item.tag ? (
-                <View style={[styles.ribbonTag, { backgroundColor: theme[tagTheme.bg] }]}>
-                  <Text style={[styles.ribbonText, { color: tagTheme.fg }]}>{item.tag}</Text>
+                <View style={[styles.rowIconBox, { backgroundColor: theme[item.soft] }]}>
+                  <Ionicons name={item.icon} size={20} color={theme[item.color]} />
                 </View>
-              ) : (
-                <View
-                  style={[
-                    styles.cornerArrowCircle,
-                    { backgroundColor: theme.backgroundElement },
-                  ]}>
-                  <Ionicons name="arrow-up-outline" size={13} color={theme.textMuted} style={styles.diagIcon} />
+
+                <View style={styles.rowBody}>
+                  <View style={styles.rowTitleLine}>
+                    <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                      {item.title}
+                    </Text>
+                    {item.tag ? (
+                      <View
+                        style={[
+                          styles.softTag,
+                          { backgroundColor: theme[tagTone.soft] },
+                        ]}>
+                        <Text style={[styles.softTagText, { color: theme[tagTone.fg] }]}>
+                          {item.tag}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text style={[styles.rowSubtitle, { color: theme.textSecondary }]} numberOfLines={1}>
+                    {item.kpi}
+                  </Text>
                 </View>
-              )}
-            </View>
 
-            {/* Title & Description */}
-            <Text style={[styles.toolTitle, { color: theme.text }]} numberOfLines={1}>
-              {item.title}
-            </Text>
-            <Text style={[styles.toolDesc, { color: theme.textSecondary }]} numberOfLines={2}>
-              {item.desc}
-            </Text>
-
-            {/* Bottom Tinted KPI Pill with Right Chevron Indicator */}
-            <View
-              style={[
-                styles.kpiPill,
-                {
-                  backgroundColor: theme[item.soft],
-                  borderColor: theme.border,
-                },
-              ]}>
-              <Text style={[styles.kpiText, { color: theme[item.color] }]} numberOfLines={1}>
-                {item.kpi}
-              </Text>
-              <Ionicons name="chevron-forward" size={13} color={theme[item.color]} />
+                <Ionicons name="chevron-forward" size={16} color={theme.textMuted} />
+              </Pressable>
+              {!isLast ? (
+                <View style={[styles.rowDivider, { backgroundColor: theme.border }]} />
+              ) : null}
             </View>
-          </Pressable>
-        );
-      })}
+          );
+        })}
+      </View>
     </View>
   );
 
@@ -490,156 +499,160 @@ export default function ToolsScreen() {
 
   return (
     <Screen onRefresh={pullNow}>
-      <FadeIn index={0}>
-        <SectionHeader
-          large
-          title={'Tiện ích lớp ' + classInfo.name}
-          subtitle={'Hệ sinh thái quản lý, học tập & gắn kết thế hệ mới'}
-          actionLabel={'Tìm nhanh'}
-          onAction={openPalette}
-        />
-      </FadeIn>
-
-      {/* Upgraded Command & Live-Status Hero Card */}
-      <FadeIn index={1}>
-        <LinearGradient
-          colors={gradient}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={[
-            styles.banner,
-            Shadow.floating,
-            { shadowColor: gradient[0], shadowOpacity: 0.28 },
+      {/* Clean Compact Explore Header */}
+      <View style={styles.headerRow}>
+        <View style={styles.headerTexts}>
+          <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
+            {`Khám phá lớp ${classInfo.name}`}
+          </Text>
+          <Text style={[styles.headerSub, { color: theme.textMuted }]} numberOfLines={1}>
+            {`${livePeriod.badge} · Trực ${todayDutyGroup}`}
+          </Text>
+        </View>
+        <Pressable
+          onPress={openPalette}
+          accessibilityRole="button"
+          accessibilityLabel="Mở tìm kiếm nhanh toàn lớp"
+          style={({ pressed }) => [
+            styles.palettePill,
+            { backgroundColor: theme.card, borderColor: theme.border },
+            pressed && styles.pressedSoft,
           ]}>
-          <View style={styles.bannerBubble} />
-          <View style={styles.bannerBubbleLeft} />
+          <Ionicons name="search" size={14} color={theme.textSecondary} />
+          <Text style={[styles.palettePillText, { color: theme.textSecondary }]}>⌘K</Text>
+        </Pressable>
+      </View>
 
-          {/* Top Frosted Status Row: Live Period Indicator + Class Health Badge */}
-          <View style={styles.heroStatusRow}>
-            <View style={styles.frostedLivePill}>
-              <View style={styles.pulseDot} />
-              <Text style={styles.frostedLiveText}>{livePeriod.badge.toUpperCase()}</Text>
-            </View>
-            <Pressable
-              onPress={() => router.push('/insights' as never)}
-              style={({ pressed }) => [styles.healthPill, pressed && { opacity: 0.85 }]}>
-              <Ionicons name="shield-checkmark" size={12} color="#FDE68A" />
-              <Text style={styles.healthPillText}>
-                {`Sức khoẻ lớp: Hạng ${health.grade} (${health.score}đ)`}
-              </Text>
-            </Pressable>
-          </View>
+      {/* Clean Search Bar */}
+      <View
+        style={[
+          styles.searchPill,
+          { backgroundColor: theme.card, borderColor: theme.border },
+        ]}>
+        <Ionicons name="search" size={17} color={theme.textMuted} />
+        <TextInput
+          value={query}
+          onChangeText={setQuery}
+          placeholder="Tìm tiện ích, điểm danh, quỹ lớp, sơ đồ..."
+          placeholderTextColor={theme.textMuted}
+          style={[styles.searchInput, { color: theme.text }]}
+        />
+        {query.length > 0 ? (
+          <Pressable
+            onPress={() => setQuery('')}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Xoá tìm kiếm">
+            <Ionicons name="close-circle" size={17} color={theme.textMuted} />
+          </Pressable>
+        ) : null}
+      </View>
 
-          {/* Main Live Period Title & Sub */}
-          <View style={styles.bannerMainRow}>
-            <View style={styles.bannerLeft}>
-              <Text style={styles.bannerEyebrow}>TRUNG TÂM ĐIỀU HÀNH {classInfo.name.toUpperCase()}</Text>
-              <Text style={styles.bannerTitle} numberOfLines={1}>
+      {/* Compact Live Status Card (no gradients, no decorative noise) */}
+      {!normalizedQuery ? (
+        <Card style={styles.statusCard}>
+          <View style={styles.statusTopRow}>
+            <View style={styles.statusLiveLead}>
+              <View style={[styles.liveDot, { backgroundColor: theme.success }]} />
+              <Text style={[styles.statusLiveTitle, { color: theme.text }]} numberOfLines={1}>
                 {livePeriod.title}
               </Text>
-              <Text style={styles.bannerSub}>
-                {`Trực nhật ${todayDutyGroup} · ${openPolls} bình chọn · ${todoTasks} việc cần làm`}
-              </Text>
             </View>
             <Pressable
               onPress={() => router.push('/insights' as never)}
-              style={({ pressed }) => [styles.spinShortcut, pressed && styles.pressed]}>
-              <Ionicons name="sparkles" size={20} color="#FFFFFF" />
-              <Text style={styles.spinText}>Trợ lý AI</Text>
+              accessibilityRole="button"
+              accessibilityLabel={`Xem sức khoẻ lớp hạng ${health.grade}`}
+              style={({ pressed }) => [
+                styles.healthBadge,
+                { backgroundColor: theme.accentSoft },
+                pressed && styles.pressedSoft,
+              ]}>
+              <Ionicons name="shield-checkmark-outline" size={13} color={theme.accentText} />
+              <Text style={[styles.healthBadgeText, { color: theme.accentText }]}>
+                {`Hạng ${health.grade} · ${health.score}đ`}
+              </Text>
             </Pressable>
           </View>
 
-          {/* Frosted Glass Pills & Quick Spotlight Search Bar */}
-          <View style={styles.heroCommandBar}>
-            <Pressable
-              onPress={openPalette}
-              style={({ pressed }) => [
-                styles.spotlightBtn,
-                pressed && { opacity: 0.85, transform: [{ scale: 0.99 }] },
-              ]}>
-              <Ionicons name="search" size={15} color="#FFFFFF" />
-              <Text style={styles.spotlightPlaceholder} numberOfLines={1}>
-                Tìm nhanh học sinh, tính năng, lệnh...
+          <View style={styles.statusMetaRow}>
+            <View style={[styles.statusChip, { backgroundColor: theme.backgroundElement }]}>
+              <Ionicons name="calendar-outline" size={12} color={theme.textSecondary} />
+              <Text style={[styles.statusChipText, { color: theme.textSecondary }]}>
+                {`${todayLessons} tiết`}
               </Text>
-              <View style={styles.kbdBadge}>
-                <Text style={styles.kbdText}>⌘K</Text>
-              </View>
-            </Pressable>
-
-            <View style={styles.frostedMiniRow}>
-              <View style={styles.frostedMiniPill}>
-                <Ionicons name="flame" size={12} color="#FDE68A" />
-                <Text style={styles.frostedMiniText}>{`Chuỗi ${classStreak} ngày`}</Text>
-              </View>
-              <View style={styles.frostedMiniPill}>
-                <Ionicons name="calendar" size={12} color="#FFFFFF" />
-                <Text style={styles.frostedMiniText}>{`${todayLessons} tiết hôm nay`}</Text>
-              </View>
-              <View style={styles.frostedMiniPill}>
-                <Ionicons name="wallet" size={12} color="#FDE68A" />
-                <Text style={styles.frostedMiniText}>{`🪙 ${decor.coins} Xu`}</Text>
-              </View>
+            </View>
+            <View style={[styles.statusChip, { backgroundColor: theme.backgroundElement }]}>
+              <Ionicons name="flame-outline" size={12} color={theme.warning} />
+              <Text style={[styles.statusChipText, { color: theme.textSecondary }]}>
+                {`Chuỗi ${classStreak} ngày`}
+              </Text>
+            </View>
+            <View style={[styles.statusChip, { backgroundColor: theme.backgroundElement }]}>
+              <Ionicons name="sparkles" size={12} color={theme.purple} />
+              <Text style={[styles.statusChipText, { color: theme.textSecondary }]}>
+                {`${decor.coins} Xu`}
+              </Text>
             </View>
           </View>
-        </LinearGradient>
-      </FadeIn>
+        </Card>
+      ) : null}
 
-      {/* Section 0: Creative, Decoration & Tour Guide */}
-      <FadeIn index={2}>
-        <SectionHeader
-          title={'Sáng tạo, Trang trí & Hướng dẫn'}
-          subtitle={'Biến hóa giao diện, bảng Sticker & Linh vật đồng hành'}
-        />
-      </FadeIn>
-      <FadeIn index={2}>{renderGrid(creativeTools)}</FadeIn>
-
-      {/* Section 1: Intelligence & Study */}
-      <FadeIn index={2}>
-        <SectionHeader title={'Trí tuệ & Học tập'} subtitle={'Phân tích lớp, đề cương & tập trung'} />
-      </FadeIn>
-      <FadeIn index={2}>{renderGrid(learningTools)}</FadeIn>
-
-      {/* Section 2: Classroom Operations */}
-      <FadeIn index={3}>
-        <SectionHeader title={'Điều hành Lớp học'} subtitle={'Sơ đồ ghế, điểm danh, quỹ & lịch học'} />
-      </FadeIn>
-      <FadeIn index={3}>{renderGrid(coreTools)}</FadeIn>
-
-      {/* Section 3: Community & Culture */}
-      <FadeIn index={4}>
-        <SectionHeader title={'Cộng đồng & Tương tác'} subtitle={'Kudos, gọi tên, bình chọn & góp ý'} />
-      </FadeIn>
-      <FadeIn index={4}>{renderGrid(adminTools)}</FadeIn>
+      {/* Grouped Utility Sections */}
+      {filteredSections.length > 0 ? (
+        filteredSections.map(renderSection)
+      ) : (
+        <View style={styles.emptyWrap}>
+          <EmptyState
+            icon={'search-outline'}
+            title={'Không tìm thấy tiện ích phù hợp'}
+            message={'Thử từ khoá khác hoặc mở tìm kiếm nhanh toàn lớp (⌘K).'}
+          />
+          <Button
+            label={'Mở tìm kiếm toàn lớp (⌘K)'}
+            variant={'soft'}
+            size={'sm'}
+            icon={'search'}
+            onPress={openPalette}
+          />
+        </View>
+      )}
 
       {/* Category Distribution Analytics */}
-      <FadeIn index={5}>
+      {!normalizedQuery ? (
         <CategoryBars stats={categoryStats} title={'Thống kê thành tích theo lĩnh vực'} />
-      </FadeIn>
+      ) : null}
 
       {/* 1-Tap Report Export (GVCN only) */}
-      {canViewAll ? (
-        <FadeIn index={6}>
-          <Card style={styles.reportCard}>
-            <View style={styles.reportHead}>
-              <View style={[styles.reportIcon, { backgroundColor: theme.accentSoft }]}>
-                <Ionicons name="document-text" size={20} color={theme.accent} />
-              </View>
-              <View style={styles.flex}>
-                <Text style={[styles.reportTitle, { color: theme.text }]}>
-                  Xuất báo cáo tổng kết lớp
-                </Text>
-                <Text style={[styles.reportSub, { color: theme.textSecondary }]}>
-                  Tạo bản tóm tắt đẹp mắt (Top thi đua, điểm, quỹ) để gửi nhóm Zalo phụ huynh & lớp.
-                </Text>
-              </View>
+      {canViewAll && !normalizedQuery ? (
+        <Card style={styles.reportCard}>
+          <View style={styles.reportHead}>
+            <View style={[styles.rowIconBox, { backgroundColor: theme.accentSoft }]}>
+              <Ionicons name="document-text-outline" size={20} color={theme.accentText} />
             </View>
-            <Button
-              label={'Sao chép / Chia sẻ báo cáo ngay'}
-              icon={'share-social'}
-              onPress={handleExportReport}
-            />
-          </Card>
-        </FadeIn>
+            <View style={styles.flex}>
+              <Text style={[styles.reportTitle, { color: theme.text }]}>
+                Xuất báo cáo tổng kết lớp
+              </Text>
+              <Text style={[styles.reportSub, { color: theme.textSecondary }]}>
+                Tạo bản tóm tắt Top thi đua, điểm & quỹ lớp để gửi nhanh nhóm Zalo.
+              </Text>
+            </View>
+          </View>
+          <Pressable
+            onPress={handleExportReport}
+            accessibilityRole="button"
+            accessibilityLabel="Sao chép hoặc chia sẻ báo cáo tổng kết lớp"
+            style={({ pressed }) => [
+              styles.exportBtn,
+              { backgroundColor: theme.accent },
+              pressed && styles.pressedSoft,
+            ]}>
+            <Ionicons name="share-social-outline" size={16} color={theme.accentOnFill} />
+            <Text style={[styles.exportBtnText, { color: theme.accentOnFill }]}>
+              Sao chép / Chia sẻ báo cáo
+            </Text>
+          </Pressable>
+        </Card>
       ) : null}
     </Screen>
   );
@@ -647,233 +660,214 @@ export default function ToolsScreen() {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  banner: {
-    gap: Spacing.three,
-    padding: Spacing.four,
-    borderRadius: Radius.xl,
-    overflow: 'hidden',
-  },
-  bannerBubble: {
-    position: 'absolute',
-    width: 190,
-    height: 190,
-    borderRadius: 95,
-    top: -70,
-    right: -45,
-    backgroundColor: 'rgba(255,255,255,0.14)',
-  },
-  bannerBubbleLeft: {
-    position: 'absolute',
-    width: 140,
-    height: 140,
-    borderRadius: 70,
-    bottom: -60,
-    left: -35,
-    backgroundColor: 'rgba(255,255,255,0.1)',
-  },
-  heroStatusRow: {
+  pressedSoft: { opacity: 0.76 },
+
+  /* Header */
+  headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: Spacing.two,
-    flexWrap: 'wrap',
   },
-  frostedLivePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: 'rgba(255,255,255,0.18)',
-    borderColor: 'rgba(255,255,255,0.3)',
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: Radius.pill,
+  headerTexts: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
   },
-  pulseDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 3.5,
-    backgroundColor: '#34D399',
+  headerTitle: {
+    fontSize: 24,
+    fontWeight: '800',
+    letterSpacing: -0.5,
   },
-  frostedLiveText: {
-    color: '#FFFFFF',
-    fontSize: 10,
-    fontWeight: '900',
-    letterSpacing: 0.7,
+  headerSub: {
+    fontSize: 12.5,
+    fontWeight: '500',
   },
-  healthPill: {
+  palettePill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    backgroundColor: 'rgba(0,0,0,0.24)',
-    borderColor: 'rgba(253,230,138,0.38)',
+    paddingHorizontal: 11,
+    height: 34,
+    borderRadius: Radius.pill,
     borderWidth: 1,
+  },
+  palettePillText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+
+  /* Search Bar */
+  searchPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 13,
+    height: 42,
+    borderRadius: Radius.pill,
+    borderWidth: 1,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 14,
+    paddingVertical: 0,
+    ...({ outlineStyle: 'none' } as object),
+  },
+
+  /* Compact Live Status Card */
+  statusCard: {
+    gap: 10,
+    padding: 14,
+  },
+  statusTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.two,
+  },
+  statusLiveLead: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minWidth: 0,
+  },
+  liveDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  statusLiveTitle: {
+    flex: 1,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  healthBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: Radius.pill,
   },
-  healthPillText: {
-    color: '#FDE68A',
-    fontSize: 10.5,
-    fontWeight: '900',
-  },
-  bannerMainRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.three,
-  },
-  bannerLeft: { flex: 1, gap: 4 },
-  bannerEyebrow: {
-    color: 'rgba(255,255,255,0.82)',
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 1,
-  },
-  bannerTitle: { color: '#FFFFFF', fontSize: 22, fontWeight: '900', letterSpacing: -0.4 },
-  bannerSub: { color: 'rgba(255,255,255,0.9)', fontSize: 12, fontWeight: '600' },
-  spinShortcut: {
-    backgroundColor: 'rgba(255,255,255,0.22)',
-    borderColor: 'rgba(255,255,255,0.35)',
-    borderWidth: 1,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
-    borderRadius: Radius.lg,
-    alignItems: 'center',
-    gap: 4,
-  },
-  spinText: { color: '#FFFFFF', fontSize: 11, fontWeight: '800' },
-  heroCommandBar: {
-    gap: Spacing.two,
-  },
-  spotlightBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: 'rgba(255,255,255,0.18)',
-    borderColor: 'rgba(255,255,255,0.32)',
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: Radius.md,
-  },
-  spotlightPlaceholder: {
-    flex: 1,
-    color: 'rgba(255,255,255,0.94)',
-    fontSize: 12.5,
+  healthBadgeText: {
+    fontSize: 12,
     fontWeight: '700',
   },
-  kbdBadge: {
-    backgroundColor: 'rgba(0,0,0,0.24)',
-    paddingHorizontal: 7,
-    paddingVertical: 2.5,
-    borderRadius: Radius.xs,
-  },
-  kbdText: {
-    color: '#FFFFFF',
-    fontSize: 10,
-    fontWeight: '900',
-  },
-  frostedMiniRow: {
+  statusMetaRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 6,
   },
-  frostedMiniPill: {
+  statusChip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    backgroundColor: 'rgba(255,255,255,0.14)',
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: Radius.pill,
   },
-  frostedMiniText: {
-    color: '#FFFFFF',
-    fontSize: 11,
+  statusChipText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+
+  /* Grouped Menu Sections */
+  sectionBlock: {
+    gap: 8,
+  },
+  sectionTitle: {
+    fontSize: 12.5,
     fontWeight: '700',
+    letterSpacing: 0.2,
+    paddingHorizontal: 4,
   },
-  bentoGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: Spacing.three,
-  },
-  toolCard: {
-    width: '47.5%',
-    flexGrow: 1,
-    minWidth: 155,
-    padding: Spacing.three,
-    borderRadius: Radius.lg,
+  groupCard: {
+    borderRadius: 18,
     borderWidth: 1,
-    gap: Spacing.two,
     overflow: 'hidden',
   },
-  toolGlow: {
-    position: 'absolute',
-    width: 112,
-    height: 112,
-    borderRadius: 56,
-    top: -42,
-    right: -42,
-    opacity: 0.7,
-  },
-  toolGlowInner: {
-    position: 'absolute',
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    top: -22,
-    right: -22,
-    opacity: 0.14,
-  },
-  toolTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  toolIcon: {
-    width: 46,
-    height: 46,
-    borderRadius: Radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  ribbonTag: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: Radius.pill,
-  },
-  ribbonText: { fontSize: 9.5, fontWeight: '900', letterSpacing: 0.6 },
-  cornerArrowCircle: {
-    width: 26,
-    height: 26,
-    borderRadius: 13,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  diagIcon: {
-    transform: [{ rotate: '45deg' }],
-  },
-  toolTitle: { fontSize: 15, fontWeight: '800', marginTop: 2 },
-  toolDesc: { fontSize: 12, lineHeight: 17 },
-  kpiPill: {
+  menuRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 5.5,
-    borderRadius: Radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    marginTop: 'auto',
+    gap: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
   },
-  kpiText: { fontSize: 11, fontWeight: '800', flex: 1 },
-  reportCard: { gap: Spacing.three },
-  reportHead: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.three },
-  reportIcon: {
-    width: 42,
-    height: 42,
-    borderRadius: Radius.md,
+  rowIconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  reportTitle: { fontSize: 15, fontWeight: '800' },
-  reportSub: { fontSize: 12, lineHeight: 18, marginTop: 2 },
-  pressed: { opacity: 0.85, transform: [{ scale: 0.98 }] },
+  rowBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  rowTitleLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  rowTitle: {
+    fontSize: 14.5,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  softTag: {
+    paddingHorizontal: 6.5,
+    paddingVertical: 2,
+    borderRadius: Radius.pill,
+  },
+  softTagText: {
+    fontSize: 9.5,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+  },
+  rowSubtitle: {
+    fontSize: 12.5,
+    fontWeight: '500',
+  },
+  rowDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginLeft: 66,
+  },
+
+  /* Empty & Report Export */
+  emptyWrap: {
+    alignItems: 'center',
+    gap: Spacing.two,
+  },
+  reportCard: {
+    gap: 12,
+    padding: 14,
+  },
+  reportHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  reportTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  reportSub: {
+    fontSize: 12.5,
+    lineHeight: 17.5,
+    marginTop: 2,
+  },
+  exportBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    height: 42,
+    borderRadius: Radius.pill,
+  },
+  exportBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
 });

@@ -2,12 +2,12 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import { router } from 'expo-router';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { Radius, Shadow, Spacing } from '@/constants/theme';
+import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 
 type IoniconName = keyof typeof Ionicons.glyphMap;
 
-type PageHeaderProps = {
+export type PageHeaderProps = {
   title: string;
   subtitle?: string;
   rightIcon?: IoniconName;
@@ -15,7 +15,7 @@ type PageHeaderProps = {
   onRightPress?: () => void;
 };
 
-/** Editorial top bar for full-page utility screens outside the main tabs. */
+/** Clean, minimal top navigation bar for sub-pages outside the main tabs. */
 export function PageHeader({
   title,
   subtitle,
@@ -30,9 +30,10 @@ export function PageHeader({
       <Pressable
         onPress={() => router.back()}
         hitSlop={10}
+        accessibilityRole="button"
+        accessibilityLabel="Quay lại"
         style={({ pressed }) => [
           styles.backBtn,
-          Shadow.card,
           { backgroundColor: theme.card, borderColor: theme.border },
           pressed && styles.pressed,
         ]}>
@@ -44,7 +45,7 @@ export function PageHeader({
           {title}
         </Text>
         {subtitle ? (
-          <Text style={[styles.subtitle, { color: theme.textSecondary }]} numberOfLines={1}>
+          <Text style={[styles.subtitle, { color: theme.textMuted }]} numberOfLines={1}>
             {subtitle}
           </Text>
         ) : null}
@@ -54,17 +55,18 @@ export function PageHeader({
         <Pressable
           onPress={onRightPress}
           hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel={rightLabel ?? 'Tùy chọn'}
           style={({ pressed }) => [
             styles.rightBtn,
-            {
-              backgroundColor: theme.accentSoft,
-              borderColor: `${theme.accent}33`,
-            },
+            { backgroundColor: theme.accentSoft },
             pressed && styles.pressed,
           ]}>
           {rightIcon ? <Ionicons name={rightIcon} size={16} color={theme.accentText} /> : null}
           {rightLabel ? (
-            <Text style={[styles.rightText, { color: theme.accentText }]}>{rightLabel}</Text>
+            <Text style={[styles.rightText, { color: theme.accentText }]} numberOfLines={1}>
+              {rightLabel}
+            </Text>
           ) : null}
         </Pressable>
       ) : null}
@@ -73,27 +75,46 @@ export function PageHeader({
 }
 
 const styles = StyleSheet.create({
-  row: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two + 4 },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two + 4,
+    paddingVertical: 2,
+  },
   backBtn: {
-    width: 42,
-    height: 42,
-    borderRadius: 14,
+    width: 38,
+    height: 38,
+    borderRadius: Radius.pill,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  texts: { flex: 1, gap: 2 },
-  title: { fontSize: 22, fontWeight: '900', letterSpacing: -0.5 },
-  subtitle: { fontSize: 12.5, fontWeight: '600' },
+  texts: { flex: 1, gap: 1 },
+  title: {
+    fontSize: 20,
+    fontWeight: '700',
+    letterSpacing: -0.4,
+    lineHeight: 25,
+  },
+  subtitle: {
+    fontSize: 13,
+    fontWeight: '400',
+    lineHeight: 18,
+  },
   rightBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
+    height: 36,
     paddingHorizontal: 13,
-    paddingVertical: 8,
     borderRadius: Radius.pill,
-    borderWidth: 1,
   },
-  rightText: { fontSize: 12.5, fontWeight: '800' },
-  pressed: { opacity: 0.8, transform: [{ scale: 0.96 }] },
+  rightText: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  pressed: {
+    opacity: 0.78,
+    transform: [{ scale: 0.96 }],
+  },
 });
