@@ -10,6 +10,7 @@ import { router } from 'expo-router';
 import { useEffect } from 'react';
 import { ActivityIndicator, Platform, StyleSheet, Text, View } from 'react-native';
 
+import { BrandLogo } from '@/components/ui/brand-logo';
 import { useTheme } from '@/hooks/use-theme';
 import { clearWebAuthUrlParams, completeSupabaseAuthFromUrl } from '@/lib/supabase-auth';
 
@@ -51,6 +52,7 @@ export default function AuthCallbackScreen() {
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
+      <BrandLogo size={72} detailed />
       <ActivityIndicator size="large" color={theme.accent} />
       <Text style={[styles.title, { color: theme.text }]}>
         Đang hoàn tất xác thực Lớp 10T4...

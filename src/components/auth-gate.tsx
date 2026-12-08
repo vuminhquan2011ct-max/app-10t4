@@ -36,6 +36,7 @@ import {
 } from '@/components/auth/provider-icons';
 import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
+import { BrandLogo } from '@/components/ui/brand-logo';
 import { Chip } from '@/components/ui/chip';
 import { FadeIn } from '@/components/ui/fade-in';
 import { useToast } from '@/components/ui/toast';
@@ -251,18 +252,11 @@ const DesktopBrandShowcase = memo(function DesktopBrandShowcase({
 }) {
   const theme = useTheme();
   const isDark = useIsDark();
-  const gradient = useBrandGradient();
 
   return (
     <View style={styles.showcaseWrap}>
       <View style={styles.showcaseBrandRow}>
-        <LinearGradient
-          colors={gradient}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={[styles.showcaseLogoIcon, Shadow.card]}>
-          <Text style={styles.showcaseLogoText}>10T4</Text>
-        </LinearGradient>
+        <BrandLogo size={62} detailed />
 
         <View
           style={[
@@ -373,18 +367,11 @@ const BrandHeroHeader = memo(function BrandHeroHeader({
 }) {
   const theme = useTheme();
   const isDark = useIsDark();
-  const gradient = useBrandGradient();
 
   return (
     <View style={styles.brandHeader}>
       <View style={styles.brandBadgeRow}>
-        <LinearGradient
-          colors={gradient}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={[styles.brandLogoMark, Shadow.card]}>
-          <Text style={styles.brandLogoText}>10T4</Text>
-        </LinearGradient>
+        <BrandLogo size={48} detailed />
         <View style={styles.brandTitleWrap}>
           <View style={styles.mobileTitleLine}>
             <Text style={[styles.brandTitle, { color: theme.text }]}>Lớp 10T4</Text>
@@ -3030,19 +3017,6 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 12,
   },
-  showcaseLogoIcon: {
-    width: 56,
-    height: 56,
-    borderRadius: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  showcaseLogoText: {
-    color: '#FFFFFF',
-    fontSize: 17,
-    fontWeight: '900',
-    letterSpacing: 0.4,
-  },
   showcaseBadgePill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3111,19 +3085,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
-  },
-  brandLogoMark: {
-    width: 44,
-    height: 44,
-    borderRadius: 14,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  brandLogoText: {
-    color: '#FFFFFF',
-    fontSize: 15,
-    fontWeight: '900',
-    letterSpacing: 0.4,
   },
   brandTitleWrap: {
     flex: 1,

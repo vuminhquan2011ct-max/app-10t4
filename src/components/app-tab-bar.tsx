@@ -15,6 +15,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useCommandPalette } from '@/components/command-palette';
+import { BrandLogo } from '@/components/ui/brand-logo';
 import { DESKTOP_SIDEBAR_BREAKPOINT, DESKTOP_SIDEBAR_WIDTH } from '@/components/ui/screen';
 import { MaxContentWidth, Radius, Shadow } from '@/constants/theme';
 import { useIsDark, useTheme } from '@/hooks/use-theme';
@@ -103,11 +104,7 @@ export const AppTabBar = memo(function AppTabBar({
           accessibilityRole="button"
           accessibilityLabel={`Trang chủ ${classShortName}`}
           style={({ pressed }) => [styles.brandHeader, pressed && styles.itemPressed]}>
-          <View style={[styles.brandBadge, { backgroundColor: theme.accent }]}>
-            <Text style={[styles.brandBadgeText, { color: theme.accentOnFill }]}>
-              {classShortName.slice(0, 4)}
-            </Text>
-          </View>
+          <BrandLogo size={40} detailed={false} />
           <View style={styles.brandTexts}>
             <Text style={[styles.brandTitle, { color: theme.text }]} numberOfLines={1}>
               {classShortName}
@@ -422,18 +419,6 @@ const styles = StyleSheet.create({
     gap: 11,
     paddingHorizontal: 6,
     paddingVertical: 4,
-  },
-  brandBadge: {
-    width: 38,
-    height: 38,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  brandBadgeText: {
-    fontSize: 13,
-    fontWeight: '900',
-    letterSpacing: -0.4,
   },
   brandTexts: {
     flex: 1,

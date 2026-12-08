@@ -1,14 +1,14 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
 import { memo } from 'react';
 import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 
 import { useCommandPalette } from '@/components/command-palette';
 import { Avatar } from '@/components/ui/avatar';
+import { BrandWordmark } from '@/components/ui/brand-logo';
 import type { AvatarFrame } from '@/constants/decor-meta';
 import { Radius, Shadow } from '@/constants/theme';
-import { useBrandGradient, useIsDark, useTheme, useThemePreference } from '@/hooks/use-theme';
+import { useIsDark, useTheme, useThemePreference } from '@/hooks/use-theme';
 import { useClassSync } from '@/store/class-store';
 import { useSaved } from '@/store/saved-store';
 
@@ -96,7 +96,6 @@ export const SocialTopBar = memo(function SocialTopBar({
   savedCount,
 }: SocialTopBarProps) {
   const theme = useTheme();
-  const brandGradient = useBrandGradient();
   const isDark = useIsDark();
   const { toggleDark } = useThemePreference();
   const { openPalette } = useCommandPalette();
@@ -120,15 +119,7 @@ export const SocialTopBar = memo(function SocialTopBar({
         { backgroundColor: theme.card, borderColor: theme.border },
       ]}>
       <View style={[styles.left, isCompact && styles.leftCompact]}>
-        <LinearGradient
-          colors={brandGradient}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={[styles.wordmarkGradient, isCompact && styles.wordmarkGradientCompact]}>
-          <Text style={[styles.wordmarkText, isCompact && styles.wordmarkTextCompact]} numberOfLines={1}>
-            {wordmark}
-          </Text>
-        </LinearGradient>
+        <BrandWordmark label={wordmark} compact={isCompact} />
         <SocialSyncPill />
       </View>
 
@@ -302,29 +293,6 @@ const styles = StyleSheet.create({
   },
   leftCompact: {
     gap: 6,
-  },
-  wordmarkGradient: {
-    paddingHorizontal: 11,
-    paddingVertical: 5,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  wordmarkGradientCompact: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 10,
-  },
-  wordmarkText: {
-    color: '#FFFFFF',
-    fontSize: 17,
-    fontWeight: '900',
-    letterSpacing: -0.6,
-    lineHeight: 20,
-  },
-  wordmarkTextCompact: {
-    fontSize: 15.5,
-    lineHeight: 18,
   },
   syncPill: {
     flexDirection: 'row',
