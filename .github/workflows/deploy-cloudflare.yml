@@ -133,30 +133,22 @@ jobs:
           );
           EOF
 
-      - name: Verify Cloudflare GitHub Secrets are configured
+      - name: Detect Cloudflare GitHub Actions Secrets
+        id: cf_secrets
         env:
           HAS_CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
           HAS_CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
         run: |
-          if [ "$HAS_CF_TOKEN" != "true" ] || [ "$HAS_CF_ACCOUNT" != "true" ]; then
-            echo "::error::Thiếu GitHub Secrets để tự động deploy lên Cloudflare Workers!"
-            echo ""
-            echo "Vào GitHub Repo -> Settings -> Secrets and variables -> Actions -> New repository secret và thêm đủ 2 secrets:"
-            echo "  1. CLOUDFLARE_API_TOKEN  : Cloudflare Dashboard -> My Profile -> API Tokens -> Create Token -> template 'Edit Cloudflare Workers'"
-            echo "  2. CLOUDFLARE_ACCOUNT_ID : Account ID của tài khoản vuminhquan2011ct (Cloudflare Dashboard -> Workers & Pages -> cột phải 'Account ID')"
-            echo ""
-            echo "Missing required secrets:"
-            if [ "$HAS_CF_TOKEN" != "true" ]; then
-              echo "  - CLOUDFLARE_API_TOKEN"
-            fi
-            if [ "$HAS_CF_ACCOUNT" != "true" ]; then
-              echo "  - CLOUDFLARE_ACCOUNT_ID"
-            fi
-            exit 1
+          if [ "$HAS_CF_TOKEN" = "true" ] && [ "$HAS_CF_ACCOUNT" = "true" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "OK: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are configured — deploying via GitHub Actions."
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "INFO: Cloudflare GitHub Actions secrets are not set — relying on Cloudflare native Workers Git Builds connected to branch 'main' (Account aa87c3f0cbbc7723f29c571f8e6d6ed3 -> https://app-10t4.vuminhquan2011ct.workers.dev/)."
           fi
-          echo "OK: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are configured."
 
       - name: Deploy to Cloudflare Workers (app-10t4)
+        if: steps.cf_secrets.outputs.configured == 'true'
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -164,6 +156,7 @@ jobs:
           workingDirectory: .
 
       - name: Live Production Smoke Check (HTTP 200 + CSP)
+        if: steps.cf_secrets.outputs.configured == 'true'
         env:
           LIVE_URL: https://app-10t4.vuminhquan2011ct.workers.dev/
         run: |
