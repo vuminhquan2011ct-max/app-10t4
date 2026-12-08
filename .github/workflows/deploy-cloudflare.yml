@@ -1,0 +1,206 @@
+name: Deploy to Cloudflare Workers
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudflare-deploy
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Build, Audit & Deploy (app-10t4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Run test suites (Core, Saved-Search, Ship)
+        run: |
+          npm test
+          node --test tests/saved-search.test.mjs
+          node --test tests/ship.test.mjs
+
+      - name: Export Expo Web bundle (Shield v3 FORTRESS)
+        env:
+          EXPO_PUBLIC_SUPABASE_URL: ${{ vars.EXPO_PUBLIC_SUPABASE_URL || 'https://srvpvlpvwgfiaogsaiiq.supabase.co' }}
+          EXPO_PUBLIC_SUPABASE_ANON_KEY: ${{ vars.EXPO_PUBLIC_SUPABASE_ANON_KEY || 'sb_publishable_0hwZ3_WH0l9kBGu6hw4_Dw_Yg9_Hi0P' }}
+          EXPO_PUBLIC_SERVER_SECURITY_MODE: '1'
+          EXPO_PUBLIC_DRIVE_FOLDER_ID: '1mjTLnW1ztWKD2PvKJ0aW8uowiLD5eR_D'
+          EXPO_PUBLIC_DRIVE_FOLDER_NAME: 'K8T4_app'
+        run: npx expo export --platform web
+
+      - name: Post-build Leak & CSP _headers Audit
+        run: |
+          node << 'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const distDir = path.resolve('dist');
+          if (!fs.existsSync(distDir) || !fs.statSync(distDir).isDirectory()) {
+            console.error('ERROR: dist/ directory is missing after expo export.');
+            process.exit(1);
+          }
+
+          const indexHtml = path.join(distDir, 'index.html');
+          if (!fs.existsSync(indexHtml)) {
+            console.error('ERROR: dist/index.html is missing.');
+            process.exit(1);
+          }
+
+          const headersPath = path.join(distDir, '_headers');
+          if (!fs.existsSync(headersPath)) {
+            console.error('ERROR: dist/_headers is missing (required for Cloudflare CSP & Cache-Control).');
+            process.exit(1);
+          }
+
+          const headersText = fs.readFileSync(headersPath, 'utf8');
+          if (!/Content-Security-Policy\s*:/i.test(headersText)) {
+            console.error('ERROR: dist/_headers is missing Content-Security-Policy.');
+            process.exit(1);
+          }
+          if (!headersText.includes('max-age=0, must-revalidate')) {
+            console.error('ERROR: dist/_headers is missing max-age=0, must-revalidate for HTML revalidation.');
+            process.exit(1);
+          }
+          if (/script\.google\.com/i.test(headersText)) {
+            console.error('ERROR: dist/_headers must not expose script.google.com in CSP.');
+            process.exit(1);
+          }
+          if (/script-src[^;]*'unsafe-inline'/i.test(headersText)) {
+            console.error("ERROR: dist/_headers must not allow 'unsafe-inline' in script-src.");
+            process.exit(1);
+          }
+
+          const forbiddenTokens = ['K8T4_SUPER_SECRET', 'AKfycbx1T', 'AKfycbxwqpfM'];
+          const gasUrlPattern = /script\.google\.com\/macros\/s\//i;
+          const textExts = new Set(['.js', '.mjs', '.cjs', '.html', '.json', '.txt', '.css', '.map']);
+          const leaks = [];
+          let scannedFiles = 0;
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                walk(full);
+              } else if (
+                entry.isFile() &&
+                (textExts.has(path.extname(entry.name).toLowerCase()) || entry.name === '_headers')
+              ) {
+                scannedFiles += 1;
+                const content = fs.readFileSync(full, 'utf8');
+                const rel = path.relative(distDir, full);
+                for (const token of forbiddenTokens) {
+                  if (content.includes(token)) {
+                    leaks.push(`${rel} matched forbidden token ${token}`);
+                  }
+                }
+                if (gasUrlPattern.test(content)) {
+                  leaks.push(`${rel} matched Google Apps Script /macros/s/ URL`);
+                }
+              }
+            }
+          }
+
+          walk(distDir);
+          if (leaks.length > 0) {
+            console.error('ERROR: Secret leak detected in dist/:\n' + leaks.join('\n'));
+            process.exit(1);
+          }
+
+          console.log(
+            `OK: Audited ${scannedFiles} dist/ files (0 secret leaks) + verified dist/_headers (Content-Security-Policy & max-age=0, must-revalidate).`,
+          );
+          EOF
+
+      - name: Verify Cloudflare GitHub Secrets are configured
+        env:
+          HAS_CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+          HAS_CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+        run: |
+          if [ "$HAS_CF_TOKEN" != "true" ] || [ "$HAS_CF_ACCOUNT" != "true" ]; then
+            echo "::error::Thiếu GitHub Secrets để tự động deploy lên Cloudflare Workers!"
+            echo ""
+            echo "Vào GitHub Repo -> Settings -> Secrets and variables -> Actions -> New repository secret và thêm đủ 2 secrets:"
+            echo "  1. CLOUDFLARE_API_TOKEN  : Cloudflare Dashboard -> My Profile -> API Tokens -> Create Token -> template 'Edit Cloudflare Workers'"
+            echo "  2. CLOUDFLARE_ACCOUNT_ID : Account ID của tài khoản vuminhquan2011ct (Cloudflare Dashboard -> Workers & Pages -> cột phải 'Account ID')"
+            echo ""
+            echo "Missing required secrets:"
+            if [ "$HAS_CF_TOKEN" != "true" ]; then
+              echo "  - CLOUDFLARE_API_TOKEN"
+            fi
+            if [ "$HAS_CF_ACCOUNT" != "true" ]; then
+              echo "  - CLOUDFLARE_ACCOUNT_ID"
+            fi
+            exit 1
+          fi
+          echo "OK: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are configured."
+
+      - name: Deploy to Cloudflare Workers (app-10t4)
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: .
+
+      - name: Live Production Smoke Check (HTTP 200 + CSP)
+        env:
+          LIVE_URL: https://app-10t4.vuminhquan2011ct.workers.dev/
+        run: |
+          node << 'EOF'
+          (async () => {
+            const url = process.env.LIVE_URL;
+            let lastStatus = 0;
+            let lastCsp = '';
+            let lastError = '';
+
+            for (let attempt = 1; attempt <= 4; attempt += 1) {
+              try {
+                const res = await fetch(url, {
+                  method: 'GET',
+                  headers: { 'User-Agent': 'App10T4-GitHubActions-Smoke/1.0' },
+                  signal: AbortSignal.timeout(15000),
+                });
+                lastStatus = res.status;
+                lastCsp = res.headers.get('content-security-policy') || '';
+                const cacheControl = res.headers.get('cache-control') || '';
+                if (res.status === 200 && lastCsp.length > 0) {
+                  console.log(`OK: ${url} -> HTTP 200, CSP present, Cache-Control="${cacheControl}"`);
+                  return;
+                }
+                lastError = `HTTP ${res.status}, CSP=${lastCsp ? 'present' : 'MISSING'}`;
+              } catch (err) {
+                lastError = err instanceof Error ? err.message : String(err);
+              }
+              if (attempt < 4) {
+                console.warn(`Attempt ${attempt}/4 did not pass (${lastError}); retrying in 3s...`);
+                await new Promise((r) => setTimeout(r, 3000));
+              }
+            }
+
+            console.error(
+              `FAIL: Live smoke check failed for ${url} (${lastError}, status=${lastStatus}, csp=${Boolean(lastCsp)})`,
+            );
+            process.exit(1);
+          })();
+          EOF

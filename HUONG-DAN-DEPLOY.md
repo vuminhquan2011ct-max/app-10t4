@@ -1,30 +1,86 @@
-# Đưa app lên mạng và tự cập nhật khi sửa code
+# Hướng dẫn Deploy `app-10t4` lên Cloudflare Workers & Tự động cập nhật từ GitHub
 
-## 1. Bật dữ liệu chung (giáo viên và học sinh thấy cùng dữ liệu)
-1. Tạo tài khoản miễn phí tại https://supabase.com và tạo một project.
-2. Vào SQL Editor, dán nội dung file `supabase/schema.sql`, bấm Run.
-3. Vào Project Settings > API, copy `Project URL` và `anon public key`.
-4. Copy `.env.example` thành `.env.local` rồi điền hai giá trị đó:
-   EXPO_PUBLIC_SUPABASE_URL=...
-   EXPO_PUBLIC_SUPABASE_ANON_KEY=...
-5. Khi deploy, điền cùng hai biến này trong Netlify: Site settings > Environment variables.
+> **Link Production chính thức (Cloudflare Workers):**
+> **`https://app-10t4.vuminhquan2011ct.workers.dev`**
+>
+> Hệ thống hiện chạy trên **Cloudflare Workers Static Assets** (`wrangler.json` + `public/_headers`) kết hợp **Supabase Backend** và **Shield v3 FORTRESS** (`EXPO_PUBLIC_SERVER_SECURITY_MODE=1`). Không còn sử dụng Vercel hay Netlify cho bản chính thức.
 
-Nếu chưa điền, app vẫn chạy bằng dữ liệu lưu trên từng máy.
+---
 
-Lưu ý: bảng đang cho phép ai có link đều đọc và ghi được. Phù hợp để thử trong lớp, chưa phù hợp cho dữ liệu nhạy cảm.
+## 1. Tự động Deploy GitHub → Cloudflare Workers (Khuyến nghị)
 
-## 2. Link công khai tự cập nhật khi bạn sửa code
-1. Tạo kho trên GitHub (trống), rồi trong thư mục app-10t4 chạy:
-   git remote add origin https://github.com/TEN-BAN/TEN-KHO.git
-   git add .
-   git commit -m "Quan ly lop 10T4"
-   git push -u origin master
-2. Vào https://app.netlify.com > Add new site > Import from Git > chọn kho vừa tạo.
-   Netlify tự đọc `netlify.toml` (lệnh build, thư mục dist).
-3. Từ đó, mỗi lần sửa code trong VS Code và `git push`, Netlify tự build và đăng bản mới trong 1 đến 3 phút.
+Dự án đã có sẵn GitHub Actions workflow tại [`.github/workflows/deploy-cloudflare.yml`](.github/workflows/deploy-cloudflare.yml). Mỗi khi bạn push code lên nhánh `main` (hoặc bấm **Run workflow** thủ công trong tab **Actions**), GitHub sẽ tự động:
+1. Cài dependencies (`npm ci`) và chạy toàn bộ TypeScript + unit tests (`tsc`, `core`, `saved-search`, `ship`).
+2. Build bản web sạch (`npx expo export --platform web`) với `EXPO_PUBLIC_SERVER_SECURITY_MODE=1` (tuyệt đối không đưa khóa Drive vào client bundle).
+3. Quét kiểm tra chống rò rỉ bí mật trong `dist/` và xác nhận `dist/_headers` có đầy đủ `Content-Security-Policy` & `max-age=0, must-revalidate`.
+4. Deploy lên **`https://app-10t4.vuminhquan2011ct.workers.dev`** qua `cloudflare/wrangler-action@v3`.
+5. Chạy Live Smoke Check xác nhận `HTTP 200` + header `Content-Security-Policy`.
 
-## 3. Khi đang code
-Chạy `npx expo start --web`. Lưu file là trình duyệt tự tải lại ngay.
+### Cài đặt 2 GitHub Secrets (làm duy nhất 1 lần)
 
-## 4. Đăng thủ công không qua GitHub
-Chạy `npm run deploy` (cần đăng nhập Netlify lần đầu).
+Vào kho GitHub của dự án → **Settings → Secrets and variables → Actions → New repository secret** và thêm đủ **2 secrets**:
+
+| Tên Secret | Cách lấy |
+| --- | --- |
+| `CLOUDFLARE_API_TOKEN` | Mở [Cloudflare Dashboard](https://dash.cloudflare.com) (đúng tài khoản `vuminhquan2011ct`) → **My Profile → API Tokens → Create Token** → chọn template **Edit Cloudflare Workers** → tạo và dán token vào đây. |
+| `CLOUDFLARE_ACCOUNT_ID` | Ở [Cloudflare Dashboard](https://dash.cloudflare.com) (tài khoản `vuminhquan2011ct`) → **Workers & Pages** → nhìn cột bên phải mục **Account ID** (chuỗi 32 ký tự hex). |
+
+*(Tùy chọn)* Trong tab **Variables** (Repository variables), có thể đặt `EXPO_PUBLIC_SUPABASE_URL` và `EXPO_PUBLIC_SUPABASE_ANON_KEY` nếu muốn ghi đè cấu hình mặc định. **Tuyệt đối không** tạo biến public chứa khóa bí mật Google Apps Script / Drive trên GitHub hay `.env.local`.
+
+### Cách đẩy cập nhật hằng ngày (qua GitHub Actions)
+
+```bash
+# Đẩy GitHub (main) + Supabase Backend, để GitHub Actions tự build & deploy Cloudflare:
+npm run up -- --via-github
+
+# Hoặc chỉ đẩy code lên GitHub:
+git add -A
+git commit -m "cap nhat giao dien"
+git push origin main
+```
+
+---
+
+## 2. Deploy trực tiếp 1 lệnh từ máy tính (`npm run up`)
+
+Nếu muốn build và deploy Cloudflare ngay từ máy tính cùng lúc với GitHub & Supabase:
+
+```bash
+# Full auto (Shield v3 Guard -> Tests -> GitHub -> Supabase -> Build dist/ -> Cloudflare -> Live Smoke)
+npm run up
+
+# Chế độ nhanh (bỏ qua 4 Edge Functions nếu supabase/functions/ không đổi)
+npm run up:fast
+
+# Chạy kiểm tra trước khi đẩy thật (không push/deploy)
+npm run up -- --dry-run
+```
+
+### Lưu ý khi Wrangler cục bộ đăng nhập nhầm tài khoản Cloudflare
+
+Nếu chạy `npm run up` cục bộ mà thấy URL không phải `https://app-10t4.vuminhquan2011ct.workers.dev` (ví dụ bị đẩy sang `lop10t4-fpt.workers.dev`), `scripts/ship.mjs` sẽ cảnh báo ngay. Hãy đổi tài khoản Wrangler cục bộ:
+
+```bash
+npx wrangler logout
+npx wrangler login
+```
+
+Đăng nhập lại bằng đúng tài khoản Cloudflare sở hữu subdomain `vuminhquan2011ct.workers.dev`, hoặc dùng `npm run up -- --via-github` để giao việc deploy Cloudflare cho GitHub Actions.
+
+---
+
+## 3. Cấu hình môi trường cục bộ (`.env.local`) & Khi đang code
+
+1. Sao chép `.env.example` thành `.env.local` và điền:
+   ```env
+   EXPO_PUBLIC_SUPABASE_URL=https://srvpvlpvwgfiaogsaiiq.supabase.co
+   EXPO_PUBLIC_SUPABASE_ANON_KEY=<SUPABASE_PUBLISHABLE_KEY>
+   EXPO_PUBLIC_SERVER_SECURITY_MODE=1
+   EXPO_PUBLIC_DRIVE_FOLDER_ID=1mjTLnW1ztWKD2PvKJ0aW8uowiLD5eR_D
+   EXPO_PUBLIC_DRIVE_FOLDER_NAME=K8T4_app
+   ```
+2. Chạy dev web cục bộ:
+   ```bash
+   npx expo start --web
+   ```
+3. Chi tiết cấu hình Supabase Edge Functions, Secrets, CORS (`https://app-10t4.vuminhquan2011ct.workers.dev`) và Google Apps Script xem thêm tại [`supabase/DEPLOY_P0B_AND_APPS_SCRIPT.md`](supabase/DEPLOY_P0B_AND_APPS_SCRIPT.md).

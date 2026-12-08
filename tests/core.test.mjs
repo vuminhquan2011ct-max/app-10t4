@@ -1048,13 +1048,18 @@ describe('supabase/functions/_shared/crypto.ts & cors.ts (P0-B parity)', () => {
   });
 
   it('enforces strict CORS origin allowlist & blocks disallowed origins on preflight', () => {
-    // Default allowed origins
-    assert.equal(edgeCors.isOriginAllowed('https://app-10t4.vercel.app'), true);
+    const primaryProdOrigin = 'https://app-10t4.vuminhquan2011ct.workers.dev';
+
+    // Default allowed origins (real production Cloudflare origin MUST be first)
+    assert.equal(edgeCors.DEFAULT_ALLOWED_ORIGINS[0], primaryProdOrigin);
+    assert.equal(edgeCors.isOriginAllowed(primaryProdOrigin), true);
+    assert.equal(edgeCors.isOriginAllowed('https://app-10t4.lop10t4-fpt.workers.dev'), true);
     assert.equal(edgeCors.isOriginAllowed('http://localhost:8081'), true);
     assert.equal(edgeCors.isOriginAllowed('http://localhost:19006'), true);
+    assert.equal(edgeCors.isOriginAllowed('https://app-10t4.vercel.app'), false);
 
-    const allowedHeaders = edgeCors.buildCorsHeaders('https://app-10t4.vercel.app');
-    assert.equal(allowedHeaders['Access-Control-Allow-Origin'], 'https://app-10t4.vercel.app');
+    const allowedHeaders = edgeCors.buildCorsHeaders(primaryProdOrigin);
+    assert.equal(allowedHeaders['Access-Control-Allow-Origin'], primaryProdOrigin);
     assert.equal(allowedHeaders.Vary, 'Origin');
 
     // Custom ALLOWED_ORIGINS CSV
@@ -1072,12 +1077,12 @@ describe('supabase/functions/_shared/crypto.ts & cors.ts (P0-B parity)', () => {
     const okPreflight = edgeCors.handleCorsPreflight(
       new Request('https://fn.local/pro-vault-verify', {
         method: 'OPTIONS',
-        headers: { Origin: 'https://app-10t4.vercel.app' },
+        headers: { Origin: primaryProdOrigin },
       }),
     );
     assert.ok(okPreflight);
     assert.equal(okPreflight.status, 204);
-    assert.equal(okPreflight.headers.get('Access-Control-Allow-Origin'), 'https://app-10t4.vercel.app');
+    assert.equal(okPreflight.headers.get('Access-Control-Allow-Origin'), primaryProdOrigin);
 
     const badPreflight = edgeCors.handleCorsPreflight(
       new Request('https://fn.local/pro-vault-verify', {

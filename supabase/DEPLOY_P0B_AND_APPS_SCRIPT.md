@@ -1,6 +1,6 @@
 # Hướng dẫn triển khai bảo mật `P0-B` (Supabase Edge Functions) & Cập nhật Google Apps Script
 
-> **Đảm bảo Zero Regression**: Hiện tại ứng dụng chạy mặc định với `EXPO_PUBLIC_SERVER_SECURITY_MODE=0` nên mọi tính năng trên Vercel & App vẫn hoạt động bình thường 100%. Bạn chỉ cần làm lần lượt **Phần A** (1 phút) rồi **Phần B** (5 phút) khi sẵn sàng chuyển sang kiến trúc bảo mật cấp Production hoàn chỉnh.
+> **Production Shield v3 FORTRESS**: Ứng dụng Production chạy tại **`https://app-10t4.vuminhquan2011ct.workers.dev`** (Cloudflare Workers, tự động deploy từ GitHub Actions qua `.github/workflows/deploy-cloudflare.yml`) với `EXPO_PUBLIC_SERVER_SECURITY_MODE=1` bắt buộc (fail-closed). Hãy thực hiện lần lượt **Phần A** (1 phút) rồi **Phần B** (5 phút) để khóa kín toàn bộ Google Apps Script & Supabase Edge Functions.
 
 ---
 
@@ -79,18 +79,19 @@ npx supabase secrets set \
   DRIVE_FOLDER_NAME="K8T4_app" \
   SECURITY_HASH_PEPPER="<CHUOI_64_HEX_NGAU_NHIEN>" \
   PRO_VAULT_SIGNING_SECRET="<CHUOI_64_HEX_NGAU_NHIEN>" \
-  ALLOWED_ORIGINS="https://app-10t4.vercel.app"
+  ALLOWED_ORIGINS="https://app-10t4.vuminhquan2011ct.workers.dev"
 ```
 *(Ghi chú: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, và `SUPABASE_SERVICE_ROLE_KEY` được Supabase tự động cấp sẵn cho Edge Functions.)*
 
-### Bước 5: Deploy cả 3 Edge Functions
+### Bước 5: Deploy cả 4 Edge Functions
 ```bash
-# pro-vault-verify & auth-gateway cần gọi trước/ngoài phiên JWT nên dùng --no-verify-jwt
-npx supabase functions deploy pro-vault-verify --no-verify-jwt
-npx supabase functions deploy auth-gateway --no-verify-jwt
+# pro-vault-verify, auth-gateway & security-trap cần gọi trước/ngoài phiên JWT nên dùng --no-verify-jwt
+npx supabase functions deploy pro-vault-verify --no-verify-jwt --use-api --yes
+npx supabase functions deploy auth-gateway --no-verify-jwt --use-api --yes
+npx supabase functions deploy security-trap --no-verify-jwt --use-api --yes
 
 # drive-proxy bắt buộc JWT hợp lệ (Authorization: Bearer <token>)
-npx supabase functions deploy drive-proxy
+npx supabase functions deploy drive-proxy --use-api --yes
 ```
 
 ### Bước 6: Kiểm tra nhanh (Smoke Test)
@@ -107,10 +108,12 @@ curl -i -X POST "https://<PROJECT_REF>.supabase.co/functions/v1/drive-proxy" \
   -d '{"action":"delete","payload":{"fileId":"invalid"}}'
 ```
 
-### Bước 7: Kích hoạt trên Vercel (`EXPO_PUBLIC_SERVER_SECURITY_MODE=1`)
-1. Vào **Vercel Dashboard → Project `app-10t4` → Settings → Environment Variables**.
-2. Thêm biến: `EXPO_PUBLIC_SERVER_SECURITY_MODE` = `1` *(Production & Preview)*.
-3. Bấm **Redeploy** bản mới nhất và kiểm tra đăng nhập, Gói Pro, và tải ảnh Drive hoạt động trơn tru.
+### Bước 7: Kích hoạt Tự động Deploy GitHub → Cloudflare Workers (`https://app-10t4.vuminhquan2011ct.workers.dev`)
+1. Vào **GitHub Repo → Settings → Secrets and variables → Actions → New repository secret** và thêm đủ **2 GitHub Secrets**:
+   - `CLOUDFLARE_API_TOKEN`: Token quyền **Edit Cloudflare Workers** tạo trong Cloudflare Dashboard của tài khoản `vuminhquan2011ct`.
+   - `CLOUDFLARE_ACCOUNT_ID`: Account ID của tài khoản Cloudflare `vuminhquan2011ct` (xem tại **Cloudflare Dashboard → Workers & Pages → Account ID**).
+2. Workflow [`.github/workflows/deploy-cloudflare.yml`](../.github/workflows/deploy-cloudflare.yml) luôn ép `EXPO_PUBLIC_SERVER_SECURITY_MODE: '1'`, tự kiểm tra chống rò rỉ bí mật trong `dist/` + CSP trong `dist/_headers`, deploy lên **`https://app-10t4.vuminhquan2011ct.workers.dev`**, và chạy Live Smoke Check (`HTTP 200` + `Content-Security-Policy`).
+3. Push lên nhánh `main` (hoặc chạy `npm run up -- --via-github`) và kiểm tra đăng nhập, Gói Pro, và tải/xoá ảnh Drive hoạt động trơn tru trên `https://app-10t4.vuminhquan2011ct.workers.dev`.
 4. *(Dọn dẹp sau khi đã xác nhận 100% ổn định)*:
-   - Xoá biến `EXPO_PUBLIC_DRIVE_API_KEY` khỏi Vercel để trình duyệt không còn chứa khóa Apps Script.
+   - Đảm bảo `.env.local` và GitHub Variables/Secrets **không** chứa biến public khóa Drive (`EXPO_PUBLIC_DRIVE_API_KEY` / `EXPO_PUBLIC_DRIVE_API_URL`) để trình duyệt không bao giờ chứa khóa Apps Script.
    - Chạy `DELETE FROM public.class_state WHERE id = 'class10t4_accounts_v1';` trong Supabase SQL Editor để xoá sạch bản sao bảng tài khoản cũ.

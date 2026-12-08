@@ -26,7 +26,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const PROJECT_ROOT = path.resolve(__dirname, '..');
-export const CLOUDFLARE_LIVE_URL = 'https://app-10t4.lop10t4-fpt.workers.dev';
+export const DEFAULT_CF_URL = 'https://app-10t4.vuminhquan2011ct.workers.dev';
+export const CLOUDFLARE_LIVE_URL = DEFAULT_CF_URL;
+export const EXPECTED_CF_ACCOUNT_SUBDOMAIN = 'vuminhquan2011ct.workers.dev';
 
 export const SUPABASE_FUNCTIONS = [
   { name: 'pro-vault-verify', noVerifyJwt: true },
@@ -197,6 +199,7 @@ export function parseCliArgs(argv = []) {
     noGit: false,
     noSupabase: false,
     noCloudflare: false,
+    viaGithub: false,
     skipChecks: false,
     noVerify: false,
     dryRun: false,
@@ -218,6 +221,8 @@ export function parseCliArgs(argv = []) {
       opts.noSupabase = true;
     } else if (arg === '--no-cloudflare') {
       opts.noCloudflare = true;
+    } else if (arg === '--via-github') {
+      opts.viaGithub = true;
     } else if (arg === '--skip-checks') {
       opts.skipChecks = true;
     } else if (arg === '--no-verify') {
@@ -574,6 +579,7 @@ export function detectChangedAreas(filePaths) {
       found.add('backend');
     } else if (
       p.startsWith('scripts/') ||
+      p.startsWith('.github/') ||
       p === 'wrangler.json' ||
       p === 'vercel.json' ||
       p === 'netlify.toml' ||
@@ -683,9 +689,62 @@ export function parseWranglerDeployOutput(output) {
   const versionMatch = clean.match(/Current Version ID:\s*([0-9a-f-]+)/i);
 
   return {
-    url: urlMatch ? urlMatch[0] : CLOUDFLARE_LIVE_URL,
+    url: urlMatch ? urlMatch[0] : DEFAULT_CF_URL,
     versionId: versionMatch ? versionMatch[1] : null,
   };
+}
+
+export function checkCloudflareAccountUrl(deployedUrl, expectedUrl = DEFAULT_CF_URL) {
+  const normalize = (raw) => String(raw ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  const actual = normalize(deployedUrl);
+  const expected = normalize(expectedUrl);
+  const expectedHost = expected.replace(/^https?:\/\//, '').split('/')[0];
+  const actualHost = actual ? actual.replace(/^https?:\/\//, '').split('/')[0] : '';
+
+  if (!actualHost) {
+    return {
+      ok: false,
+      isMismatch: true,
+      actualUrl: '',
+      expectedUrl,
+      actualHost: '',
+      expectedHost,
+      reason: `Không đọc được URL từ wrangler deploy (mong đợi ${expectedUrl}).`,
+    };
+  }
+
+  const matchesProduction =
+    actualHost === expectedHost ||
+    actualHost === EXPECTED_CF_ACCOUNT_SUBDOMAIN ||
+    actualHost.endsWith(`.${EXPECTED_CF_ACCOUNT_SUBDOMAIN}`);
+
+  return {
+    ok: matchesProduction,
+    isMismatch: !matchesProduction,
+    actualUrl: String(deployedUrl).trim().replace(/\/+$/, ''),
+    expectedUrl,
+    actualHost,
+    expectedHost,
+    reason: matchesProduction
+      ? ''
+      : `Wrangler cục bộ đang đăng nhập NHẦM tài khoản Cloudflare (${actualHost} != ${expectedHost})!`,
+  };
+}
+
+export function formatWrongCloudflareAccountLines(deployedUrl, expectedUrl = DEFAULT_CF_URL, c) {
+  const paint = c || createPalette(false);
+  return [
+    paint.bold(paint.red('!  CẢNH BÁO: WRANGLER ĐĂNG NHẬP NHẦM TÀI KHOẢN CLOUDFLARE!')),
+    '---',
+    `${paint.yellow('Đã deploy nhầm  :')} ${paint.red(deployedUrl || '(không rõ)')}`,
+    `${paint.yellow('Production thật :')} ${paint.brightGreen(expectedUrl)}`,
+    '---',
+    paint.bold(paint.yellow('CÁCH SỬA NGAY (chọn 1 trong 2):')),
+    `  1. Đổi tài khoản Wrangler cục bộ sang vuminhquan2011ct:`,
+    `     ${paint.cyan('npx wrangler logout')} -> ${paint.cyan('npx wrangler login')}`,
+    `  2. Hoặc dùng GitHub Actions tự deploy khi push main (khuyến nghị):`,
+    `     ${paint.cyan('npm run up -- --via-github')} (hoặc git push origin main)`,
+  ];
 }
 
 /* ---------- OS-Safe Process Spawning (Zero Shell Injection on Windows) ---------- */
@@ -847,7 +906,7 @@ async function fetchWithRetry(url, init, { attempts = 2, delayMs = 1500 } = {}) 
 }
 
 export async function runLiveSmokeVerification({
-  cfUrl = CLOUDFLARE_LIVE_URL,
+  cfUrl = DEFAULT_CF_URL,
   supabaseUrl = '',
   supabaseAnonKey = '',
   checkCloudflare = true,
@@ -977,8 +1036,10 @@ export async function runLiveSmokeVerification({
 export function formatHelpText() {
   return [
     'CÁCH DÙNG — SHIP 10T4 (1-Command Auto-Deploy: GitHub + Supabase + Cloudflare)',
+    `  Production URL: ${DEFAULT_CF_URL}`,
     '',
     '  npm run up                             Đẩy thẳng TẤT CẢ (GitHub + 4 Supabase Functions + SQL + Cloudflare + Verify)',
+    '  npm run up -- --via-github             Push GitHub + Supabase, để GitHub Actions tự build & deploy Cloudflare',
     '  npm run up:fast                        Chế độ nhanh (bỏ qua 4 Edge Functions nếu supabase/functions/ không đổi)',
     '  npm run up -- -m "sua lich hoc"        Đẩy thẳng tất cả với ghi chú commit tùy chỉnh',
     '  npm run capnhat:cf                     Chỉ build web (dist/) & deploy lên Cloudflare',
@@ -988,6 +1049,7 @@ export function formatHelpText() {
     'CÁC CỜ HỖ TRỢ:',
     '  -m, --message "<ghi chú>"              Ghi chú commit tùy chỉnh (mặc định tự sinh thông minh theo vùng thay đổi)',
     '  --fast, -f                             Chế độ nhanh: chỉ deploy Supabase Edge Functions khi có thay đổi',
+    '  --via-github                           Bỏ qua wrangler deploy cục bộ; để GitHub Actions tự deploy khi push main',
     '  --sql <đường_dẫn.sql>                  Chỉ định thêm file SQL migration chạy lên Supabase (có thể lặp lại)',
     '  --no-git                               Bỏ qua bước commit & push GitHub',
     '  --no-supabase                          Bỏ qua bước Supabase (SQL & 4 Edge Functions)',
@@ -1042,9 +1104,11 @@ export async function runShip(argv = process.argv.slice(2)) {
 
   const modeLabel = options.dryRun
     ? c.magenta('DRY-RUN (chỉ kiểm tra, KHÔNG đẩy code)')
-    : options.fast
-      ? c.yellow('FAST (thông minh — bỏ qua Functions không đổi)')
-      : c.brightGreen('FULL AUTO (đẩy thẳng GitHub + Supabase + Cloudflare)');
+    : options.viaGithub
+      ? c.cyan('VIA-GITHUB (GitHub + Supabase -> GitHub Actions deploy CF)')
+      : options.fast
+        ? c.yellow('FAST (thông minh — bỏ qua Functions không đổi)')
+        : c.brightGreen('FULL AUTO (đẩy thẳng GitHub + Supabase + Cloudflare)');
 
   console.log('');
   console.log(
@@ -1083,7 +1147,9 @@ export async function runShip(argv = process.argv.slice(2)) {
     commitMessage: '',
     supabaseFunctionsSummary: options.noSupabase ? 'Bỏ qua' : '0/4',
     sqlAppliedCount: 0,
-    cloudflareUrl: CLOUDFLARE_LIVE_URL,
+    cloudflareUrl: DEFAULT_CF_URL,
+    deployedCloudflareUrl: '',
+    wrongCloudflareAccount: false,
     cloudflareVersionId: '',
     gasChanged: false,
     gasCopiedToClipboard: false,
@@ -1267,16 +1333,25 @@ export async function runShip(argv = process.argv.slice(2)) {
     `    ${c.dim('·')} Cloudflare     : ${
       options.noCloudflare
         ? c.dim('Bỏ qua (--no-cloudflare)')
-        : c.cyan('Build dist/ + Audit CSP + wrangler deploy')
+        : options.viaGithub
+          ? c.cyan(`GitHub Actions auto-deploy -> ${DEFAULT_CF_URL}`)
+          : c.cyan(`Build dist/ + Audit CSP + wrangler deploy -> ${DEFAULT_CF_URL}`)
     }`,
   );
+  if (options.viaGithub && options.noGit) {
+    console.log(
+      `    ${c.yellow('!')} Lưu ý: đang bật cả --via-github và --no-git — GitHub Actions chỉ chạy khi có push lên main!`,
+    );
+  }
   console.log(
     `    ${c.dim('·')} Live Verify    : ${
       options.dryRun
         ? c.dim('Bỏ qua (--dry-run)')
         : options.noVerify
           ? c.dim('Bỏ qua (--no-verify)')
-          : c.cyan('Cloudflare HTTP 200/CSP + Supabase security-trap CORS')
+          : options.viaGithub
+            ? c.cyan('Supabase security-trap CORS (CF smoke tự chạy trong GitHub Actions)')
+            : c.cyan('Cloudflare HTTP 200/CSP + Supabase security-trap CORS')
     }`,
   );
 
@@ -1598,6 +1673,11 @@ export async function runShip(argv = process.argv.slice(2)) {
   if (options.noCloudflare) {
     console.log(`  ${c.dim('–')} Bỏ qua Web Export (--no-cloudflare)`);
     setStage('build', 'skip', 'Bỏ qua (--no-cloudflare)', performance.now() - s5Start);
+  } else if (options.viaGithub) {
+    console.log(
+      `  ${c.dim('–')} Bỏ qua Web Export cục bộ (--via-github — GitHub Actions sẽ tự build dist/ sạch)`,
+    );
+    setStage('build', 'skip', 'GitHub Actions (--via-github)', performance.now() - s5Start);
   } else if (options.dryRun) {
     console.log(`  ${c.magenta('[DRY-RUN]')} Sẽ chạy: npx expo export --platform web`);
     if (fs.existsSync(distDir)) {
@@ -1653,9 +1733,14 @@ export async function runShip(argv = process.argv.slice(2)) {
   if (options.noCloudflare) {
     console.log(`  ${c.dim('–')} Bỏ qua Cloudflare Workers (--no-cloudflare)`);
     setStage('cloudflare', 'skip', 'Bỏ qua (--no-cloudflare)', performance.now() - s6Start);
+  } else if (options.viaGithub) {
+    console.log(
+      `  ${c.cyan('→')} Bỏ qua wrangler deploy cục bộ (--via-github): GitHub Actions (.github/workflows/deploy-cloudflare.yml) sẽ tự động deploy lên ${DEFAULT_CF_URL}`,
+    );
+    setStage('cloudflare', 'skip', 'GitHub Actions (--via-github)', performance.now() - s6Start);
   } else if (options.dryRun) {
     console.log(`  ${c.magenta('[DRY-RUN]')} Sẽ kiểm tra đăng nhập (npx wrangler whoami)`);
-    console.log(`  ${c.magenta('[DRY-RUN]')} Sẽ deploy: npx wrangler deploy -> ${CLOUDFLARE_LIVE_URL}`);
+    console.log(`  ${c.magenta('[DRY-RUN]')} Sẽ deploy: npx wrangler deploy -> ${DEFAULT_CF_URL}`);
     setStage('cloudflare', 'skip', '[DRY-RUN] wrangler deploy', performance.now() - s6Start);
   } else {
     const whoamiRes = await runCommand('npx', ['wrangler', 'whoami']);
@@ -1681,16 +1766,32 @@ export async function runShip(argv = process.argv.slice(2)) {
     }
 
     const parsedCf = parseWranglerDeployOutput(`${deployRes.stdout}\n${deployRes.stderr}`);
-    summaryMeta.cloudflareUrl = parsedCf.url;
+    const accountCheck = checkCloudflareAccountUrl(parsedCf.url, DEFAULT_CF_URL);
+    summaryMeta.deployedCloudflareUrl = parsedCf.url;
     summaryMeta.cloudflareVersionId = parsedCf.versionId || '';
     const s6Duration = performance.now() - s6Start;
     const verShort = summaryMeta.cloudflareVersionId
       ? summaryMeta.cloudflareVersionId.slice(0, 8)
       : 'live';
-    console.log(
-      `  ${c.green('✓')} Cloudflare live: ${c.cyan(summaryMeta.cloudflareUrl)} (version ${c.bold(verShort)}) (${c.dim(formatDuration(s6Duration))})`,
-    );
-    setStage('cloudflare', 'ok', `Live (ver ${verShort})`, s6Duration);
+
+    if (accountCheck.isMismatch) {
+      summaryMeta.wrongCloudflareAccount = true;
+      summaryMeta.cloudflareUrl = DEFAULT_CF_URL;
+      console.log('');
+      console.log(
+        renderBox(formatWrongCloudflareAccountLines(parsedCf.url, DEFAULT_CF_URL, c), {
+          width: 74,
+          borderColor: c.yellow,
+        }),
+      );
+      setStage('cloudflare', 'warn', `NHẦM TÀI KHOẢN (${verShort})`, s6Duration);
+    } else {
+      summaryMeta.cloudflareUrl = parsedCf.url;
+      console.log(
+        `  ${c.green('✓')} Cloudflare live: ${c.cyan(summaryMeta.cloudflareUrl)} (version ${c.bold(verShort)}) (${c.dim(formatDuration(s6Duration))})`,
+      );
+      setStage('cloudflare', 'ok', `Live (ver ${verShort})`, s6Duration);
+    }
   }
 
   /* ==========================================================================
@@ -1706,8 +1807,14 @@ export async function runShip(argv = process.argv.slice(2)) {
     console.log(`  ${c.dim('–')} Bỏ qua kiểm tra live (--no-verify)`);
     setStage('verify', 'skip', 'Bỏ qua (--no-verify)', performance.now() - s7Start);
   } else {
-    const checkCloudflare = !options.noCloudflare;
+    const checkCloudflare = !options.noCloudflare && !options.viaGithub;
     const checkSupabase = !options.noSupabase || Boolean(envAudit.supabaseUrl && envAudit.supabaseAnonKey);
+
+    if (options.viaGithub) {
+      console.log(
+        `  ${c.cyan('→')} Cloudflare smoke check sẽ tự chạy ở bước cuối GitHub Actions cho ${DEFAULT_CF_URL}`,
+      );
+    }
 
     const smoke = await runLiveSmokeVerification({
       cfUrl: summaryMeta.cloudflareUrl,
@@ -1785,6 +1892,12 @@ export async function runShip(argv = process.argv.slice(2)) {
   if (summaryMeta.cloudflareVersionId) {
     footerLines.push(`${c.dim('Cloudflare Ver :')} ${summaryMeta.cloudflareVersionId}`);
   }
+  if (summaryMeta.wrongCloudflareAccount) {
+    footerLines.push(`${c.yellow('Wrangler nhầm  :')} ${c.red(summaryMeta.deployedCloudflareUrl)}`);
+  }
+  if (options.viaGithub) {
+    footerLines.push(`${c.dim('GitHub Actions :')} ${c.cyan('Tự build & deploy Cloudflare khi push main')}`);
+  }
   footerLines.push(`${c.dim('Link Live      :')} ${c.brightGreen(summaryMeta.cloudflareUrl)}`);
 
   console.log('');
@@ -1804,11 +1917,13 @@ function formatStageRow(stage, c) {
   const icon =
     stage.status === 'ok'
       ? c.green('✓')
-      : stage.status === 'fail'
-        ? c.red('✗')
-        : stage.status === 'skip'
-          ? c.dim('–')
-          : c.dim('·');
+      : stage.status === 'warn'
+        ? c.yellow('!')
+        : stage.status === 'fail'
+          ? c.red('✗')
+          : stage.status === 'skip'
+            ? c.dim('–')
+            : c.dim('·');
 
   const labelCol = padRightVisible(stage.label, 22);
   const detailCol = padRightVisible(`${icon} ${stage.detail}`, 37);

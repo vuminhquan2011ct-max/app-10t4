@@ -23,14 +23,18 @@ import { describe, it } from 'node:test';
 import {
   auditDistDirectory,
   auditEnvLocalContent,
+  checkCloudflareAccountUrl,
   CLOUDFLARE_LIVE_URL,
+  DEFAULT_CF_URL,
   DEFAULT_SCAN_ROOTS,
   detectChangedAreas,
   detectSupabaseChanges,
+  EXPECTED_CF_ACCOUNT_SUBDOMAIN,
   extractErrorExcerpt,
   findForbiddenStagedFiles,
   FORBIDDEN_SECRET_SIGNATURES,
   formatDuration,
+  formatWrongCloudflareAccountLines,
   generateSmartCommitMessage,
   parseCliArgs,
   parseEnvFile,
@@ -211,6 +215,7 @@ describe('CLI Flag Parsing (parseCliArgs)', () => {
     assert.equal(opts.noGit, false);
     assert.equal(opts.noSupabase, false);
     assert.equal(opts.noCloudflare, false);
+    assert.equal(opts.viaGithub, false);
     assert.equal(opts.skipChecks, false);
     assert.equal(opts.noVerify, false);
     assert.equal(opts.dryRun, false);
@@ -228,6 +233,7 @@ describe('CLI Flag Parsing (parseCliArgs)', () => {
       '--no-git',
       '--no-supabase',
       '--no-cloudflare',
+      '--via-github',
       '--skip-checks',
       '--no-verify',
       '--dry-run',
@@ -242,6 +248,7 @@ describe('CLI Flag Parsing (parseCliArgs)', () => {
     assert.equal(opts.noGit, true);
     assert.equal(opts.noSupabase, true);
     assert.equal(opts.noCloudflare, true);
+    assert.equal(opts.viaGithub, true);
     assert.equal(opts.skipChecks, true);
     assert.equal(opts.noVerify, true);
     assert.equal(opts.dryRun, true);
@@ -372,20 +379,45 @@ describe('Supabase Migration & Change Detection', () => {
 /* ---------- 5. Wrangler Output, Command Safety & Formatting ---------- */
 
 describe('Wrangler Output, OS-Safe Command Invocation & Box Formatting', () => {
-  it('extracts live URL and Current Version ID from wrangler deploy stdout', () => {
+  it('extracts live URL and Current Version ID from wrangler deploy stdout and guards wrong Cloudflare account', () => {
+    assert.equal(DEFAULT_CF_URL, 'https://app-10t4.vuminhquan2011ct.workers.dev');
+    assert.equal(CLOUDFLARE_LIVE_URL, DEFAULT_CF_URL);
+    assert.equal(EXPECTED_CF_ACCOUNT_SUBDOMAIN, 'vuminhquan2011ct.workers.dev');
+
     const sample = [
       'Uploaded app-10t4 (3.21 sec)',
       'Deployed app-10t4 triggers (0.85 sec)',
-      '  https://app-10t4.lop10t4-fpt.workers.dev',
+      '  https://app-10t4.vuminhquan2011ct.workers.dev',
       'Current Version ID: 7c9e6679-7425-40de-944b-e07fc1f90ae7',
     ].join('\n');
 
     const parsed = parseWranglerDeployOutput(sample);
-    assert.equal(parsed.url, CLOUDFLARE_LIVE_URL);
+    assert.equal(parsed.url, DEFAULT_CF_URL);
     assert.equal(parsed.versionId, '7c9e6679-7425-40de-944b-e07fc1f90ae7');
 
+    const okAccount = checkCloudflareAccountUrl(parsed.url);
+    assert.equal(okAccount.ok, true);
+    assert.equal(okAccount.isMismatch, false);
+
+    // Wrong Cloudflare account detection (e.g., accidental lop10t4-fpt login)
+    const wrongSample = 'Deployed app-10t4\n  https://app-10t4.lop10t4-fpt.workers.dev\n';
+    const parsedWrong = parseWranglerDeployOutput(wrongSample);
+    assert.equal(parsedWrong.url, 'https://app-10t4.lop10t4-fpt.workers.dev');
+
+    const mismatch = checkCloudflareAccountUrl(parsedWrong.url);
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.isMismatch, true);
+    assert.match(mismatch.reason, /NHẦM tài khoản Cloudflare/);
+
+    const warningText = formatWrongCloudflareAccountLines(parsedWrong.url).join('\n');
+    assert.match(warningText, /npx wrangler logout/);
+    assert.match(warningText, /npx wrangler login/);
+    assert.match(warningText, /vuminhquan2011ct/);
+    assert.match(warningText, /--via-github/);
+    assert.match(warningText, /https:\/\/app-10t4\.vuminhquan2011ct\.workers\.dev/);
+
     const fallback = parseWranglerDeployOutput('Deployed successfully');
-    assert.equal(fallback.url, CLOUDFLARE_LIVE_URL);
+    assert.equal(fallback.url, DEFAULT_CF_URL);
     assert.equal(fallback.versionId, null);
   });
 
@@ -440,7 +472,25 @@ describe('End-to-End CLI --dry-run & --help', () => {
     assert.match(res.stdout, /Shield v3 Secret Leak Guard/);
     assert.match(res.stdout, /0 khóa bí mật/);
     assert.match(res.stdout, /DRY-RUN HOÀN TẤT/);
-    assert.match(res.stdout, /https:\/\/app-10t4\.lop10t4-fpt\.workers\.dev/);
+    assert.match(res.stdout, /https:\/\/app-10t4\.vuminhquan2011ct\.workers\.dev/);
+  });
+
+  it('supports --via-github in --dry-run mode, skipping local wrangler deploy for GitHub Actions', () => {
+    const res = spawnSync(
+      process.execPath,
+      [shipPath, '--dry-run', '--skip-checks', '--via-github'],
+      {
+        cwd: os.tmpdir(),
+        encoding: 'utf8',
+        timeout: 30_000,
+        env: { ...process.env, NO_COLOR: '1' },
+      },
+    );
+
+    assert.equal(res.status, 0, `Expected exit 0, got ${res.status}\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
+    assert.match(res.stdout, /GitHub Actions/);
+    assert.match(res.stdout, /--via-github/);
+    assert.match(res.stdout, /https:\/\/app-10t4\.vuminhquan2011ct\.workers\.dev/);
   });
 
   it('prints help text on --help and exits 1 on unknown flags', () => {
@@ -452,6 +502,8 @@ describe('End-to-End CLI --dry-run & --help', () => {
     assert.equal(helpRes.status, 0);
     assert.match(helpRes.stdout, /npm run up/);
     assert.match(helpRes.stdout, /--dry-run/);
+    assert.match(helpRes.stdout, /--via-github/);
+    assert.match(helpRes.stdout, /https:\/\/app-10t4\.vuminhquan2011ct\.workers\.dev/);
 
     const badRes = spawnSync(process.execPath, [shipPath, '--unknown-flag-xyz'], {
       cwd: os.tmpdir(),
@@ -460,5 +512,76 @@ describe('End-to-End CLI --dry-run & --help', () => {
     });
     assert.equal(badRes.status, 1);
     assert.match(badRes.stderr, /Cờ không hợp lệ/);
+  });
+});
+
+/* ---------- 7. GitHub Actions Cloudflare Auto-Deploy Workflow Guard ---------- */
+
+describe('GitHub Actions Cloudflare Auto-Deploy (.github/workflows/deploy-cloudflare.yml)', () => {
+  const workflowPath = path.join(PROJECT_ROOT, '.github', 'workflows', 'deploy-cloudflare.yml');
+
+  it('exists and enforces Shield v3 security, CSP audit, wrangler-action@v3, and live smoke checks', () => {
+    assert.ok(fs.existsSync(workflowPath), '.github/workflows/deploy-cloudflare.yml must exist');
+    const yml = fs.readFileSync(workflowPath, 'utf8');
+
+    // Triggers & concurrency
+    assert.match(yml, /\bpush\s*:/);
+    assert.match(yml, /\bmain\b/);
+    assert.match(yml, /\bworkflow_dispatch\s*:/);
+    assert.match(yml, /\bconcurrency\s*:/);
+    assert.match(yml, /group:\s*cloudflare-deploy/);
+    assert.match(yml, /cancel-in-progress:\s*true/);
+
+    // Node 22 + npm ci + quality checks
+    assert.match(yml, /actions\/checkout@v4/);
+    assert.match(yml, /actions\/setup-node@v4/);
+    assert.match(yml, /node-version:\s*['"]?22['"]?/);
+    assert.match(yml, /cache:\s*['"]?npm['"]?/);
+    assert.match(yml, /\bnpm ci\b/);
+    assert.match(yml, /npx tsc --noEmit/);
+    assert.match(yml, /\bnpm test\b/);
+    assert.match(yml, /node --test tests\/saved-search\.test\.mjs/);
+    assert.match(yml, /node --test tests\/ship\.test\.mjs/);
+
+    // Expo Web build + Shield v3 public env (ZERO Drive API key/URL env vars!)
+    assert.match(yml, /npx expo export --platform web/);
+    assert.match(yml, /EXPO_PUBLIC_SERVER_SECURITY_MODE:\s*['"]1['"]/);
+    assert.match(yml, /EXPO_PUBLIC_SUPABASE_URL:/);
+    assert.match(yml, /EXPO_PUBLIC_SUPABASE_ANON_KEY:/);
+    assert.match(yml, /EXPO_PUBLIC_DRIVE_FOLDER_ID:\s*['"]1mjTLnW1ztWKD2PvKJ0aW8uowiLD5eR_D['"]/);
+    assert.match(yml, /EXPO_PUBLIC_DRIVE_FOLDER_NAME:\s*['"]K8T4_app['"]/);
+
+    const forbiddenDriveKey = 'EXPO_PUBLIC_' + 'DRIVE_API_KEY';
+    const forbiddenDriveUrl = 'EXPO_PUBLIC_' + 'DRIVE_API_URL';
+    assert.equal(yml.includes(forbiddenDriveKey), false, `Workflow must NEVER include ${forbiddenDriveKey}`);
+    assert.equal(yml.includes(forbiddenDriveUrl), false, `Workflow must NEVER include ${forbiddenDriveUrl}`);
+
+    // Post-build leak & dist/_headers CSP + Cache-Control checks
+    assert.match(yml, /K8T4_SUPER_SECRET/);
+    assert.match(yml, /AKfycbx1T/);
+    assert.match(yml, /AKfycbxwqpfM/);
+    assert.match(yml, /_headers/);
+    assert.match(yml, /Content-Security-Policy/);
+    assert.match(yml, /max-age=0, must-revalidate/);
+
+    // Cloudflare Wrangler Action v3 with required GitHub Secrets
+    assert.match(yml, /uses:\s*cloudflare\/wrangler-action@v3/);
+    assert.match(yml, /apiToken:\s*\$\{\{\s*secrets\.CLOUDFLARE_API_TOKEN\s*\}\}/);
+    assert.match(yml, /accountId:\s*\$\{\{\s*secrets\.CLOUDFLARE_ACCOUNT_ID\s*\}\}/);
+    assert.match(yml, /workingDirectory:\s*\./);
+
+    // Live Smoke Check against real production Cloudflare URL
+    assert.match(yml, /https:\/\/app-10t4\.vuminhquan2011ct\.workers\.dev\//);
+    assert.match(yml, /content-security-policy/i);
+
+    // Never interpolate secrets directly inside `run:` shell commands
+    const runBlocks = yml.match(/^\s+run:\s*\|[\s\S]*?(?=\n\s+-\s+name:|\s*$)/gm) || [];
+    for (const block of runBlocks) {
+      assert.equal(
+        /\$\{\{\s*secrets\./.test(block),
+        false,
+        'Workflow run: blocks must never interpolate ${{ secrets.* }} directly into shell commands',
+      );
+    }
   });
 });
