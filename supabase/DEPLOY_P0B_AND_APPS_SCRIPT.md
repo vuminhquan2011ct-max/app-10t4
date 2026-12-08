@@ -79,9 +79,18 @@ npx supabase secrets set \
   DRIVE_FOLDER_NAME="K8T4_app" \
   SECURITY_HASH_PEPPER="<CHUOI_64_HEX_NGAU_NHIEN>" \
   PRO_VAULT_SIGNING_SECRET="<CHUOI_64_HEX_NGAU_NHIEN>" \
+  AUTH_WORK_SIGNING_SECRET="<CHUOI_64_HEX_NGAU_NHIEN_KHAC>" \
   ALLOWED_ORIGINS="https://app-10t4.vuminhquan2011ct.workers.dev"
 ```
 *(Ghi chú: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, và `SUPABASE_SERVICE_ROLE_KEY` được Supabase tự động cấp sẵn cho Edge Functions.)*
+
+#### Flood Shield v4 — chống "triệu tài khoản giả đăng nhập"
+- `AUTH_WORK_SIGNING_SECRET` (**bắt buộc** để bật thử thách Proof-of-Work). Tạo bằng:
+  `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
+  Nếu thiếu, app **vẫn đăng nhập bình thường** (fail-open), chỉ mất lớp thử thách — giới hạn đồng thời & cắt tải vẫn hoạt động.
+- `AUTH_ADMISSION_BUDGET_PER_MINUTE` (tùy chọn, mặc định `600`): số lượt gọi `auth-gateway`/phút/isolate trước khi bắt đầu thử thách.
+  Thang leo: `< 1x` bình thường → `≥ 1x` thử thách nhẹ → `≥ 2x` thử thách vừa → `≥ 4x` thử thách nặng + cắt tải.
+- Học sinh thật **không phải làm gì**: app tự giải thử thách (thường < 1 giây) rồi tự gửi lại.
 
 ### Bước 5: Deploy cả 4 Edge Functions
 ```bash

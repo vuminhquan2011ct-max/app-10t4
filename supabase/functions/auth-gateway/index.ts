@@ -22,6 +22,20 @@ import {
   rejectDisallowedOrigin,
 } from '../_shared/cors.ts';
 import {
+  consumeWorkTicketOnce,
+  difficultyForMode,
+  getInFlightHeavyOps,
+  isPlausibleLoginIdentifier,
+  issueWorkTicket,
+  recordAdmissionHit,
+  resolveAdmissionMode,
+  resolveAdmissionPolicy,
+  shouldRecordVerboseAudit,
+  tryAcquireAdmissionSlot,
+  verifyWorkSolution,
+  type AdmissionMode,
+} from '../_shared/admission-control.ts';
+import {
   derivePbkdf2Sha256Hex,
   hashPasswordV2,
   sha256Hex,
@@ -431,6 +445,19 @@ async function recordFailedInviteProbe(
   return { banned: false, bannedUntilMs: null };
 }
 
+const ADMISSION_GATED_ACTIONS = new Set(['login_by_id', 'register', 'verify_teacher_invite']);
+const KNOWN_ACTIONS = new Set([...ADMISSION_GATED_ACTIONS, 'upgrade_oauth_teacher']);
+const MAX_PASSWORD_INPUT_LENGTH = 256;
+
+type AdmissionContext = { mode: AdmissionMode };
+
+/**
+ * Flood Shield v4 front door. Runs BEFORE any database query or PBKDF2 work so a
+ * distributed fake-login flood (millions of IPs) can no longer exhaust CPU/DB:
+ * 1. Cheap structural rejects (unknown action, garbage IDs under pressure).
+ * 2. Global pressure posture -> signed proof-of-work challenge (`428 work_required`).
+ * 3. Per-isolate concurrency cap -> fast `503 server_busy` instead of a total outage.
+ */
 Deno.serve(async (req: Request) => {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
@@ -441,6 +468,109 @@ Deno.serve(async (req: Request) => {
   if (req.method !== 'POST') {
     return jsonCorsResponse(req, 405, { ok: false, error: 'method_not_allowed' });
   }
+
+  const bodyRes = await safeReadJsonBody(req, 32_768);
+  if (!bodyRes.ok) {
+    return jsonCorsResponse(req, bodyRes.status, { ok: false, error: bodyRes.error });
+  }
+  const body = bodyRes.body;
+  const action = typeof body.action === 'string' ? body.action.trim() : '';
+
+  if (!KNOWN_ACTIONS.has(action)) {
+    return jsonCorsResponse(req, 400, {
+      ok: false,
+      error: 'unknown_action',
+      message:
+        'Action phải là verify_teacher_invite, login_by_id, register hoặc upgrade_oauth_teacher.',
+    });
+  }
+
+  const identity = await extractClientIdentity(req, body);
+
+  // `upgrade_oauth_teacher` already requires a valid Supabase JWT: no anonymous flood surface.
+  if (!ADMISSION_GATED_ACTIONS.has(action)) {
+    return handleAuthGateway(req, body, identity, { mode: 'normal' });
+  }
+
+  const policy = resolveAdmissionPolicy();
+  const mode = resolveAdmissionMode({
+    globalHitsPerMinute: recordAdmissionHit(),
+    policy,
+    inFlight: getInFlightHeavyOps(),
+  });
+
+  // Under pressure, reject structurally impossible credentials with zero DB/crypto cost.
+  if (mode !== 'normal' && action === 'login_by_id') {
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (
+      !isPlausibleLoginIdentifier(body.loginId) ||
+      !password ||
+      password.length > MAX_PASSWORD_INPUT_LENGTH
+    ) {
+      return jsonCorsResponse(req, 400, {
+        ok: false,
+        error: 'invalid_credentials_format',
+        message: 'Mã ID / Email hoặc mật khẩu không đúng định dạng.',
+      });
+    }
+  }
+
+  const requiredDifficulty = difficultyForMode(mode);
+  if (requiredDifficulty > 0) {
+    const verdict = await verifyWorkSolution({
+      ticket: body.workTicket,
+      solution: body.workSolution,
+      binding: identity.ipHash,
+    });
+    const ticketStr = typeof body.workTicket === 'string' ? body.workTicket.trim() : '';
+    const solved = verdict.ok && consumeWorkTicketOnce(ticketStr);
+
+    if (!solved) {
+      const work = await issueWorkTicket({
+        difficulty: requiredDifficulty,
+        binding: identity.ipHash,
+      });
+      if (work) {
+        return jsonCorsResponse(req, 428, {
+          ok: false,
+          error: 'work_required',
+          work,
+          message: 'Hệ thống đang chống tấn công. Thiết bị đang xác minh, vui lòng chờ giây lát…',
+        });
+      }
+    }
+  }
+
+  const release = tryAcquireAdmissionSlot(policy.maxInFlight);
+  if (!release) {
+    return jsonCorsResponse(
+      req,
+      503,
+      {
+        ok: false,
+        error: 'server_busy',
+        message: 'Máy chủ đang quá tải do lưu lượng bất thường. Vui lòng thử lại sau vài giây.',
+      },
+      { 'Retry-After': '2' },
+    );
+  }
+
+  try {
+    return await handleAuthGateway(req, body, identity, { mode });
+  } finally {
+    release();
+  }
+});
+
+async function handleAuthGateway(
+  req: Request,
+  body: Record<string, unknown>,
+  identity: ClientIdentity,
+  admission: AdmissionContext,
+): Promise<Response> {
+  // Under sustained flood, skip tarpits (they pin isolate concurrency) and
+  // per-failure audit inserts (pure write amplification against Postgres).
+  const calm = shouldRecordVerboseAudit(admission.mode);
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim() ?? '';
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ?? '';
@@ -465,17 +595,11 @@ Deno.serve(async (req: Request) => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  const bodyRes = await safeReadJsonBody(req, 32_768);
-  if (!bodyRes.ok) {
-    return jsonCorsResponse(req, bodyRes.status, { ok: false, error: bodyRes.error });
-  }
-  const body = bodyRes.body;
-
   // 1. Check active 4D ban (`ip` + `device` + `fp`) on every incoming auth-gateway request.
   //    Shared classroom Wi-Fi safeguard: device/fingerprint bans ALWAYS block immediately;
   //    IP-only bans allow verified GVCN `teacher` credentials to proceed on `login_by_id`
   //    so one student triggering a school-Wi-Fi IP ban can never lock out the GVCN.
-  const identity = await extractClientIdentity(req, body);
+  //    (`body` & `identity` are parsed once by the Flood Shield v4 front door.)
   const ipHash = identity.ipHash;
 
   const deviceOnlyKeys = [identity.deviceBanKey, identity.fpBanKey].filter(
@@ -488,7 +612,7 @@ Deno.serve(async (req: Request) => {
   ]);
 
   if (deviceBan.banned) {
-    await recordSecurityEvent(privateClient, {
+    if (calm) await recordSecurityEvent(privateClient, {
       severity: 'warn',
       eventType: 'auth_gateway_banned_attempt',
       endpoint: 'auth-gateway',
@@ -500,7 +624,7 @@ Deno.serve(async (req: Request) => {
         bannedUntilMs: deviceBan.bannedUntilMs,
       },
     });
-    await applyTarpitDelay(1_600);
+    if (calm) await applyTarpitDelay(1_600);
     return jsonCorsResponse(req, 403, {
       ok: false,
       error: 'banned',
@@ -513,7 +637,7 @@ Deno.serve(async (req: Request) => {
 
   const incomingAction = typeof body.action === 'string' ? body.action.trim() : '';
   if (ipOnlyBan.banned && incomingAction !== 'login_by_id') {
-    await recordSecurityEvent(privateClient, {
+    if (calm) await recordSecurityEvent(privateClient, {
       severity: 'warn',
       eventType: 'auth_gateway_banned_attempt',
       endpoint: 'auth-gateway',
@@ -525,7 +649,7 @@ Deno.serve(async (req: Request) => {
         bannedUntilMs: ipOnlyBan.bannedUntilMs,
       },
     });
-    await applyTarpitDelay(1_600);
+    if (calm) await applyTarpitDelay(1_600);
     return jsonCorsResponse(req, 403, {
       ok: false,
       error: 'banned',
@@ -558,7 +682,7 @@ Deno.serve(async (req: Request) => {
         ipCapTemporary: true,
         detail: { incidentId, ipCount: ipRl.count, deviceCount: devRl?.count ?? null },
       });
-      await applyTarpitDelay(2_000);
+      if (calm) await applyTarpitDelay(2_000);
       return jsonCorsResponse(req, 403, {
         ok: false,
         error: 'banned',
@@ -605,7 +729,7 @@ Deno.serve(async (req: Request) => {
         userAgent: threat.userAgent,
       },
     });
-    await applyTarpitDelay(2_200);
+    if (calm) await applyTarpitDelay(2_200);
     return jsonCorsResponse(req, 403, {
       ok: false,
       error: 'banned',
@@ -735,7 +859,7 @@ Deno.serve(async (req: Request) => {
     // response for EVERY failed login OR non-GVCN account (preserving emergency GVCN
     // recovery ONLY when `account.kind === 'teacher'` AND `verify.ok === true`).
     if (ipOnlyBan.banned && (!account || !verify.ok || account.kind !== 'teacher')) {
-      await recordSecurityEvent(privateClient, {
+      if (calm) await recordSecurityEvent(privateClient, {
         severity: 'warn',
         eventType: 'auth_gateway_banned_attempt',
         endpoint: 'auth-gateway',
@@ -747,7 +871,7 @@ Deno.serve(async (req: Request) => {
           bannedUntilMs: ipOnlyBan.bannedUntilMs,
         },
       });
-      await applyTarpitDelay(1_600);
+      if (calm) await applyTarpitDelay(1_600);
       return jsonCorsResponse(req, 403, {
         ok: false,
         error: 'banned',
@@ -766,7 +890,7 @@ Deno.serve(async (req: Request) => {
       const nextAttempts = baseAttempts + 1;
       const nextIpTotal = ipLoginState.failedAttempts + 1;
 
-      await recordSecurityEvent(privateClient, {
+      if (calm) await recordSecurityEvent(privateClient, {
         severity: 'warn',
         eventType: 'login_failed',
         endpoint: 'auth-gateway',
@@ -1662,4 +1786,4 @@ Deno.serve(async (req: Request) => {
     message:
       'Action phải là verify_teacher_invite, login_by_id, register hoặc upgrade_oauth_teacher.',
   });
-});
+}

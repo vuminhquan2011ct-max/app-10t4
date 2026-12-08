@@ -50,7 +50,7 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "lint": "expo lint",
-    "test": "node --test tests/core.test.mjs tests/foundation-security.test.mjs",
+    "test": "node --test tests/core.test.mjs tests/foundation-security.test.mjs tests/flood-shield.test.mjs",
     "build:web": "expo export --platform web",
     "up": "node ./scripts/ship.mjs",
     "up:fast": "node ./scripts/ship.mjs --fast",

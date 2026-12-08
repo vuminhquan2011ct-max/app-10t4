@@ -18,6 +18,7 @@
 import { activateShieldLock, type ShieldLockCategory } from '@/lib/client-shield';
 import { getDeviceSecurityHeaders } from '@/lib/device-identity';
 import { reportNonFatal } from '@/lib/logger';
+import { parseWorkChallenge, solveWorkChallenge } from '@/lib/proof-of-work';
 import { isSupabaseConfigured, supabase, supabaseAnonKey, supabaseUrl } from '@/lib/supabase';
 
 const DEFAULT_EDGE_TIMEOUT_MS = 15_000;
@@ -355,6 +356,41 @@ export async function callDriveProxyRemote<T extends Record<string, unknown> = R
 
 /* ---------- 3. Auth Gateway (`auth-gateway`) ---------- */
 
+/**
+ * Flood Shield v4: when `auth-gateway` is under a distributed login flood it
+ * answers `428 work_required` with a signed proof-of-work challenge. Solve it
+ * transparently (UI stays responsive) and retry EXACTLY once, so real students
+ * still sign in while every bot request now costs real CPU.
+ */
+async function invokeAuthGatewayWithWork<T extends Record<string, unknown>>(
+  body: Record<string, unknown>,
+  context: string,
+): Promise<EdgeInvokeResult<T>> {
+  const options = { timeoutMs: DEFAULT_EDGE_TIMEOUT_MS, requireAuth: false, context };
+  const first = await invokeEdgeFunction<T>('auth-gateway', body, options);
+
+  if (first.status !== 428 || first.data?.error !== 'work_required') {
+    return first;
+  }
+
+  const challenge = parseWorkChallenge(first.data?.work);
+  if (!challenge) return first;
+
+  const workSolution = await solveWorkChallenge(challenge);
+  if (workSolution === null) {
+    return {
+      ...first,
+      error: 'Thiết bị xác minh quá lâu do hệ thống đang chống tấn công. Vui lòng thử lại.',
+    };
+  }
+
+  return invokeEdgeFunction<T>(
+    'auth-gateway',
+    { ...body, workTicket: challenge.ticket, workSolution },
+    { ...options, context: `${context}:work-retry` },
+  );
+}
+
 export type AuthGatewaySessionResponse = {
   ok: boolean;
   status: number;
@@ -381,7 +417,7 @@ export async function callAuthGatewayLogin(input: {
   password: string;
   _hp_field?: string;
 }): Promise<AuthGatewaySessionResponse> {
-  const res = await invokeEdgeFunction<{
+  const res = await invokeAuthGatewayWithWork<{
     ok?: boolean;
     access_token?: string;
     refresh_token?: string;
@@ -391,18 +427,13 @@ export async function callAuthGatewayLogin(input: {
     error?: string;
     message?: string;
   }>(
-    'auth-gateway',
     {
       action: 'login_by_id',
       loginId: input.loginId,
       password: input.password,
       ...(input._hp_field ? { _hp_field: input._hp_field } : {}),
     },
-    {
-      timeoutMs: DEFAULT_EDGE_TIMEOUT_MS,
-      requireAuth: false,
-      context: 'auth-gateway:login_by_id',
-    },
+    'auth-gateway:login_by_id',
   );
 
   const data = res.data;
@@ -432,7 +463,7 @@ export async function callAuthGatewayRegister(input: {
   teacherInviteCode?: string;
   _hp_field?: string;
 }): Promise<AuthGatewaySessionResponse> {
-  const res = await invokeEdgeFunction<{
+  const res = await invokeAuthGatewayWithWork<{
     ok?: boolean;
     access_token?: string;
     refresh_token?: string;
@@ -441,7 +472,6 @@ export async function callAuthGatewayRegister(input: {
     error?: string;
     message?: string;
   }>(
-    'auth-gateway',
     {
       action: 'register',
       role: input.role,
@@ -452,11 +482,7 @@ export async function callAuthGatewayRegister(input: {
       ...(input.teacherInviteCode ? { teacherInviteCode: input.teacherInviteCode } : {}),
       ...(input._hp_field ? { _hp_field: input._hp_field } : {}),
     },
-    {
-      timeoutMs: DEFAULT_EDGE_TIMEOUT_MS,
-      requireAuth: false,
-      context: 'auth-gateway:register',
-    },
+    'auth-gateway:register',
   );
 
   const data = res.data;
@@ -477,24 +503,19 @@ export async function callAuthGatewayVerifyTeacherInvite(
   code: string,
   options?: { consume?: boolean },
 ): Promise<AuthGatewayInviteResponse> {
-  const res = await invokeEdgeFunction<{
+  const res = await invokeAuthGatewayWithWork<{
     ok?: boolean;
     role?: 'teacher' | 'subject_teacher';
     reason?: string;
     error?: string;
     message?: string;
   }>(
-    'auth-gateway',
     {
       action: 'verify_teacher_invite',
       code,
       ...(options?.consume ? { consume: true } : {}),
     },
-    {
-      timeoutMs: DEFAULT_EDGE_TIMEOUT_MS,
-      requireAuth: false,
-      context: 'auth-gateway:verify_teacher_invite',
-    },
+    'auth-gateway:verify_teacher_invite',
   );
 
   const data = res.data;
