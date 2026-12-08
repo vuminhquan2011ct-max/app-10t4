@@ -24,6 +24,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, Platform } from 'react-native';
 
+import { reportNonFatal } from '@/lib/logger';
 import {
   broadcastLocalTabMessage,
   getRealtimeClientId,
@@ -35,11 +36,13 @@ import {
 import {
   CircuitOpenError,
   computeJitteredBackoffMs,
+  isTransientError,
   supabase,
   supabaseCircuitBreaker,
 } from '@/lib/supabase';
 
 import {
+  ClassStateConflictError,
   REMOTE_ROW_ID,
   fetchClassStateRemote,
   fetchClassStateUpdatedAtRemote,
@@ -71,6 +74,53 @@ function randomBetween(minMs: number, maxMs: number): number {
   return minMs + Math.floor(Math.random() * (maxMs - minMs));
 }
 
+function isPermanentDbGuardError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { code?: unknown; status?: unknown };
+  const code = typeof rec.code === 'string' ? rec.code.trim().toUpperCase() : '';
+  if (
+    code === '42501' ||
+    code === 'P0001' ||
+    code === '23514' ||
+    code === '23505' ||
+    code === '22P02' ||
+    code === 'PGRST301' ||
+    code === 'PGRST302'
+  ) {
+    return true;
+  }
+  if (typeof rec.status === 'number' && rec.status >= 400 && rec.status < 500 && rec.status !== 408 && rec.status !== 409 && rec.status !== 429) {
+    return true;
+  }
+  return false;
+}
+
+function isRetryablePushError(err: unknown): boolean {
+  if (err instanceof ClassStateConflictError) return true;
+  if (isPermanentDbGuardError(err)) return false;
+  if (isTransientError(err)) return true;
+  if (err && typeof err === 'object') {
+    const msg =
+      typeof (err as { message?: unknown }).message === 'string'
+        ? (err as { message: string }).message.toLowerCase()
+        : '';
+    if (msg.includes('load failed') || msg.includes('offline') || msg.includes('socket')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractSyncErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message.trim()) return err.message.trim();
+  if (err && typeof err === 'object') {
+    const rec = err as { message?: unknown; details?: unknown; hint?: unknown };
+    if (typeof rec.message === 'string' && rec.message.trim()) return rec.message.trim();
+    if (typeof rec.details === 'string' && rec.details.trim()) return rec.details.trim();
+  }
+  return 'Không có quyền thực hiện thay đổi này trên máy chủ.';
+}
+
 export type SyncStatus = 'local' | 'syncing' | 'synced' | 'offline';
 
 export function useRemoteSync(options: {
@@ -83,6 +133,7 @@ export function useRemoteSync(options: {
   onAccountsReset?: (resetAt: string) => void;
 }): {
   syncStatus: SyncStatus;
+  syncError: string | null;
   lastSyncedAt: string | null;
   hasPendingPush: boolean;
   pullNow: (pullOptions?: { conditional?: boolean }) => Promise<void>;
@@ -101,6 +152,7 @@ export function useRemoteSync(options: {
   const canPush = cloudActive && (allowAllRolesPush || canEdit);
 
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(cloudActive ? 'syncing' : 'local');
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [hasPendingPush, setHasPendingPush] = useState(false);
 
@@ -136,6 +188,14 @@ export function useRemoteSync(options: {
   const flushNowRef = useRef<(reason?: string, overrideState?: PersistedState) => Promise<void>>(
     async () => {},
   );
+  const scheduleCoalescedPullRef = useRef<
+    (opts?: {
+      minMs?: number;
+      maxMs?: number;
+      conditional?: boolean;
+      targetUpdatedAt?: string | null;
+    }) => void
+  >(() => {});
 
   const updateSyncStatus = useCallback((next: SyncStatus) => {
     if (syncStatusRef.current === next) return;
@@ -435,6 +495,7 @@ export function useRemoteSync(options: {
 
             if (hasFollowUpLocalEdits) {
               setPendingPush(true);
+              setSyncError(null);
               updateSyncStatus('syncing');
               if (!flushQueuedRef.current && !pushTimerRef.current) {
                 pushTimerRef.current = setTimeout(() => {
@@ -444,14 +505,32 @@ export function useRemoteSync(options: {
               }
             } else {
               setPendingPush(false);
+              setSyncError(null);
               updateSyncStatus('synced');
             }
-          } catch {
+          } catch (err) {
             failed = true;
             flushQueuedRef.current = null;
-            setPendingPush(true);
-            updateSyncStatus('offline');
-            scheduleRetryPush(false);
+            if (isRetryablePushError(err)) {
+              setPendingPush(true);
+              setSyncError('Mất kết nối máy chủ đồng bộ');
+              updateSyncStatus('offline');
+              scheduleRetryPush(false);
+            } else {
+              // Permanent Postgres / RLS / guard_class_state_mutation rejection (4xx / 42501 / P0001):
+              // halt infinite backoff retries, log diagnostics, surface real error, and reconcile from DB.
+              reportNonFatal(
+                'use-remote-sync',
+                err,
+                `flushNow:permanent:${nextReason ?? 'sync'}`,
+              );
+              setPendingPush(false);
+              retryAttemptRef.current = 0;
+              clearRetryTimer();
+              setSyncError(extractSyncErrorMessage(err));
+              updateSyncStatus('synced');
+              scheduleCoalescedPullRef.current({ minMs: 120, maxMs: 350, conditional: false });
+            }
           }
 
           if (!failed && flushQueuedRef.current) {
@@ -648,6 +727,10 @@ export function useRemoteSync(options: {
     [cloudActive, pullNow],
   );
 
+  useEffect(() => {
+    scheduleCoalescedPullRef.current = scheduleCoalescedPull;
+  }, [scheduleCoalescedPull]);
+
   // Clean up any pending retry or coalesced pull timer on unmount.
   useEffect(() => {
     return () => {
@@ -683,6 +766,8 @@ export function useRemoteSync(options: {
 
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let hiddenDormancyTimer: ReturnType<typeof setTimeout> | null = null;
+    let pgReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pgReconnectAttempt = 0;
     let pgChannel: ReturnType<typeof supabase.channel> | null = null;
     let disposed = false;
 
@@ -700,7 +785,15 @@ export function useRemoteSync(options: {
       }
     };
 
+    const clearPgReconnectTimer = () => {
+      if (pgReconnectTimer) {
+        clearTimeout(pgReconnectTimer);
+        pgReconnectTimer = null;
+      }
+    };
+
     const detachPgChannel = () => {
+      clearPgReconnectTimer();
       const ch = pgChannel;
       pgChannel = null;
       realtimeSubscribedRef.current = false;
@@ -745,8 +838,26 @@ export function useRemoteSync(options: {
 
     const myClientId = getRealtimeClientId();
 
+    const schedulePgReconnect = () => {
+      if (disposed || pgReconnectTimer || !isLeaderRef.current || !isForegroundRef.current) return;
+      const backoff = computeJitteredBackoffMs(pgReconnectAttempt, {
+        baseMs: 2_000,
+        maxMs: 60_000,
+        jitterRatio: 0.35,
+      });
+      const circuitRemaining = supabaseCircuitBreaker.getSnapshot().remainingMs;
+      const delayMs = Math.max(backoff, circuitRemaining);
+      pgReconnectAttempt = Math.min(pgReconnectAttempt + 1, 8);
+      pgReconnectTimer = setTimeout(() => {
+        pgReconnectTimer = null;
+        if (disposed || !isLeaderRef.current || !isForegroundRef.current) return;
+        attachPgChannelIfLeader();
+      }, delayMs);
+    };
+
     const attachPgChannelIfLeader = () => {
       if (disposed || !isLeaderRef.current || !isForegroundRef.current || pgChannel) return;
+      clearPgReconnectTimer();
       const ch = supabase
         .channel(`class10t4-pg-${myClientId}`)
         .on(
@@ -796,11 +907,14 @@ export function useRemoteSync(options: {
         .subscribe((status) => {
           if (pgChannel !== ch) return;
           if (status === 'SUBSCRIBED') {
+            pgReconnectAttempt = 0;
+            clearPgReconnectTimer();
             realtimeSubscribedRef.current = true;
             scheduleNextPoll();
           } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-            realtimeSubscribedRef.current = false;
+            detachPgChannel();
             scheduleNextPoll();
+            schedulePgReconnect();
           }
         });
       pgChannel = ch;
@@ -934,6 +1048,8 @@ export function useRemoteSync(options: {
         isForegroundRef.current = document.visibilityState !== 'hidden';
         supabaseCircuitBreaker.reset();
         pullErrorAttemptRef.current = 0;
+        pgReconnectAttempt = 0;
+        clearPgReconnectTimer();
         lastForegroundSyncAtRef.current = 0;
         if (isForegroundRef.current) {
           wakeSyncOnForeground();
@@ -965,6 +1081,7 @@ export function useRemoteSync(options: {
       clearTimeout(kick);
       clearPollTimer();
       clearHiddenDormancy();
+      clearPgReconnectTimer();
       clearRetryTimer();
       clearCoalescedPullTimer();
       unsubTabState();
@@ -1024,6 +1141,9 @@ export function useRemoteSync(options: {
 
   return {
     syncStatus: cloudActive ? syncStatus : 'local',
+    syncError: cloudActive
+      ? (syncError ?? (syncStatus === 'offline' ? 'Mất kết nối máy chủ đồng bộ' : null))
+      : null,
     lastSyncedAt,
     hasPendingPush: cloudActive ? hasPendingPush : false,
     pullNow,

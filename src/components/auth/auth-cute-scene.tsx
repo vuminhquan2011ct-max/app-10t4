@@ -57,13 +57,6 @@ const MOOD_MESSAGES: Record<AuthMascotMood, string | null> = {
   excited: 'Chào mừng về nhà 10T4! 🎉',
 };
 
-const WEB_BLUR_SOFT: ViewStyle | undefined =
-  Platform.OS === 'web'
-    ? ({
-        filter: 'blur(48px)',
-      } as unknown as ViewStyle)
-    : undefined;
-
 const WEB_GLASS_PILL: ViewStyle | undefined =
   Platform.OS === 'web'
     ? ({
@@ -71,6 +64,38 @@ const WEB_GLASS_PILL: ViewStyle | undefined =
         WebkitBackdropFilter: 'blur(12px)',
       } as unknown as ViewStyle)
     : undefined;
+
+/**
+ * GPU-friendly pre-feathered radial gradient aurora orb (avoids expensive per-frame
+ * CSS `filter: blur(48px)` rasterization on Web and renders smoothly on native iOS/Android).
+ */
+const AuroraOrbSvg = memo(function AuroraOrbSvg({
+  size,
+  color,
+  peakOpacity,
+  midOpacity,
+}: {
+  size: number;
+  color: string;
+  peakOpacity: number;
+  midOpacity: number;
+}) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const gradId = `aurora_orb_${uid}`;
+  return (
+    <Svg width={size} height={size} viewBox="0 0 100 100">
+      <Defs>
+        <RadialGradient id={gradId} cx="50%" cy="50%" r="50%">
+          <Stop offset="0%" stopColor={color} stopOpacity={peakOpacity} />
+          <Stop offset="38%" stopColor={color} stopOpacity={midOpacity} />
+          <Stop offset="72%" stopColor={color} stopOpacity={midOpacity * 0.28} />
+          <Stop offset="100%" stopColor={color} stopOpacity={0} />
+        </RadialGradient>
+      </Defs>
+      <Circle cx="50" cy="50" r="50" fill={`url(#${gradId})`} />
+    </Svg>
+  );
+});
 
 /* -------------------------------------------------------------------------- */
 /* 1. Ambient Dreamy Aurora + Twinkling Stars & Floating Mini Hearts Backdrop */
@@ -259,39 +284,30 @@ export const AuthAmbientBackdrop = memo(function AuthAmbientBackdrop() {
 
   return (
     <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-      <Animated.View
-        style={[
-          styles.auroraOrb,
-          styles.auroraTopLeft,
-          WEB_BLUR_SOFT,
-          {
-            backgroundColor: isDark ? `${brandGradient[0]}2A` : `${brandGradient[0]}1E`,
-          },
-          orbAStyle,
-        ]}
-      />
-      <Animated.View
-        style={[
-          styles.auroraOrb,
-          styles.auroraBottomRight,
-          WEB_BLUR_SOFT,
-          {
-            backgroundColor: isDark ? 'rgba(236, 72, 153, 0.18)' : 'rgba(244, 114, 182, 0.18)',
-          },
-          orbBStyle,
-        ]}
-      />
-      <Animated.View
-        style={[
-          styles.auroraOrb,
-          styles.auroraCenterAccent,
-          WEB_BLUR_SOFT,
-          {
-            backgroundColor: isDark ? 'rgba(6, 182, 212, 0.16)' : 'rgba(56, 189, 248, 0.16)',
-          },
-          orbCStyle,
-        ]}
-      />
+      <Animated.View style={[styles.auroraOrb, styles.auroraTopLeft, orbAStyle]}>
+        <AuroraOrbSvg
+          size={360}
+          color={brandGradient[0]}
+          peakOpacity={isDark ? 0.24 : 0.18}
+          midOpacity={isDark ? 0.11 : 0.08}
+        />
+      </Animated.View>
+      <Animated.View style={[styles.auroraOrb, styles.auroraBottomRight, orbBStyle]}>
+        <AuroraOrbSvg
+          size={380}
+          color={isDark ? '#EC4899' : '#F472B6'}
+          peakOpacity={isDark ? 0.22 : 0.2}
+          midOpacity={isDark ? 0.1 : 0.09}
+        />
+      </Animated.View>
+      <Animated.View style={[styles.auroraOrb, styles.auroraCenterAccent, orbCStyle]}>
+        <AuroraOrbSvg
+          size={280}
+          color={isDark ? '#06B6D4' : '#38BDF8'}
+          peakOpacity={isDark ? 0.2 : 0.18}
+          midOpacity={isDark ? 0.09 : 0.08}
+        />
+      </Animated.View>
 
       {AMBIENT_CHARMS.map((spec) => (
         <FloatingCharm key={spec.id} spec={spec} isDark={isDark} active={active} />

@@ -94,51 +94,86 @@ Deno.serve(async (req: Request) => {
 
   const identity = await extractClientIdentity(req, body);
 
-  // Resolve optional caller JWT so authenticated attackers get account + device quarantine
-  // while verified GVCN teachers retain emergency access during Global Lockdown.
+  // Require an authenticated, approved Supabase user JWT (blocks unauthenticated Global Lockout DoS).
   let callerUserId: string | null = null;
+  let callerStatus: string | null = null;
   let callerIsTeacher = false;
   const token = extractBearerToken(req);
-  if (token && supabaseUrl && supabaseAnonKey && token !== supabaseAnonKey) {
-    try {
-      const authClient = createClient(supabaseUrl, supabaseAnonKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      });
-      const { data: userData } = await authClient.auth.getUser(token);
-      if (userData?.user) {
-        callerUserId = userData.user.id;
-        if (adminClient) {
-          const { data: prof } = await adminClient
-            .from('profiles')
-            .select('role, status')
-            .eq('id', callerUserId)
-            .maybeSingle<{ role?: string | null; status?: string | null }>();
-          callerIsTeacher = prof?.role === 'teacher' && prof?.status === 'approved';
-        }
-      }
-    } catch {
-      // Ignore invalid optional JWT
-    }
+
+  if (!supabaseUrl || !supabaseAnonKey || !adminClient || !privateClient) {
+    return jsonCorsResponse(req, 503, {
+      ok: false,
+      error: 'pro_vault_not_configured',
+      message: 'Máy chủ bảo mật chưa sẵn sàng.',
+    });
   }
 
-  const allBanKeys = callerUserId
-    ? [...identity.banKeys, `user:${callerUserId}`]
-    : identity.banKeys;
+  if (!token || token === supabaseAnonKey) {
+    return jsonCorsResponse(req, 401, {
+      ok: false,
+      error: 'unauthorized',
+      message: 'Vui lòng đăng nhập tài khoản lớp trước khi xác thực Gói Pro.',
+    });
+  }
 
-  // 1. Always enforce explicit `user:<uid>` ban (even for GVCN accounts); enforce IP/device/lockdown for non-GVCN
-  if (callerUserId) {
-    const explicitUserBan = await checkActiveBan(privateClient, [`user:${callerUserId}`]);
-    if (explicitUserBan.banned) {
-      await applyTarpitDelay(1_600);
-      return jsonCorsResponse(req, 403, {
+  try {
+    const authClient = createClient(supabaseUrl, supabaseAnonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const { data: userData, error: userErr } = await authClient.auth.getUser(token);
+    if (userErr || !userData?.user) {
+      return jsonCorsResponse(req, 401, {
         ok: false,
-        error: 'banned',
-        category: 'intrusion_ban',
-        permanent: explicitUserBan.permanent,
-        bannedUntilMs: explicitUserBan.bannedUntilMs,
-        message: 'Tài khoản này đang bị khóa do vi phạm bảo mật.',
+        error: 'invalid_token',
+        message: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn.',
       });
     }
+    callerUserId = userData.user.id;
+    const { data: prof } = await adminClient
+      .from('profiles')
+      .select('role, status')
+      .eq('id', callerUserId)
+      .maybeSingle<{ role?: string | null; status?: string | null }>();
+    callerStatus = prof?.status ?? null;
+    callerIsTeacher = prof?.role === 'teacher' && prof?.status === 'approved';
+  } catch {
+    return jsonCorsResponse(req, 401, {
+      ok: false,
+      error: 'invalid_token',
+      message: 'Không thể xác thực phiên đăng nhập.',
+    });
+  }
+
+  const allBanKeys = [...identity.banKeys, `user:${callerUserId}`];
+
+  // 1. Always enforce explicit `user:<uid>` ban (even for GVCN accounts) & profile approval status
+  const explicitUserBan = await checkActiveBan(privateClient, [`user:${callerUserId}`]);
+  if (explicitUserBan.banned) {
+    await applyTarpitDelay(1_600);
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'banned',
+      category: 'intrusion_ban',
+      permanent: explicitUserBan.permanent,
+      bannedUntilMs: explicitUserBan.bannedUntilMs,
+      message: 'Tài khoản này đang bị khóa do vi phạm bảo mật.',
+    });
+  }
+
+  if (callerStatus === 'blocked' || callerStatus === 'rejected') {
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'account_blocked',
+      message: 'Tài khoản đã bị khóa do vi phạm bảo mật.',
+    });
+  }
+
+  if (callerStatus !== 'approved') {
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'account_pending',
+      message: 'Tài khoản đang chờ GVCN duyệt trước khi mở khóa Gói Pro.',
+    });
   }
 
   if (!callerIsTeacher) {
@@ -184,10 +219,13 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  // 1b. Burst rate-limit guard on Pro Vault (20 req / 60s per IP)
-  const rl = await checkRateLimit(privateClient, `rl:provault:${identity.ipHash}`, 20, 60_000);
-  if (!rl.allowed) {
-    if (rl.count >= 40 && !callerIsTeacher) {
+  // 1b. Burst rate-limit guard on Pro Vault (20 req / 60s per user, 60 req / 60s per IP)
+  const [userRl, ipRl] = await Promise.all([
+    checkRateLimit(privateClient, `rl:provault:u:${callerUserId}`, 20, 60_000),
+    checkRateLimit(privateClient, `rl:provault:ip:${identity.ipHash}`, 60, 60_000),
+  ]);
+  if (!userRl.allowed || !ipRl.allowed) {
+    if ((userRl.count >= 40 || ipRl.count >= 120) && !callerIsTeacher) {
       const incidentId = generateIncidentId();
       const q = await quarantineAttacker(adminClient, privateClient, {
         identity,
@@ -199,7 +237,7 @@ Deno.serve(async (req: Request) => {
         durationMs: 15 * 60 * 1000,
         skipHeaderDeviceFpBan: true,
         ipCapTemporary: true,
-        detail: { incidentId, count: rl.count },
+        detail: { incidentId, userCount: userRl.count, ipCount: ipRl.count },
       });
       await applyTarpitDelay(2_000);
       return jsonCorsResponse(req, 403, {
@@ -212,15 +250,20 @@ Deno.serve(async (req: Request) => {
         message: 'Phát hiện dò mã Pro Vault tự động. Toàn bộ thiết bị đã bị khóa bảo vệ.',
       });
     }
+    const retryAfterSec = Math.max(
+      userRl.allowed ? 0 : userRl.retryAfterSec,
+      ipRl.allowed ? 0 : ipRl.retryAfterSec,
+      1,
+    );
     return jsonCorsResponse(
       req,
       429,
       {
         ok: false,
         error: 'rate_limited',
-        message: `Thao tác quá nhanh. Vui lòng thử lại sau ${rl.retryAfterSec} giây.`,
+        message: `Thao tác quá nhanh. Vui lòng thử lại sau ${retryAfterSec} giây.`,
       },
-      { 'Retry-After': String(rl.retryAfterSec) },
+      { 'Retry-After': String(retryAfterSec) },
     );
   }
 
@@ -274,29 +317,35 @@ Deno.serve(async (req: Request) => {
     mode === 'pin'
       ? Deno.env.get('PRO_VAULT_PIN_HASH')?.trim() ?? ''
       : Deno.env.get('PRO_VAULT_PASSWORD_HASH')?.trim() ?? '';
+  const vaultSigningSecret = Deno.env.get('PRO_VAULT_SIGNING_SECRET')?.trim() ?? '';
 
-  if (!expectedHash) {
+  if (!expectedHash || vaultSigningSecret.length < 16) {
     return jsonCorsResponse(req, 503, {
       ok: false,
       error: 'pro_vault_not_configured',
-      message: 'Server chưa cấu hình secret PRO_VAULT_PASSWORD_HASH / PRO_VAULT_PIN_HASH.',
+      message:
+        'Server chưa cấu hình đầy đủ PRO_VAULT_PASSWORD_HASH / PRO_VAULT_PIN_HASH / PRO_VAULT_SIGNING_SECRET.',
     });
   }
 
-  // 2. Enforce independent DB lockout across IP, Device, and Global Pro Vault
+  // 2. Enforce independent DB lockout across IP, Device, and Global Pro Vault.
+  //    Verified GVCN (`callerIsTeacher`) is strictly EXEMPT from `GLOBAL_LOCK_KEY`
+  //    so external attackers or students can never DoS-lock GVCN out of Pro Vault.
   const ipLockKey = `pro_ip:${identity.ipHash}`;
   const devLockKey = identity.deviceHash ? `pro_dev:${identity.deviceHash}` : null;
   const nowMs = Date.now();
   const [ipLock, devLock, globalLock] = await Promise.all([
     readDbLockout(privateClient, ipLockKey),
     devLockKey ? readDbLockout(privateClient, devLockKey) : Promise.resolve(null),
-    readDbLockout(privateClient, GLOBAL_LOCK_KEY),
+    callerIsTeacher ? Promise.resolve(null) : readDbLockout(privateClient, GLOBAL_LOCK_KEY),
   ]);
 
   const activeLockedUntil = Math.max(
     ipLock.lockedUntilMs > nowMs ? ipLock.lockedUntilMs : 0,
     devLock && devLock.lockedUntilMs > nowMs ? devLock.lockedUntilMs : 0,
-    globalLock.lockedUntilMs > nowMs ? globalLock.lockedUntilMs : 0,
+    !callerIsTeacher && globalLock && globalLock.lockedUntilMs > nowMs
+      ? globalLock.lockedUntilMs
+      : 0,
   );
 
   if (activeLockedUntil > nowMs) {
@@ -345,46 +394,49 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // 4. Failure path: update IP, Device, and Global counters
+  // 4. Failure path: update IP, Device, and (for non-GVCN) Global counters
   const nextIpCumulative = ipLock.failedAttempts + 1;
   const nextDevCumulative = (devLock?.failedAttempts ?? 0) + 1;
   const effectiveCumulative = Math.max(nextIpCumulative, nextDevCumulative);
 
-  const globalExpiredOrStale =
-    (globalLock.lockedUntilMs > 0 && globalLock.lockedUntilMs <= nowMs) ||
-    (globalLock.updatedAtMs > 0 && nowMs - globalLock.updatedAtMs > GLOBAL_WINDOW_MS);
-  const nextGlobalAttempts = (globalExpiredOrStale ? 0 : globalLock.failedAttempts) + 1;
-
+  let nextGlobalAttempts = 0;
   let globalLockedUntilMs = 0;
-  if (nextGlobalAttempts >= GLOBAL_FAILURE_THRESHOLD) {
-    globalLockedUntilMs = nowMs + GLOBAL_COOLDOWN_MS;
-    await Promise.all([
-      writeDbLockout(privateClient, GLOBAL_LOCK_KEY, {
-        failedAttempts: nextGlobalAttempts,
-        lockoutCount: globalLock.lockoutCount + 1,
-        lockedUntilMs: globalLockedUntilMs,
-        updatedAtMs: nowMs,
-      }),
-      recordSecurityEvent(privateClient, {
-        severity: 'critical',
-        eventType: 'pro_vault_global_lockout',
-        endpoint: 'pro-vault-verify',
-        ipHash: identity.ipHash,
-        userId: callerUserId,
-        detail: {
-          mode,
-          globalFailures: nextGlobalAttempts,
+  if (!callerIsTeacher && globalLock) {
+    const globalExpiredOrStale =
+      (globalLock.lockedUntilMs > 0 && globalLock.lockedUntilMs <= nowMs) ||
+      (globalLock.updatedAtMs > 0 && nowMs - globalLock.updatedAtMs > GLOBAL_WINDOW_MS);
+    nextGlobalAttempts = (globalExpiredOrStale ? 0 : globalLock.failedAttempts) + 1;
+
+    if (nextGlobalAttempts >= GLOBAL_FAILURE_THRESHOLD) {
+      globalLockedUntilMs = nowMs + GLOBAL_COOLDOWN_MS;
+      await Promise.all([
+        writeDbLockout(privateClient, GLOBAL_LOCK_KEY, {
+          failedAttempts: nextGlobalAttempts,
+          lockoutCount: globalLock.lockoutCount + 1,
           lockedUntilMs: globalLockedUntilMs,
-        },
-      }),
-    ]);
-  } else {
-    await writeDbLockout(privateClient, GLOBAL_LOCK_KEY, {
-      failedAttempts: nextGlobalAttempts,
-      lockoutCount: globalLock.lockoutCount,
-      lockedUntilMs: 0,
-      updatedAtMs: nowMs,
-    });
+          updatedAtMs: nowMs,
+        }),
+        recordSecurityEvent(privateClient, {
+          severity: 'critical',
+          eventType: 'pro_vault_global_lockout',
+          endpoint: 'pro-vault-verify',
+          ipHash: identity.ipHash,
+          userId: callerUserId,
+          detail: {
+            mode,
+            globalFailures: nextGlobalAttempts,
+            lockedUntilMs: globalLockedUntilMs,
+          },
+        }),
+      ]);
+    } else {
+      await writeDbLockout(privateClient, GLOBAL_LOCK_KEY, {
+        failedAttempts: nextGlobalAttempts,
+        lockoutCount: globalLock.lockoutCount,
+        lockedUntilMs: 0,
+        updatedAtMs: nowMs,
+      });
+    }
   }
 
   await recordSecurityEvent(privateClient, {

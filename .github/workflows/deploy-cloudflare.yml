@@ -35,9 +35,10 @@ jobs:
       - name: TypeScript typecheck
         run: npx tsc --noEmit
 
-      - name: Run test suites (Core, Saved-Search, Ship)
+      - name: Run test suites (Core, Perf-Resilience, Saved-Search, Ship)
         run: |
           npm test
+          node --test tests/perf-resilience.test.mjs
           node --test tests/saved-search.test.mjs
           node --test tests/ship.test.mjs
 
@@ -144,7 +145,7 @@ jobs:
             echo "OK: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are configured — deploying via GitHub Actions."
           else
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "INFO: Cloudflare GitHub Actions secrets are not set — relying on Cloudflare native Workers Git Builds connected to branch 'main' (Account aa87c3f0cbbc7723f29c571f8e6d6ed3 -> https://app-10t4.vuminhquan2011ct.workers.dev/)."
+            echo "INFO: Cloudflare GitHub Actions secrets are not set — relying on Cloudflare native Workers Git Builds connected to branch 'main' (-> https://app-10t4.vuminhquan2011ct.workers.dev/)."
           fi
 
       - name: Deploy to Cloudflare Workers (app-10t4)

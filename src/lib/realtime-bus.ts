@@ -133,6 +133,8 @@ let supaAdminStatus: 'idle' | 'subscribing' | 'subscribed' = 'idle';
 let channelConnectSeq = 0;
 let reconnectAttempt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let adminReconnectAttempt = 0;
+let adminReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let idleTeardownTimer: ReturnType<typeof setTimeout> | null = null;
 let hiddenDormancyTimer: ReturnType<typeof setTimeout> | null = null;
 let isDormantHidden = false;
@@ -472,6 +474,10 @@ function clearCloudTimers(): void {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  if (adminReconnectTimer) {
+    clearTimeout(adminReconnectTimer);
+    adminReconnectTimer = null;
+  }
   if (idleTeardownTimer) {
     clearTimeout(idleTeardownTimer);
     idleTeardownTimer = null;
@@ -512,6 +518,10 @@ function teardownSupabaseChannel(): void {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
+  }
+  if (adminReconnectTimer) {
+    clearTimeout(adminReconnectTimer);
+    adminReconnectTimer = null;
   }
   const existing = supaChannel;
   supaChannel = null;
@@ -624,6 +634,96 @@ function scheduleReconnect(): void {
       ensureSupabaseChannel();
     }
   }, delayMs);
+}
+
+function scheduleAdminReconnect(): void {
+  if (adminReconnectTimer) return;
+  if (!shouldKeepCloudRealtimeOpen() && pendingQueue.length === 0) return;
+
+  const circuitRemaining = supabaseCircuitBreaker.getSnapshot().remainingMs;
+  const backoff = computeJitteredBackoffMs(adminReconnectAttempt, {
+    baseMs: 2_000,
+    maxMs: 60_000,
+    jitterRatio: 0.35,
+  });
+  const delayMs = Math.max(backoff, circuitRemaining);
+  adminReconnectAttempt = Math.min(adminReconnectAttempt + 1, 10);
+
+  adminReconnectTimer = setTimeout(() => {
+    adminReconnectTimer = null;
+    if (shouldKeepCloudRealtimeOpen() || pendingQueue.length > 0) {
+      ensureAdminChannel();
+    }
+  }, delayMs);
+}
+
+function openAdminChannel(connectSeq: number): void {
+  if (connectSeq !== channelConnectSeq) return;
+  if (supaAdminChannel || supaAdminStatus === 'subscribing' || supaAdminStatus === 'subscribed') {
+    return;
+  }
+  if (!shouldKeepCloudRealtimeOpen() && pendingQueue.length === 0) {
+    return;
+  }
+  if (adminReconnectTimer) {
+    clearTimeout(adminReconnectTimer);
+    adminReconnectTimer = null;
+  }
+
+  supaAdminStatus = 'subscribing';
+  const adminChannel = supabase.channel(SUPABASE_ADMIN_CHANNEL_NAME, {
+    config: {
+      private: true,
+      broadcast: { self: false, ack: false },
+    },
+  });
+  supaAdminChannel = adminChannel;
+  adminChannel
+    .on('broadcast', { event: SUPABASE_EVENT_NAME }, (message: { payload?: unknown }) => {
+      const payload = message?.payload;
+      if (!isValidLiveEvent(payload)) return;
+      if (!isAllowedIncomingLiveEvent(SUPABASE_ADMIN_CHANNEL_NAME, payload.type)) return;
+      if (payload.senderId === CLIENT_ID) return;
+      dispatchToListeners(payload);
+      if (isWebBrowserWithBroadcast() && isTabLeader) {
+        postRawToTabChannel(payload);
+      }
+    })
+    .subscribe((status) => {
+      if (supaAdminChannel !== adminChannel) return;
+      if (status === 'SUBSCRIBED') {
+        supaAdminStatus = 'subscribed';
+        adminReconnectAttempt = 0;
+        flushPendingQueue();
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        supaAdminChannel = null;
+        supaAdminStatus = 'idle';
+        supabase.removeChannel(adminChannel).catch(() => {});
+        scheduleAdminReconnect();
+      }
+    });
+}
+
+function ensureAdminChannel(): void {
+  if (!isSupabaseConfigured) return;
+  if (supaAdminChannel || supaAdminStatus === 'subscribing' || supaAdminStatus === 'subscribed') {
+    return;
+  }
+  if (!shouldKeepCloudRealtimeOpen() && pendingQueue.length === 0) {
+    return;
+  }
+  const connectSeq = channelConnectSeq;
+  const setAuthResult =
+    typeof supabase.realtime?.setAuth === 'function' ? supabase.realtime.setAuth() : undefined;
+  if (setAuthResult && typeof (setAuthResult as PromiseLike<unknown>).then === 'function') {
+    void Promise.resolve(setAuthResult)
+      .catch(() => {})
+      .finally(() => {
+        openAdminChannel(connectSeq);
+      });
+  } else {
+    openAdminChannel(connectSeq);
+  }
 }
 
 function handleTabControlMessage(msg: TabControlEnvelope): void {
@@ -773,6 +873,9 @@ function ensureSupabaseChannel(): void {
     idleTeardownTimer = null;
   }
   if (supaStatus === 'subscribing' || supaStatus === 'subscribed') {
+    if (!supaAdminChannel && supaAdminStatus === 'idle') {
+      ensureAdminChannel();
+    }
     return;
   }
 
@@ -825,37 +928,7 @@ function ensureSupabaseChannel(): void {
 
     // Dedicated teacher-write-only channel (`class10t4-admin-v1`) for privileged
     // `security-lockdown` & `accounts-reset` broadcasts (enforced by `realtime.messages` RLS).
-    if (!supaAdminChannel) {
-      supaAdminStatus = 'subscribing';
-      const adminChannel = supabase.channel(SUPABASE_ADMIN_CHANNEL_NAME, {
-        config: {
-          private: true,
-          broadcast: { self: false, ack: false },
-        },
-      });
-      supaAdminChannel = adminChannel;
-      adminChannel
-        .on('broadcast', { event: SUPABASE_EVENT_NAME }, (message: { payload?: unknown }) => {
-          const payload = message?.payload;
-          if (!isValidLiveEvent(payload)) return;
-          if (!isAllowedIncomingLiveEvent(SUPABASE_ADMIN_CHANNEL_NAME, payload.type)) return;
-          if (payload.senderId === CLIENT_ID) return;
-          dispatchToListeners(payload);
-          if (isWebBrowserWithBroadcast() && isTabLeader) {
-            postRawToTabChannel(payload);
-          }
-        })
-        .subscribe((status) => {
-          if (supaAdminChannel !== adminChannel) return;
-          if (status === 'SUBSCRIBED') {
-            supaAdminStatus = 'subscribed';
-            flushPendingQueue();
-          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-            supaAdminChannel = null;
-            supaAdminStatus = 'idle';
-          }
-        });
-    }
+    openAdminChannel(connectSeq);
   };
 
   // Sync the authenticated user's JWT into Realtime BEFORE joining a `private: true` channel

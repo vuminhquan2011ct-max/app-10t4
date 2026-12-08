@@ -34,7 +34,7 @@ export const SUPABASE_FUNCTIONS = [
   { name: 'pro-vault-verify', noVerifyJwt: true },
   { name: 'auth-gateway', noVerifyJwt: true },
   { name: 'security-trap', noVerifyJwt: true },
-  { name: 'drive-proxy', noVerifyJwt: false },
+  { name: 'drive-proxy', noVerifyJwt: true },
 ];
 
 export const DEFAULT_SCAN_ROOTS = [

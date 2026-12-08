@@ -44,6 +44,9 @@ export function OptionPicker<T extends string>({
       <Pressable
         key={option.value}
         onPress={() => onChange(option.value)}
+        accessibilityRole="radio"
+        accessibilityState={{ selected }}
+        accessibilityLabel={option.label}
         style={({ pressed }) => [
           styles.option,
           layout === 'grid' && {

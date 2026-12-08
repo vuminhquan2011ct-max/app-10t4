@@ -547,18 +547,29 @@ function AnnouncementComposer({
     }
   };
 
-  const handleRemoveDraftAttachment = (id: string) => {
+  const handleRemoveDraftAttachment = async (id: string) => {
     const target = attachments.find((a) => a.id === id);
     uploadedFilesRef.current.delete(id);
     setAttachments((prev) => prev.filter((a) => a.id !== id));
     if (target && !target.pending) {
       const driveFileId = extractDriveFileIdFromUrl(target.url) || target.id;
-      void deleteUploadedFileEverywhere({
-        driveFileId,
-        fileUrl: target.url,
-        fileName: target.name,
-      }).catch(() => {});
-      showToast('Đã xoá tệp đính kèm khỏi bài soạn, Drive & Excel', 'info');
+      try {
+        const res = await deleteUploadedFileEverywhere({
+          driveFileId,
+          fileUrl: target.url,
+          fileName: target.name,
+        });
+        if (res.ok) {
+          showToast('Đã xoá tệp đính kèm khỏi bài soạn & Google Drive', 'info');
+        } else {
+          showToast(
+            'Đã gỡ tệp khỏi bài soạn (chưa xoá được bản lưu trên Google Drive)',
+            'warning',
+          );
+        }
+      } catch {
+        showToast('Đã gỡ tệp khỏi bài soạn (chưa xoá được bản lưu trên Google Drive)', 'warning');
+      }
     }
   };
 
@@ -811,8 +822,20 @@ function AnnouncementComposer({
           attachments={attachments}
           editable
           confirmBeforeRemove
-          onRemove={handleRemoveDraftAttachment}
+          onRemove={(id) => void handleRemoveDraftAttachment(id)}
         />
+        {visibility !== 'public' ? (
+          <View
+            style={[
+              styles.privateDriveHint,
+              { backgroundColor: theme.warningSoft, borderColor: `${theme.warning}35` },
+            ]}>
+            <Ionicons name="information-circle-outline" size={14} color={theme.warning} />
+            <Text style={[styles.privateDriveHintText, { color: theme.warning }]}>
+              {`Lưu ý: Tệp đính kèm không hiển thị trên Kho ảnh công khai, nhưng vẫn lưu trong Google Drive lớp (${DRIVE_CONFIG.folderName}) — không đính kèm tài liệu mật.`}
+            </Text>
+          </View>
+        ) : null}
       </View>
 
       {/* 3-Mode Visibility & Audience Selector */}
@@ -1429,7 +1452,7 @@ export function AnnouncementsHub({
         url: att.url,
         name: att.name,
       });
-      showToast('Đã xoá tệp đính kèm khỏi bài đăng, Drive & Excel!', 'info');
+      showToast('Đã gỡ tệp đính kèm khỏi bài đăng!', 'info');
     } finally {
       setDeletingAttachmentIds((prev) => {
         const next = { ...prev };
@@ -1875,6 +1898,14 @@ export function AnnouncementsHub({
             setFilter('all');
             setTagFilter('all');
           }}
+        />
+      ) : canPostAnnouncements ? (
+        <Button
+          label={'Tạo bài viết đầu tiên'}
+          variant={'soft'}
+          size={'sm'}
+          icon={'create-outline'}
+          onPress={() => setComposerOpen(true)}
         />
       ) : null}
     </View>
@@ -3046,6 +3077,21 @@ const styles = StyleSheet.create({
   },
 
   /* List Layout */
+  privateDriveHint: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: Radius.md,
+    borderWidth: 1,
+  },
+  privateDriveHintText: {
+    flex: 1,
+    fontSize: 11.5,
+    lineHeight: 16.5,
+    fontWeight: '600',
+  },
   emptyWrap: { alignItems: 'center', gap: Spacing.two },
   list: { flex: 1 },
   listContent: {

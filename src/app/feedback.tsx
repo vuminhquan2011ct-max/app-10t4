@@ -29,6 +29,7 @@ export default function FeedbackScreen() {
     sendFeedback,
     replyFeedback,
     removeFeedback,
+    pullNow,
   } = useClassStore();
   const theme = useTheme();
   const gradient = useBrandGradient();
@@ -72,7 +73,7 @@ export default function FeedbackScreen() {
   };
 
   return (
-    <Screen withTabBar={false}>
+    <Screen withTabBar={false} onRefresh={pullNow}>
       <PageHeader
         title={'Hộp thư Góp ý Bảo mật'}
         subtitle={'Kênh nhắn riêng tư trực tiếp tới GVCN ' + classInfo.teacherName}
@@ -99,62 +100,64 @@ export default function FeedbackScreen() {
         </LinearGradient>
       </FadeIn>
 
-      {/* Compose Box */}
-      <FadeIn index={1}>
-        <Card style={styles.composer}>
-          <Text style={[styles.cardTitle, { color: theme.text }]}>Viết góp ý / đề xuất mới</Text>
-          <OptionPicker
-            label={'Chủ đề'}
-            columns={2}
-            options={FEEDBACK_CATEGORY_LIST.map((c) => ({
-              value: c,
-              label: FEEDBACK_CATEGORIES[c].label,
-              icon: FEEDBACK_CATEGORIES[c].icon,
-            }))}
-            value={category}
-            onChange={setCategory}
-          />
-          <TextField
-            label={'Nội dung nhắn gửi'}
-            placeholder={'Chia sẻ ý kiến xây dựng lớp, khó khăn học tập hoặc đề xuất...'}
-            value={content}
-            onChangeText={setContent}
-            multiline
-            style={styles.textarea}
-          />
-          <Pressable
-            onPress={() => setAnonymous((v) => !v)}
-            accessibilityRole="switch"
-            accessibilityState={{ checked: anonymous }}
-            accessibilityLabel={anonymous ? 'Gửi ẩn danh' : 'Gửi kèm tên của bạn'}
-            style={[styles.anonRow, { backgroundColor: theme.backgroundElement }]}>
-            <Ionicons
-              name={anonymous ? 'glasses' : 'person-circle'}
-              size={20}
-              color={anonymous ? theme.purple : theme.accent}
+      {/* Compose Box (hidden for GVCN so inbox is immediately front-and-center) */}
+      {!isTeacher ? (
+        <FadeIn index={1}>
+          <Card style={styles.composer}>
+            <Text style={[styles.cardTitle, { color: theme.text }]}>Viết góp ý / đề xuất mới</Text>
+            <OptionPicker
+              label={'Chủ đề'}
+              columns={2}
+              options={FEEDBACK_CATEGORY_LIST.map((c) => ({
+                value: c,
+                label: FEEDBACK_CATEGORIES[c].label,
+                icon: FEEDBACK_CATEGORIES[c].icon,
+              }))}
+              value={category}
+              onChange={setCategory}
             />
-            <View style={styles.flex}>
-              <Text style={[styles.anonTitle, { color: theme.text }]}>
-                {anonymous ? 'Gửi ẩn danh (Không hiện tên)' : 'Gửi kèm tên của bạn'}
-              </Text>
-              <Text style={{ color: theme.textMuted, fontSize: 11 }}>
-                Chạm để đổi chế độ hiển thị tên với giáo viên
-              </Text>
-            </View>
-            <Ionicons
-              name={anonymous ? 'checkmark-circle' : 'ellipse-outline'}
-              size={22}
-              color={anonymous ? theme.purple : theme.textMuted}
+            <TextField
+              label={'Nội dung nhắn gửi'}
+              placeholder={'Chia sẻ ý kiến xây dựng lớp, khó khăn học tập hoặc đề xuất...'}
+              value={content}
+              onChangeText={setContent}
+              multiline
+              style={styles.textarea}
             />
-          </Pressable>
-          <Button
-            label={sending ? 'Đang gửi...' : 'Gửi bảo mật tới GVCN'}
-            icon={'send'}
-            disabled={sending}
-            onPress={handleSend}
-          />
-        </Card>
-      </FadeIn>
+            <Pressable
+              onPress={() => setAnonymous((v) => !v)}
+              accessibilityRole="switch"
+              accessibilityState={{ checked: anonymous }}
+              accessibilityLabel={anonymous ? 'Gửi ẩn danh' : 'Gửi kèm tên của bạn'}
+              style={[styles.anonRow, { backgroundColor: theme.backgroundElement }]}>
+              <Ionicons
+                name={anonymous ? 'glasses' : 'person-circle'}
+                size={20}
+                color={anonymous ? theme.purple : theme.accent}
+              />
+              <View style={styles.flex}>
+                <Text style={[styles.anonTitle, { color: theme.text }]}>
+                  {anonymous ? 'Gửi ẩn danh (Không hiện tên)' : 'Gửi kèm tên của bạn'}
+                </Text>
+                <Text style={{ color: theme.textMuted, fontSize: 11 }}>
+                  Chạm để đổi chế độ hiển thị tên với giáo viên
+                </Text>
+              </View>
+              <Ionicons
+                name={anonymous ? 'checkmark-circle' : 'ellipse-outline'}
+                size={22}
+                color={anonymous ? theme.purple : theme.textMuted}
+              />
+            </Pressable>
+            <Button
+              label={sending ? 'Đang gửi...' : 'Gửi bảo mật tới GVCN'}
+              icon={'send'}
+              disabled={sending}
+              onPress={handleSend}
+            />
+          </Card>
+        </FadeIn>
+      ) : null}
 
       {/* Inbox List */}
       <SectionHeader

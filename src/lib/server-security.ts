@@ -21,8 +21,8 @@ import { reportNonFatal } from '@/lib/logger';
 import { isSupabaseConfigured, supabase, supabaseAnonKey, supabaseUrl } from '@/lib/supabase';
 
 const DEFAULT_EDGE_TIMEOUT_MS = 15_000;
-const DRIVE_UPLOAD_EDGE_TIMEOUT_MS = 45_000;
-const DRIVE_DELETE_EDGE_TIMEOUT_MS = 20_000;
+const DRIVE_UPLOAD_EDGE_TIMEOUT_MS = 50_000;
+const DRIVE_DELETE_EDGE_TIMEOUT_MS = 28_000;
 
 const VALID_SHIELD_CATEGORIES: readonly ShieldLockCategory[] = [
   'ai_bot',
@@ -262,7 +262,7 @@ export async function verifyProVaultRemote(
     },
     {
       timeoutMs: DEFAULT_EDGE_TIMEOUT_MS,
-      requireAuth: false,
+      requireAuth: true,
       context: `pro-vault-verify:${input.mode}`,
     },
   );
@@ -286,7 +286,9 @@ export async function verifyProVaultRemote(
     typeof data?.attemptsRemaining === 'number' && Number.isFinite(data.attemptsRemaining)
       ? Math.max(0, Math.floor(data.attemptsRemaining))
       : undefined;
-  const code = typeof data?.error === 'string' ? data.error : undefined;
+  const rawCode =
+    typeof data?.error === 'string' && data.error.trim() ? data.error.trim() : undefined;
+  const code = rawCode ?? (!res.ok && res.status === 401 ? 'unauthorized' : undefined);
 
   return {
     ok,

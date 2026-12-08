@@ -728,12 +728,16 @@ export default function ResourcesScreen() {
             title={
               subjectFilter === 'saved'
                 ? 'Chưa có tài liệu nào được lưu'
-                : 'Chưa có tài liệu phù hợp'
+                : hasActiveFilters
+                  ? 'Chưa có tài liệu phù hợp'
+                  : 'Kho tài liệu lớp đang chờ tài liệu đầu tiên'
             }
             message={
               subjectFilter === 'saved'
                 ? 'Chạm biểu tượng dấu trang trên bất kỳ tài liệu nào để lưu nhanh vào Kho Đã Lưu.'
-                : 'Thử bỏ bộ lọc hoặc bấm "Đóng góp" để chia sẻ đề cương hay cho cả lớp.'
+                : hasActiveFilters
+                  ? 'Thử đặt lại bộ lọc hoặc đổi từ khoá tìm kiếm nhé.'
+                  : 'Chia sẻ đề cương ôn thi, slide bài giảng hoặc bộ bài tập hay cho cả lớp cùng học!'
             }
           />
           {hasActiveFilters ? (
@@ -747,6 +751,13 @@ export default function ResourcesScreen() {
                 setSubjectFilter('all');
                 setTypeFilter('all');
               }}
+            />
+          ) : !composerOpen ? (
+            <Button
+              label={'Đóng góp tài liệu đầu tiên'}
+              size={'sm'}
+              icon={'cloud-upload-outline'}
+              onPress={() => setComposerOpen(true)}
             />
           ) : null}
         </View>

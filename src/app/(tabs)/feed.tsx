@@ -12,6 +12,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -19,7 +20,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { EntryCard } from '@/components/entry-card';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
-import { Screen } from '@/components/ui/screen';
+import { DESKTOP_SIDEBAR_BREAKPOINT, Screen } from '@/components/ui/screen';
 import { useToast } from '@/components/ui/toast';
 import { ENTRY_CATEGORIES, ENTRY_CATEGORY_LIST } from '@/constants/entry-meta';
 import { MaxContentWidth, Radius, Spacing, TabBarSpace } from '@/constants/theme';
@@ -32,6 +33,7 @@ import {
   isGoogleDriveUrl,
 } from '@/lib/drive';
 import { stripVietnamese } from '@/lib/intelligence';
+import { sanitizeHttpUrl } from '@/lib/url-safety';
 import { useClassStore } from '@/store/class-store';
 import type { Entry, EntryCategory, EntryStatus } from '@/types/models';
 
@@ -275,8 +277,12 @@ export default function FeedScreen() {
 
   const openProof = useCallback(
     (url: string) => {
-      const target = /^https?:\/\//i.test(url) ? url : `https://${url}`;
-      Linking.openURL(target).catch(() => showToast('Không thể mở liên kết minh chứng', 'warning'));
+      const safe = sanitizeHttpUrl(url);
+      if (!safe) {
+        showToast('Liên kết minh chứng không hợp lệ', 'warning');
+        return;
+      }
+      Linking.openURL(safe).catch(() => showToast('Không thể mở liên kết minh chứng', 'warning'));
     },
     [showToast],
   );
@@ -442,8 +448,8 @@ export default function FeedScreen() {
               { backgroundColor: theme.warning },
               pressed && styles.pressedSoft,
             ]}>
-            <Ionicons name="checkmark-done" size={14} color="#FFFFFF" />
-            <Text style={styles.pendingApproveText}>Duyệt hết</Text>
+            <Ionicons name="checkmark-done" size={14} color="#0F172A" />
+            <Text style={[styles.pendingApproveText, { color: '#0F172A' }]}>Duyệt hết</Text>
           </Pressable>
         </View>
       ) : null}
@@ -672,11 +678,11 @@ export default function FeedScreen() {
   const listEmpty = (
     <View style={styles.emptyWrap}>
       <EmptyState
-        title={'Chưa có mục phù hợp'}
+        title={hasActiveFilters ? 'Chưa có mục phù hợp' : 'Chưa có hoạt động nào được ghi nhận'}
         message={
           hasActiveFilters
             ? 'Thử đặt lại bộ lọc hoặc tìm bằng từ khoá khác nhé.'
-            : 'Bấm nút + Ghi điểm ở góc trên để tạo ghi nhận đầu tiên.'
+            : 'Bắt đầu ghi nhận thành tích, hoạt động hoặc phát biểu đầu tiên cho lớp!'
         }
       />
       {hasActiveFilters ? (
@@ -687,7 +693,14 @@ export default function FeedScreen() {
           icon={'refresh-outline'}
           onPress={resetFilters}
         />
-      ) : null}
+      ) : (
+        <Button
+          label={primaryCtaLabel}
+          size={'sm'}
+          icon={'add-circle-outline'}
+          onPress={openEntryComposer}
+        />
+      )}
     </View>
   );
 
@@ -802,15 +815,18 @@ export default function FeedScreen() {
     [refreshing, handleRefresh, theme.accent],
   );
 
+  const { width } = useWindowDimensions();
+  const isDesktopSidebar = Platform.OS === 'web' && width >= DESKTOP_SIDEBAR_BREAKPOINT;
+
   const listContentStyle = useMemo(
     () => [
       styles.listContent,
       {
         paddingTop: insets.top + Spacing.three,
-        paddingBottom: TabBarSpace + insets.bottom,
+        paddingBottom: (isDesktopSidebar ? Spacing.four : TabBarSpace) + insets.bottom,
       },
     ],
-    [insets.top, insets.bottom],
+    [insets.top, insets.bottom, isDesktopSidebar],
   );
 
   return (

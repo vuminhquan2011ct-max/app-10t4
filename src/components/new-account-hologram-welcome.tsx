@@ -57,7 +57,7 @@ const SVG_SIZE = 600;
 const HEART_CX = 300;
 const HEART_CY = 286;
 const HEART_SCALE = 15.6;
-const HEART_SAMPLE_COUNT = 240;
+const HEART_SAMPLE_COUNT = 96;
 
 type HeartPoint = {
   x: number;
@@ -128,13 +128,13 @@ const MINI_HEART_PATH =
  * so the heart looks like an engineered 3D holographic crystal.
  */
 function buildCrystalFacetRibsPath(): string {
-  const step = 10;
+  const step = 4;
   const parts: string[] = [];
   for (let i = 0; i < HEART_SAMPLE_COUNT; i += step) {
     const pMain = MAIN_HEART.points[i];
-    const pInner = INNER_HEART.points[(i + 4) % HEART_SAMPLE_COUNT];
+    const pInner = INNER_HEART.points[(i + 2) % HEART_SAMPLE_COUNT];
     const pPrevInner =
-      INNER_HEART.points[(i - 4 + HEART_SAMPLE_COUNT) % HEART_SAMPLE_COUNT];
+      INNER_HEART.points[(i - 2 + HEART_SAMPLE_COUNT) % HEART_SAMPLE_COUNT];
     if (pMain && pInner && pPrevInner) {
       parts.push(
         `M ${pPrevInner.x} ${pPrevInner.y} L ${pMain.x} ${pMain.y} L ${pInner.x} ${pInner.y}`,
@@ -391,6 +391,242 @@ const FloatingMiniHeart = memo(function FloatingMiniHeart({
   );
 });
 
+const StaticHeartBackdropLayers = memo(function StaticHeartBackdropLayers() {
+  return (
+    <G>
+      {/* Layer 0: Outer Cyber-Hologram Halo Heart Track & Harmonic Jewel Nodes */}
+      <Path
+        d={OUTER_HALO_HEART.fullPath}
+        fill="none"
+        stroke="rgba(0, 245, 255, 0.24)"
+        strokeWidth={1.6}
+        strokeDasharray="6 9"
+      />
+      {HARMONIC_JEWEL_INDICES.map((ptIdx, idx) => {
+        const pt = OUTER_HALO_HEART.points[ptIdx];
+        if (!pt) return null;
+        const isGold = idx % 3 === 0;
+        const isMagenta = idx % 3 === 1;
+        return (
+          <G key={`jewel-${ptIdx}`}>
+            <Circle
+              cx={pt.x}
+              cy={pt.y}
+              r={5.5}
+              fill={
+                isGold
+                  ? 'rgba(253, 224, 71, 0.22)'
+                  : isMagenta
+                    ? 'rgba(255, 42, 133, 0.24)'
+                    : 'rgba(0, 245, 255, 0.24)'
+              }
+            />
+            <Circle
+              cx={pt.x}
+              cy={pt.y}
+              r={2.2}
+              fill={isGold ? '#FDE047' : isMagenta ? '#FF2A85' : '#00F5FF'}
+            />
+          </G>
+        );
+      })}
+
+      {/* Layer 1: Faint Blueprint Guide Track of the Main Heart */}
+      <Path
+        d={MAIN_HEART.fullPath}
+        fill="none"
+        stroke="rgba(255, 42, 133, 0.18)"
+        strokeWidth={2}
+        strokeDasharray="8 8"
+      />
+    </G>
+  );
+});
+
+const CrystallineHeartInterior = memo(function CrystallineHeartInterior() {
+  return (
+    <G>
+      {/* Volumetric Radial Core Glow & Iridescent Glass Fill */}
+      <Path d={MAIN_HEART.fullPath} fill="url(#heartInnerFill)" />
+      <Path d={MAIN_HEART.fullPath} fill="url(#heartRadialCore)" />
+
+      {/* Crystalline Geometric Facet Web connecting Main & Inner Heart Rings */}
+      <Path
+        d={CRYSTAL_FACET_RIBS_PATH}
+        fill="none"
+        stroke="rgba(0, 245, 255, 0.18)"
+        strokeWidth={1.1}
+      />
+
+      {/* Concentric Inner Heart Ring (0.80x) */}
+      <Path
+        d={INNER_HEART.fullPath}
+        fill="none"
+        stroke="rgba(0, 245, 255, 0.42)"
+        strokeWidth={1.8}
+        strokeDasharray="10 7"
+      />
+
+      {/* Deep Core Harmonic Heart Ring (0.66x) */}
+      <Path
+        d={CORE_HEART.fullPath}
+        fill="none"
+        stroke="rgba(255, 42, 133, 0.36)"
+        strokeWidth={1.5}
+      />
+
+      {/* 3D Glass Specular Highlights on Left & Right Heart Lobes */}
+      <Path
+        d={RIGHT_LOBE_SPECULAR_PATH}
+        fill="none"
+        stroke="url(#lobeSpecularGrad)"
+        strokeWidth={4.2}
+        strokeLinecap="round"
+      />
+      <Path
+        d={LEFT_LOBE_SPECULAR_PATH}
+        fill="none"
+        stroke="url(#lobeSpecularGrad)"
+        strokeWidth={4.2}
+        strokeLinecap="round"
+      />
+    </G>
+  );
+});
+
+/**
+ * Isolated post-draw orbiting plasma comets layer so the parent welcome screen
+ * performs ZERO React re-renders once the initial 2.3s heart trace finishes.
+ */
+const OrbitingHeartComets = memo(function OrbitingHeartComets({
+  heartDisplaySize,
+  active,
+}: {
+  heartDisplaySize: number;
+  active: boolean;
+}) {
+  const [orbitHeadIndex, setOrbitHeadIndex] = useState(0);
+
+  useEffect(() => {
+    if (!active) return;
+    let rafId: number | null = null;
+    const startTime = Date.now();
+    const ORBIT_PERIOD_MS = 3200;
+    const MIN_COMMIT_MS = 55;
+    let lastCommitTime = 0;
+    let lastIdx = -1;
+
+    const tick = () => {
+      const now = Date.now();
+      if (now - lastCommitTime >= MIN_COMMIT_MS) {
+        lastCommitTime = now;
+        const orbitT = ((now - startTime) % ORBIT_PERIOD_MS) / ORBIT_PERIOD_MS;
+        const idx = Math.max(
+          0,
+          Math.min(HEART_SAMPLE_COUNT - 1, Math.floor(orbitT * HEART_SAMPLE_COUNT)),
+        );
+        if (idx !== lastIdx) {
+          lastIdx = idx;
+          setOrbitHeadIndex(idx);
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [active]);
+
+  const primarySparkPoint =
+    MAIN_HEART.points[Math.min(MAIN_HEART.points.length - 1, orbitHeadIndex)] ??
+    MAIN_HEART.points[0];
+  const primaryCometTrailPath = useMemo(
+    () => buildTrailPath(MAIN_HEART.points, orbitHeadIndex, 14, true),
+    [orbitHeadIndex],
+  );
+
+  const secondaryOrbitIndex =
+    (orbitHeadIndex + Math.floor(HEART_SAMPLE_COUNT / 2)) % HEART_SAMPLE_COUNT;
+  const secondarySparkPoint = MAIN_HEART.points[secondaryOrbitIndex] ?? MAIN_HEART.points[0];
+  const secondaryCometTrailPath = useMemo(
+    () => buildTrailPath(MAIN_HEART.points, secondaryOrbitIndex, 11, true),
+    [secondaryOrbitIndex],
+  );
+
+  const tertiaryInnerIndex =
+    (HEART_SAMPLE_COUNT - (orbitHeadIndex % HEART_SAMPLE_COUNT)) % HEART_SAMPLE_COUNT;
+  const tertiaryInnerSparkPoint = INNER_HEART.points[tertiaryInnerIndex] ?? INNER_HEART.points[0];
+  const tertiaryInnerTrailPath = useMemo(
+    () => buildTrailPath(INNER_HEART.points, tertiaryInnerIndex, 8, true),
+    [tertiaryInnerIndex],
+  );
+
+  return (
+    <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+      <Svg
+        width={heartDisplaySize}
+        height={heartDisplaySize}
+        viewBox={`0 0 ${SVG_SIZE} ${SVG_SIZE}`}>
+        <Defs>
+          <SvgLinearGradient id="orbitCometTrailGrad" x1="0" y1="0" x2="1" y2="1">
+            <Stop offset="0%" stopColor="#FFFFFF" stopOpacity="1" />
+            <Stop offset="45%" stopColor="#00F5FF" stopOpacity="0.92" />
+            <Stop offset="80%" stopColor="#FF2A85" stopOpacity="0.55" />
+            <Stop offset="100%" stopColor="#A855F7" stopOpacity="0.15" />
+          </SvgLinearGradient>
+        </Defs>
+        {primaryCometTrailPath ? (
+          <Path
+            d={primaryCometTrailPath}
+            fill="none"
+            stroke="url(#orbitCometTrailGrad)"
+            strokeWidth={10.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ) : null}
+        {secondaryCometTrailPath ? (
+          <Path
+            d={secondaryCometTrailPath}
+            fill="none"
+            stroke="#00F5FF"
+            strokeOpacity={0.78}
+            strokeWidth={6.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ) : null}
+        {tertiaryInnerTrailPath ? (
+          <Path
+            d={tertiaryInnerTrailPath}
+            fill="none"
+            stroke="#FDE047"
+            strokeOpacity={0.72}
+            strokeWidth={4.2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ) : null}
+        <G>
+          <Circle cx={primarySparkPoint.x} cy={primarySparkPoint.y} r={20} fill="rgba(0, 245, 255, 0.24)" />
+          <Circle cx={primarySparkPoint.x} cy={primarySparkPoint.y} r={11.5} fill="rgba(255, 42, 133, 0.72)" />
+          <Circle cx={primarySparkPoint.x} cy={primarySparkPoint.y} r={5.5} fill="#FFFFFF" />
+        </G>
+        <G>
+          <Circle cx={secondarySparkPoint.x} cy={secondarySparkPoint.y} r={15} fill="rgba(253, 224, 71, 0.28)" />
+          <Circle cx={secondarySparkPoint.x} cy={secondarySparkPoint.y} r={8} fill="#00F5FF" />
+          <Circle cx={secondarySparkPoint.x} cy={secondarySparkPoint.y} r={3.8} fill="#FFFFFF" />
+          <Circle cx={tertiaryInnerSparkPoint.x} cy={tertiaryInnerSparkPoint.y} r={11} fill="rgba(255, 42, 133, 0.28)" />
+          <Circle cx={tertiaryInnerSparkPoint.x} cy={tertiaryInnerSparkPoint.y} r={5.5} fill="#FDE047" />
+          <Circle cx={tertiaryInnerSparkPoint.x} cy={tertiaryInnerSparkPoint.y} r={2.5} fill="#FFFFFF" />
+        </G>
+      </Svg>
+    </View>
+  );
+});
+
 /* -------------------------------------------------------------------------- */
 /* Main Component: NewAccountHologramWelcome                                  */
 /* -------------------------------------------------------------------------- */
@@ -417,9 +653,8 @@ function NewAccountHologramWelcomeActive() {
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const isActive = useAnimationActive();
 
-  // Frame-accurate progressive heart drawing & triple orbiting comet state (throttled ~30fps, pauses when hidden)
+  // Progressive heart drawing state (stops completely once 2.3s trace finishes; post-draw comets run in isolated child)
   const [drawStepIndex, setDrawStepIndex] = useState(1);
-  const [orbitHeadIndex, setOrbitHeadIndex] = useState(1);
   const [isHeartFullyDrawn, setIsHeartFullyDrawn] = useState(false);
   const [greetingIndex, setGreetingIndex] = useState(0);
   const [isDismissing, setIsDismissing] = useState(false);
@@ -548,23 +783,21 @@ function NewAccountHologramWelcomeActive() {
       true,
     );
 
-    // Throttled ~30fps requestAnimationFrame loop driving the progressive heart path & orbiting spark comets
+    // Bounded ~24fps requestAnimationFrame loop driving ONLY the initial 2.3s progressive heart draw;
+    // stops cleanly on completion so the parent component stops re-rendering completely.
     let rafId: number | null = null;
     const startTime = Date.now();
     const DRAW_DURATION_MS = 2300;
-    const ORBIT_PERIOD_MS = 3200;
-    const MIN_COMMIT_MS = 33;
+    const MIN_COMMIT_MS = 42;
     let lastCommitTime = 0;
     let lastDrawIdx = -1;
-    let lastOrbitIdx = -1;
-    let markedComplete = false;
 
     const tick = () => {
       const now = Date.now();
       if (now - lastCommitTime >= MIN_COMMIT_MS) {
         lastCommitTime = now;
         const elapsed = now - startTime;
-        if (elapsed <= DRAW_DURATION_MS) {
+        if (elapsed < DRAW_DURATION_MS) {
           const rawT = Math.min(1, elapsed / DRAW_DURATION_MS);
           const eased =
             rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
@@ -576,28 +809,13 @@ function NewAccountHologramWelcomeActive() {
             lastDrawIdx = idx;
             setDrawStepIndex(idx);
           }
-          if (idx !== lastOrbitIdx) {
-            lastOrbitIdx = idx;
-            setOrbitHeadIndex(idx);
-          }
         } else {
-          if (!markedComplete) {
-            markedComplete = true;
-            lastDrawIdx = HEART_SAMPLE_COUNT;
-            setDrawStepIndex(HEART_SAMPLE_COUNT);
-            setIsHeartFullyDrawn(true);
-            fireHaptic('complete');
-          }
-          const orbitElapsed = elapsed - DRAW_DURATION_MS;
-          const orbitT = (orbitElapsed % ORBIT_PERIOD_MS) / ORBIT_PERIOD_MS;
-          const idx = Math.max(
-            0,
-            Math.min(HEART_SAMPLE_COUNT - 1, Math.floor(orbitT * HEART_SAMPLE_COUNT)),
-          );
-          if (idx !== lastOrbitIdx) {
-            lastOrbitIdx = idx;
-            setOrbitHeadIndex(idx);
-          }
+          lastDrawIdx = HEART_SAMPLE_COUNT;
+          setDrawStepIndex(HEART_SAMPLE_COUNT);
+          setIsHeartFullyDrawn(true);
+          fireHaptic('complete');
+          rafId = null;
+          return;
         }
       }
       rafId = requestAnimationFrame(tick);
@@ -825,39 +1043,16 @@ function NewAccountHologramWelcomeActive() {
     [effectiveDrawStepIndex, effectiveHeartFullyDrawn],
   );
 
-  const primarySparkPoint =
-    MAIN_HEART.points[Math.min(MAIN_HEART.points.length - 1, orbitHeadIndex)] ??
+  const drawingSparkPoint =
+    MAIN_HEART.points[Math.min(MAIN_HEART.points.length - 1, effectiveDrawStepIndex)] ??
     MAIN_HEART.points[0];
 
-  const primaryCometTrailPath = useMemo(
-    () => buildTrailPath(MAIN_HEART.points, orbitHeadIndex, 34, isHeartFullyDrawn),
-    [isHeartFullyDrawn, orbitHeadIndex],
-  );
-
-  const secondaryOrbitIndex =
-    (orbitHeadIndex + Math.floor(HEART_SAMPLE_COUNT / 2)) % HEART_SAMPLE_COUNT;
-  const secondarySparkPoint =
-    MAIN_HEART.points[secondaryOrbitIndex] ?? MAIN_HEART.points[0];
-
-  const secondaryCometTrailPath = useMemo(
+  const drawingCometTrailPath = useMemo(
     () =>
-      isHeartFullyDrawn
-        ? buildTrailPath(MAIN_HEART.points, secondaryOrbitIndex, 28, true)
-        : '',
-    [isHeartFullyDrawn, secondaryOrbitIndex],
-  );
-
-  const tertiaryInnerIndex =
-    (HEART_SAMPLE_COUNT - (orbitHeadIndex % HEART_SAMPLE_COUNT)) % HEART_SAMPLE_COUNT;
-  const tertiaryInnerSparkPoint =
-    INNER_HEART.points[tertiaryInnerIndex] ?? INNER_HEART.points[0];
-
-  const tertiaryInnerTrailPath = useMemo(
-    () =>
-      isHeartFullyDrawn
-        ? buildTrailPath(INNER_HEART.points, tertiaryInnerIndex, 20, true)
-        : '',
-    [isHeartFullyDrawn, tertiaryInnerIndex],
+      effectiveHeartFullyDrawn
+        ? ''
+        : buildTrailPath(MAIN_HEART.points, effectiveDrawStepIndex, 14, false),
+    [effectiveDrawStepIndex, effectiveHeartFullyDrawn],
   );
 
   const activeGreeting = FIRST_BOOT_GREETINGS[greetingIndex] ?? FIRST_BOOT_GREETINGS[0];
@@ -951,10 +1146,10 @@ function NewAccountHologramWelcomeActive() {
           </Svg>
         </Animated.View>
 
-        {/* 5 Continuous Concentric Holographic Heart Waves expanding to full screen */}
+        {/* 3 Concentric Holographic Heart Waves expanding to full screen (smooth 60fps budget) */}
         <ExpandingFullScreenHeartWave
           index={0}
-          totalWaves={5}
+          totalWaves={3}
           maxScale={fullScreenMaxScale}
           color="#00F5FF"
           secondaryColor="#FF2A85"
@@ -962,7 +1157,7 @@ function NewAccountHologramWelcomeActive() {
         />
         <ExpandingFullScreenHeartWave
           index={1}
-          totalWaves={5}
+          totalWaves={3}
           maxScale={fullScreenMaxScale}
           color="#FF2A85"
           secondaryColor="#FDE047"
@@ -970,26 +1165,10 @@ function NewAccountHologramWelcomeActive() {
         />
         <ExpandingFullScreenHeartWave
           index={2}
-          totalWaves={5}
+          totalWaves={3}
           maxScale={fullScreenMaxScale}
           color="#A855F7"
           secondaryColor="#00F5FF"
-          active={isActive}
-        />
-        <ExpandingFullScreenHeartWave
-          index={3}
-          totalWaves={5}
-          maxScale={fullScreenMaxScale}
-          color="#FDE047"
-          secondaryColor="#FF2A85"
-          active={isActive}
-        />
-        <ExpandingFullScreenHeartWave
-          index={4}
-          totalWaves={5}
-          maxScale={fullScreenMaxScale}
-          color="#38BDF8"
-          secondaryColor="#A855F7"
           active={isActive}
         />
       </View>
@@ -1143,99 +1322,13 @@ function NewAccountHologramWelcomeActive() {
                 </SvgLinearGradient>
               </Defs>
 
-              {/* Layer 0: Outer Cyber-Hologram Halo Heart Track & Harmonic Jewel Nodes */}
-              <Path
-                d={OUTER_HALO_HEART.fullPath}
-                fill="none"
-                stroke="rgba(0, 245, 255, 0.24)"
-                strokeWidth={1.6}
-                strokeDasharray="6 9"
-              />
-              {HARMONIC_JEWEL_INDICES.map((ptIdx, idx) => {
-                const pt = OUTER_HALO_HEART.points[ptIdx];
-                if (!pt) return null;
-                const isGold = idx % 3 === 0;
-                const isMagenta = idx % 3 === 1;
-                return (
-                  <G key={`jewel-${ptIdx}`}>
-                    <Circle
-                      cx={pt.x}
-                      cy={pt.y}
-                      r={5.5}
-                      fill={
-                        isGold
-                          ? 'rgba(253, 224, 71, 0.22)'
-                          : isMagenta
-                            ? 'rgba(255, 42, 133, 0.24)'
-                            : 'rgba(0, 245, 255, 0.24)'
-                      }
-                    />
-                    <Circle
-                      cx={pt.x}
-                      cy={pt.y}
-                      r={2.2}
-                      fill={isGold ? '#FDE047' : isMagenta ? '#FF2A85' : '#00F5FF'}
-                    />
-                  </G>
-                );
-              })}
+              {/* Memoized Static Layer 0 & Layer 1 (outer halo, jewel nodes & blueprint guide) */}
+              <StaticHeartBackdropLayers />
 
-              {/* Layer 1: Faint Blueprint Guide Track of the Main Heart */}
-              <Path
-                d={MAIN_HEART.fullPath}
-                fill="none"
-                stroke="rgba(255, 42, 133, 0.18)"
-                strokeWidth={2}
-                strokeDasharray="8 8"
-              />
-
-              {/* Layer 2: Crystalline Facet Ribs, Volumetric Radial Core & Inner Harmonic Hearts */}
+              {/* Layer 2: Memoized Crystalline Facet Ribs, Volumetric Radial Core & Inner Harmonic Hearts */}
               {crystallineRevealOpacity > 0 ? (
                 <G opacity={crystallineRevealOpacity}>
-                  {/* Volumetric Radial Core Glow & Iridescent Glass Fill */}
-                  <Path d={MAIN_HEART.fullPath} fill="url(#heartInnerFill)" />
-                  <Path d={MAIN_HEART.fullPath} fill="url(#heartRadialCore)" />
-
-                  {/* Crystalline Geometric Facet Web connecting Main & Inner Heart Rings */}
-                  <Path
-                    d={CRYSTAL_FACET_RIBS_PATH}
-                    fill="none"
-                    stroke="rgba(0, 245, 255, 0.18)"
-                    strokeWidth={1.1}
-                  />
-
-                  {/* Concentric Inner Heart Ring (0.80x) */}
-                  <Path
-                    d={INNER_HEART.fullPath}
-                    fill="none"
-                    stroke="rgba(0, 245, 255, 0.42)"
-                    strokeWidth={1.8}
-                    strokeDasharray="10 7"
-                  />
-
-                  {/* Deep Core Harmonic Heart Ring (0.66x) */}
-                  <Path
-                    d={CORE_HEART.fullPath}
-                    fill="none"
-                    stroke="rgba(255, 42, 133, 0.36)"
-                    strokeWidth={1.5}
-                  />
-
-                  {/* 3D Glass Specular Highlights on Left & Right Heart Lobes */}
-                  <Path
-                    d={RIGHT_LOBE_SPECULAR_PATH}
-                    fill="none"
-                    stroke="url(#lobeSpecularGrad)"
-                    strokeWidth={4.2}
-                    strokeLinecap="round"
-                  />
-                  <Path
-                    d={LEFT_LOBE_SPECULAR_PATH}
-                    fill="none"
-                    stroke="url(#lobeSpecularGrad)"
-                    strokeWidth={4.2}
-                    strokeLinecap="round"
-                  />
+                  <CrystallineHeartInterior />
                 </G>
               ) : null}
 
@@ -1304,111 +1397,48 @@ function NewAccountHologramWelcomeActive() {
                 strokeLinejoin="round"
               />
 
-              {/* Moving Comet Trail 1 (Primary Drawing Brush Comet) */}
-              {primaryCometTrailPath ? (
-                <Path
-                  d={primaryCometTrailPath}
-                  fill="none"
-                  stroke="url(#cometTrailGrad)"
-                  strokeWidth={10.5}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              ) : null}
-
-              {/* Moving Comet Trail 2 (Counter-orbiting cyan/gold energy stream on Main Heart) */}
-              {secondaryCometTrailPath ? (
-                <Path
-                  d={secondaryCometTrailPath}
-                  fill="none"
-                  stroke="#00F5FF"
-                  strokeOpacity={0.78}
-                  strokeWidth={6.5}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              ) : null}
-
-              {/* Moving Comet Trail 3 (Inner Heart Ring Golden-Rose Energy Stream) */}
-              {tertiaryInnerTrailPath ? (
-                <Path
-                  d={tertiaryInnerTrailPath}
-                  fill="none"
-                  stroke="#FDE047"
-                  strokeOpacity={0.72}
-                  strokeWidth={4.2}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              ) : null}
-
-              {/* Moving Spark / Comet Head 1 (Primary Plasma Orb) */}
-              <G>
-                <Circle
-                  cx={primarySparkPoint.x}
-                  cy={primarySparkPoint.y}
-                  r={20}
-                  fill="rgba(0, 245, 255, 0.24)"
-                />
-                <Circle
-                  cx={primarySparkPoint.x}
-                  cy={primarySparkPoint.y}
-                  r={11.5}
-                  fill="rgba(255, 42, 133, 0.72)"
-                />
-                <Circle
-                  cx={primarySparkPoint.x}
-                  cy={primarySparkPoint.y}
-                  r={5.5}
-                  fill="#FFFFFF"
-                />
-              </G>
-
-              {/* Moving Spark / Comet Head 2 & 3 (Active once heart completes) */}
-              {isHeartFullyDrawn ? (
+              {/* Active Drawing Brush Comet (rendered only during the initial 2.3s trace) */}
+              {!effectiveHeartFullyDrawn ? (
                 <G>
-                  {/* Comet Head 2 on Main Heart */}
+                  {drawingCometTrailPath ? (
+                    <Path
+                      d={drawingCometTrailPath}
+                      fill="none"
+                      stroke="url(#cometTrailGrad)"
+                      strokeWidth={10.5}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  ) : null}
                   <Circle
-                    cx={secondarySparkPoint.x}
-                    cy={secondarySparkPoint.y}
-                    r={15}
-                    fill="rgba(253, 224, 71, 0.28)"
+                    cx={drawingSparkPoint.x}
+                    cy={drawingSparkPoint.y}
+                    r={20}
+                    fill="rgba(0, 245, 255, 0.24)"
                   />
                   <Circle
-                    cx={secondarySparkPoint.x}
-                    cy={secondarySparkPoint.y}
-                    r={8}
-                    fill="#00F5FF"
+                    cx={drawingSparkPoint.x}
+                    cy={drawingSparkPoint.y}
+                    r={11.5}
+                    fill="rgba(255, 42, 133, 0.72)"
                   />
                   <Circle
-                    cx={secondarySparkPoint.x}
-                    cy={secondarySparkPoint.y}
-                    r={3.8}
-                    fill="#FFFFFF"
-                  />
-
-                  {/* Comet Head 3 on Inner Heart Ring */}
-                  <Circle
-                    cx={tertiaryInnerSparkPoint.x}
-                    cy={tertiaryInnerSparkPoint.y}
-                    r={11}
-                    fill="rgba(255, 42, 133, 0.28)"
-                  />
-                  <Circle
-                    cx={tertiaryInnerSparkPoint.x}
-                    cy={tertiaryInnerSparkPoint.y}
+                    cx={drawingSparkPoint.x}
+                    cy={drawingSparkPoint.y}
                     r={5.5}
-                    fill="#FDE047"
-                  />
-                  <Circle
-                    cx={tertiaryInnerSparkPoint.x}
-                    cy={tertiaryInnerSparkPoint.y}
-                    r={2.5}
                     fill="#FFFFFF"
                   />
                 </G>
               ) : null}
             </Svg>
+
+            {/* Isolated Post-Draw Orbiting Plasma Comets (0 parent re-renders once traced) */}
+            {effectiveHeartFullyDrawn ? (
+              <OrbitingHeartComets
+                heartDisplaySize={heartDisplaySize}
+                active={isActive && isHeartFullyDrawn}
+              />
+            ) : null}
 
             {/* Center "10T4" & "GVCN Ngô Vũ Hảo" with Moving Hologram Effect */}
             <Animated.View

@@ -11,7 +11,7 @@ import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { usePathname } from 'expo-router';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import Animated, { FadeInDown, FadeOutDown } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -19,6 +19,7 @@ import { AssistantSheet } from '@/components/assistant/assistant-sheet';
 import { MascotAvatar } from '@/components/assistant/mascot-avatar';
 import { AmbientParticles } from '@/components/decor/ambient-particles';
 import { LoginRewardModal } from '@/components/rewards/login-reward-modal';
+import { DESKTOP_SIDEBAR_BREAKPOINT } from '@/components/ui/screen';
 import { useToast } from '@/components/ui/toast';
 import { MASCOTS } from '@/constants/decor-meta';
 import { APP_TOUR_STEPS, getPageGuide } from '@/constants/guide-data';
@@ -64,7 +65,9 @@ export const AssistantOverlay = memo(function AssistantOverlay() {
   }, [decorLoaded, canClaimLoginReward, lastLoginRewardDate, openLoginRewardModal, auth.loginEventId]);
 
   const isTabScreen = TAB_ROUTES.has(pathname);
-  const bottomOffset = insets.bottom + (isTabScreen ? 86 : 22);
+  const { width } = useWindowDimensions();
+  const isDesktopSidebar = Platform.OS === 'web' && width >= DESKTOP_SIDEBAR_BREAKPOINT;
+  const bottomOffset = insets.bottom + (isTabScreen && !isDesktopSidebar ? 86 : 20);
   const mascot = MASCOTS[decor.mascotId] ?? MASCOTS.foxy;
   const pageGuide = getPageGuide(pathname);
 

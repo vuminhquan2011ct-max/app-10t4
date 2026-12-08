@@ -49,3 +49,6 @@ example
 
 # Supabase CLI temp metadata
 supabase/.temp/
+
+# Export archives
+*.zip

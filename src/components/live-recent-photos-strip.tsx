@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { router } from 'expo-router';
-import { memo, useCallback, useMemo, useRef, useState, type ReactElement } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   ActivityIndicator,
   Linking,
@@ -49,10 +49,10 @@ import { useAuth } from '@/store/auth-store';
 import { useClassStore } from '@/store/class-store';
 import { useSaved } from '@/store/saved-store';
 
-function formatShortTime(iso: string): string {
+function formatShortTime(iso: string, nowMs: number): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return '';
-  const diffMin = Math.floor((Date.now() - ts) / 60_000);
+  const diffMin = Math.floor((nowMs - ts) / 60_000);
   if (diffMin < 1) return 'Vừa xong';
   if (diffMin < 60) return `${diffMin}p trước`;
   const diffHr = Math.floor(diffMin / 60);
@@ -60,10 +60,10 @@ function formatShortTime(iso: string): string {
   return new Date(ts).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' });
 }
 
-function isVeryRecent(iso: string): boolean {
+function isVeryRecent(iso: string, nowMs: number): boolean {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return false;
-  return Date.now() - ts < 15 * 60_000;
+  return nowMs - ts < 15 * 60_000;
 }
 
 function getPhotoSaveRefId(item: Pick<DriveMediaItem, 'id' | 'driveFileId'>): string {
@@ -87,7 +87,7 @@ function getPhotoPreviewUrl(item: DriveMediaItem): string | undefined {
  * - EVERY authenticated class member (Học sinh, Ban cán sự, GV Bộ môn, GVCN) may upload
  *   or replace the timetable photo; the server (`drive-proxy` + Apps Script) atomically
  *   purges older files in `ThoiKhoaBieu_Lop` and stale `[TKB]` rows so 1/1 stays clean.
- * - Photo owner, Ban cán sự (`isOfficer` / `editor`), and GVCN (`isTeacher`) may cleanly
+ * - Photo owner, explicit library editor (`editor`), and GVCN (`isTeacher`) may cleanly
  *   wipe photos from BOTH Google Drive and Supabase via 2-tap `ConfirmActionButton`.
  * - 1-tap Bookmark (`useSaved`) on both the active Timetable photo & recent class photos.
  */
@@ -122,7 +122,13 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
 
   const [previewItem, setPreviewItem] = useState<DriveMediaItem | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const metaSnapshotsRef = useRef<Map<string, SaveDriveMediaMeta>>(new Map());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(id);
+  }, []);
 
   const uploaderName = useMemo(() => {
     const profileName = auth.profile?.displayName?.trim();
@@ -563,7 +569,7 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
             ) : (
               <>
                 <View pointerEvents="none" style={styles.topLeftBadge}>
-                  {isVeryRecent(activeTimetablePhoto.createdAt) ? (
+                  {isVeryRecent(activeTimetablePhoto.createdAt, nowMs) ? (
                     <View style={styles.newPill}>
                       <Text style={styles.newPillText}>MỚI CẬP NHẬT</Text>
                     </View>
@@ -598,7 +604,7 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
               label={
                 activeTimetablePhoto.pending
                   ? 'Đang tải...'
-                  : formatShortTime(activeTimetablePhoto.createdAt) || 'Đã lưu'
+                  : formatShortTime(activeTimetablePhoto.createdAt, nowMs) || 'Đã lưu'
               }
               color={'accentText'}
               soft={'accentSoft'}
@@ -779,7 +785,7 @@ export const LiveRecentPhotosStrip = memo(function LiveRecentPhotosStrip(): Reac
                     <Ionicons
                       name={saved ? 'bookmark' : 'bookmark-outline'}
                       size={13.5}
-                      color="#FFFFFF"
+                      color={saved ? theme.accentOnFill : '#FFFFFF'}
                     />
                   </Pressable>
                 </View>

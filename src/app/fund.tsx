@@ -42,6 +42,7 @@ export default function FundScreen() {
     removeFundTransaction,
     toggleFundPaid,
     updateFundCycle,
+    pullNow,
   } = useClassStore();
   const theme = useTheme();
   const gradient = useBrandGradient();
@@ -109,7 +110,7 @@ export default function FundScreen() {
   };
 
   return (
-    <Screen withTabBar={false}>
+    <Screen withTabBar={false} onRefresh={pullNow}>
       <PageHeader
         title={'Quỹ lớp ' + classInfo.name}
         subtitle={'Minh bạch thu chi & theo dõi đóng quỹ'}
@@ -259,7 +260,29 @@ export default function FundScreen() {
           </ScrollView>
 
           {visibleTx.length === 0 ? (
-            <EmptyState icon={'wallet-outline'} title={'Chưa có giao dịch nào'} />
+            <View style={{ alignItems: 'center', gap: Spacing.two }}>
+              <EmptyState
+                icon={'wallet-outline'}
+                title={
+                  fundTransactions.length === 0
+                    ? 'Chưa có giao dịch quỹ lớp nào'
+                    : 'Không có giao dịch thuộc bộ lọc này'
+                }
+                message={
+                  role === 'teacher'
+                    ? 'Ghi lại các khoản thu/chi để sổ quỹ lớp luôn rõ ràng và minh bạch với phụ huynh.'
+                    : 'Các khoản thu chi quỹ lớp do GVCN / Thủ quỹ ghi nhận sẽ hiển thị minh bạch tại đây.'
+                }
+              />
+              {role === 'teacher' && !formOpen ? (
+                <Button
+                  label={'Ghi giao dịch đầu tiên'}
+                  size={'sm'}
+                  icon={'add-circle-outline'}
+                  onPress={() => setFormOpen(true)}
+                />
+              ) : null}
+            </View>
           ) : (
             visibleTx.map((tx, i) => {
               const isIncome = tx.kind === 'income';
@@ -374,7 +397,11 @@ export default function FundScreen() {
           </Card>
 
           {sortedStudents.length === 0 ? (
-            <EmptyState icon={'people-outline'} title={'Chưa có học sinh nào'} />
+            <EmptyState
+              icon={'people-outline'}
+              title={'Chưa có học sinh nào'}
+              message={'Danh sách thành viên để theo dõi đóng quỹ sẽ xuất hiện khi lớp có học sinh.'}
+            />
           ) : (
             sortedStudents.map((s) => {
               const paid = Boolean(fundPaid[s.id]);

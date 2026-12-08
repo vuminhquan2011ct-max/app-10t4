@@ -13,6 +13,7 @@ import { AssistantOverlay } from '@/components/assistant/assistant-overlay';
 import { CommandPaletteProvider } from '@/components/command-palette';
 import { SectionErrorBoundary } from '@/components/ui/section-error-boundary';
 import { SyncStatusBanner } from '@/components/ui/sync-status-banner';
+import { WorkspaceLoading } from '@/components/ui/workspace-loading';
 import { useAuth } from '@/store/auth-store';
 import { ClassStoreProvider, useClassStore } from '@/store/class-store';
 import { DecorProvider } from '@/store/decor-store';
@@ -31,7 +32,7 @@ function WorkspaceStack() {
     if (ready) SplashScreen.hideAsync().catch(() => {});
   }, [ready]);
 
-  if (!ready) return null;
+  if (!ready) return <WorkspaceLoading label="Đang đồng bộ dữ liệu lớp 10T4..." />;
 
   return (
     <CommandPaletteProvider>

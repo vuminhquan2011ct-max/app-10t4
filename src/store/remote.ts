@@ -117,10 +117,26 @@ function getLegacyTemplate(): PersistedState {
   return cachedLegacyTemplate;
 }
 
+const MAX_CONTENT_RESET_FUTURE_SKEW_MS = 5 * 60_000;
+
+function clampResetTimestamp(iso?: string | null): { iso: string | null; ms: number } {
+  if (!iso || typeof iso !== 'string') return { iso: null, ms: 0 };
+  const trimmed = iso.trim();
+  if (!trimmed) return { iso: null, ms: 0 };
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms) || ms <= 0) return { iso: null, ms: 0 };
+  if (ms > Date.now() + MAX_CONTENT_RESET_FUTURE_SKEW_MS) {
+    return { iso: null, ms: 0 };
+  }
+  return { iso: trimmed, ms };
+}
+
 function hydrateRemotePayload(raw: Partial<PersistedState>): PersistedState {
   const tpl = getLegacyTemplate();
+  const clampedContentReset = clampResetTimestamp(raw.contentResetAt).iso;
   const filled: Partial<PersistedState> = {
     ...raw,
+    contentResetAt: clampedContentReset,
     announcements: Array.isArray(raw.announcements) ? raw.announcements : tpl.announcements,
     fundTransactions: Array.isArray(raw.fundTransactions)
       ? raw.fundTransactions
@@ -174,6 +190,9 @@ export function stripForSharedSync(state: PersistedState): Record<string, unknow
   return {
     ...rest,
     students: safeStudents,
+    // Private/anonymous student feedback is stored strictly in `public.class_feedback`
+    // with per-author / GVCN RLS — never upload it into shared `public.class_state`.
+    feedback: [],
     registeredTeachers: state.registeredTeachers ?? [],
     dutyLogs: state.dutyLogs ?? {},
     deletedStudentIds: state.deletedStudentIds ?? {},
@@ -181,7 +200,7 @@ export function stripForSharedSync(state: PersistedState): Record<string, unknow
     deletedDriveFileIds: state.deletedDriveFileIds ?? {},
     deletedItemIds: state.deletedItemIds ?? {},
     accountsResetAt: state.accountsResetAt ?? null,
-    contentResetAt: state.contentResetAt ?? null,
+    contentResetAt: clampResetTimestamp(state.contentResetAt).iso,
   };
 }
 
@@ -1079,14 +1098,16 @@ export function mergeClassStates(
   const remoteResetNewer = remoteResetMs > localResetMs;
   const localResetNewer = localResetMs > remoteResetMs;
 
-  const remoteContentResetMs = ts(r.contentResetAt);
-  const localContentResetMs = ts(l.contentResetAt);
+  const remoteContentReset = clampResetTimestamp(r.contentResetAt);
+  const localContentReset = clampResetTimestamp(l.contentResetAt);
+  const remoteContentResetMs = remoteContentReset.ms;
+  const localContentResetMs = localContentReset.ms;
   const effectiveContentResetMs = Math.max(remoteContentResetMs, localContentResetMs);
   const effectiveContentResetAt =
     effectiveContentResetMs > 0
       ? remoteContentResetMs >= localContentResetMs
-        ? (r.contentResetAt ?? null)
-        : (l.contentResetAt ?? null)
+        ? remoteContentReset.iso
+        : localContentReset.iso
       : null;
 
   const remoteContentResetNewer = remoteContentResetMs > localContentResetMs;
@@ -1404,15 +1425,26 @@ type FetchedClassStateRaw = {
   rawUpdatedAt: string | null;
 };
 
-const CAS_MAX_ATTEMPTS = 3;
+/** Retryable optimistic-locking conflict error thrown when CAS exhausts attempts. */
+export class ClassStateConflictError extends Error {
+  readonly status = 409;
+  readonly retryable = true;
+
+  constructor(message = 'Xung đột đồng bộ dữ liệu lớp (CAS conflict), sẽ thử lại tự động.') {
+    super(message);
+    this.name = 'ClassStateConflictError';
+  }
+}
+
+const CAS_MAX_ATTEMPTS = 5;
 const CLASS_STATE_COALESCE_TTL_MS = 400;
 
 let inFlightClassStateRaw: Promise<FetchedClassStateRaw | null> | null = null;
 let lastClassStateCache: { value: FetchedClassStateRaw; fetchedAt: number } | null = null;
 let inFlightUpdatedAt: Promise<string | null> | null = null;
 
-function sleepWithJitter(attempt: number, baseMs = 90, maxMs = 600): Promise<void> {
-  const delay = computeJitteredBackoffMs(attempt, { baseMs, maxMs, jitterRatio: 0.4 });
+function sleepWithJitter(attempt: number, baseMs = 90, maxMs = 900): Promise<void> {
+  const delay = computeJitteredBackoffMs(attempt, { baseMs, maxMs, jitterRatio: 0.45 });
   return new Promise((resolve) => setTimeout(resolve, delay));
 }
 
@@ -1546,9 +1578,9 @@ export async function fetchClassStateRemote(options?: {
 }
 
 /**
- * Atomic fetch -> merge -> optimistic CAS update (with up to 2 jittered conflict retries
- * and safe first-write upsert fallback) into `public.class_state` (`id = 'class10t4'`),
- * followed by an immediate cross-device Realtime Broadcast.
+ * Atomic fetch -> merge -> optimistic CAS update (with up to 5 jittered conflict retries
+ * and retryable conflict rejection instead of blind last-write-wins upsert) into
+ * `public.class_state` (`id = 'class10t4'`), followed by a Realtime Broadcast.
  */
 export async function pushClassStateMerged(
   localState: PersistedState,
@@ -1573,7 +1605,7 @@ export async function pushClassStateMerged(
       const expectedUpdatedAt = remote?.rawUpdatedAt ?? null;
       const isFinalAttempt = attempt === CAS_MAX_ATTEMPTS - 1;
 
-      if (expectedUpdatedAt && !isFinalAttempt) {
+      if (expectedUpdatedAt) {
         const { data, error } = await supabase
           .from('class_state')
           .update({ data: payload, updated_at: now })
@@ -1584,9 +1616,20 @@ export async function pushClassStateMerged(
 
         if (error) throw error;
         if (!data) {
-          // Concurrent writer updated `updated_at` during RTT -> jittered backoff, re-fetch & retry.
-          await sleepWithJitter(attempt);
-          continue;
+          if (!isFinalAttempt) {
+            // Concurrent writer updated `updated_at` during RTT -> jittered backoff, re-fetch & retry.
+            await sleepWithJitter(attempt);
+            continue;
+          }
+          const conflictErr = new ClassStateConflictError(
+            `CAS retry limit (${CAS_MAX_ATTEMPTS}) reached while syncing class_state`,
+          );
+          reportNonFatal(
+            'remote',
+            conflictErr,
+            `pushClassStateMerged:${options?.reason ?? 'sync'}`,
+          );
+          throw conflictErr;
         }
 
         const updatedAt = data.updated_at || now;
@@ -1602,38 +1645,7 @@ export async function pushClassStateMerged(
         return { state: merged, updatedAt };
       }
 
-      if (expectedUpdatedAt && isFinalAttempt) {
-        // Try CAS one last time before falling back to upsert so concurrent edits still win cleanly.
-        const { data: casData, error: casErr } = await supabase
-          .from('class_state')
-          .update({ data: payload, updated_at: now })
-          .eq('id', REMOTE_ROW_ID)
-          .eq('updated_at', expectedUpdatedAt)
-          .select('updated_at')
-          .maybeSingle<{ updated_at?: string | null }>();
-
-        if (casErr) throw casErr;
-        if (casData) {
-          const updatedAt = casData.updated_at || now;
-          lastClassStateCache = {
-            value: { state: merged, updatedAt, rawUpdatedAt: casData.updated_at ?? now },
-            fetchedAt: Date.now(),
-          };
-          emitLiveBroadcast({
-            type: 'state-updated',
-            updatedAt,
-            reason: options?.reason,
-          });
-          return { state: merged, updatedAt };
-        }
-        reportNonFatal(
-          'remote',
-          new Error('CAS retry limit reached; falling back to merged upsert'),
-          `pushClassStateMerged:${options?.reason ?? 'sync'}`,
-        );
-      }
-
-      // First-write (row absent) or post-CAS-contention fallback upsert.
+      // First-write bootstrap ONLY when the `class10t4` row does not exist yet.
       const { data, error } = await supabase
         .from('class_state')
         .upsert(
@@ -1659,12 +1671,12 @@ export async function pushClassStateMerged(
       return { state: merged, updatedAt };
     }
 
-    return null;
+    throw new ClassStateConflictError();
   });
 }
 
 /**
- * Immediately pull-merge-upsert a newly registered or renamed student/teacher
+ * Immediately pull-merge-CAS-update a newly registered or renamed student/teacher
  * into `public.class_state` and broadcast both `member-registered` and
  * `state-updated` so every open device reflects the new name within <1s.
  */
@@ -1677,140 +1689,175 @@ export async function upsertRegisteredMemberToCloud(
 
   try {
     return await enqueueClassStateWrite(async () => {
-      // Do NOT swallow read errors: abort cleanly (outer catch returns null) instead of overwriting cloud state.
-      const remote = await fetchClassStateRemote();
-      const base = remote?.state ?? getLegacyTemplate();
-      const now = new Date().toISOString();
-      const effectiveResetMs = Math.max(ts(ACCOUNTS_RESET_EPOCH), ts(base.accountsResetAt));
+      for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt += 1) {
+        // Always bypass cache so CAS reads the freshest revision before mutating.
+        const remote = await fetchClassStateRaw({ bypassCache: true });
+        const base = remote?.state ?? getLegacyTemplate();
+        const expectedUpdatedAt = remote?.rawUpdatedAt ?? null;
+        const now = nextMonotonicIso(expectedUpdatedAt);
+        const effectiveResetMs = Math.max(ts(ACCOUNTS_RESET_EPOCH), ts(base.accountsResetAt));
 
-      let nextState: PersistedState;
-      let memberId: string;
-      let memberName: string;
+        let nextState: PersistedState;
+        let memberId: string;
+        let memberName: string;
 
-      if (member.kind === 'student') {
-        const incomingTime = Math.max(ts(member.student.updatedAt), ts(member.student.createdAt));
-        if (effectiveResetMs > 0 && incomingTime > 0 && incomingTime < effectiveResetMs) {
-          return base;
+        if (member.kind === 'student') {
+          const incomingTime = Math.max(ts(member.student.updatedAt), ts(member.student.createdAt));
+          if (effectiveResetMs > 0 && incomingTime > 0 && incomingTime < effectiveResetMs) {
+            return base;
+          }
+          const stu: Student = {
+            ...member.student,
+            updatedAt: member.student.updatedAt || now,
+            createdAt: member.student.createdAt || now,
+          };
+          memberId = stu.id;
+          memberName = stu.name;
+
+          const nextDeletedStudents = { ...(base.deletedStudentIds ?? {}) };
+          delete nextDeletedStudents[stu.id];
+
+          const existsIdx = base.students.findIndex((s) => s.id === stu.id);
+          const nextStudents =
+            existsIdx >= 0
+              ? base.students.map((s, idx) =>
+                  idx === existsIdx
+                    ? {
+                        ...s,
+                        ...stu,
+                        phone: s.phone ?? stu.phone ?? null,
+                        email: s.email ?? stu.email ?? null,
+                        address: s.address ?? stu.address ?? null,
+                        note: s.note ?? stu.note ?? null,
+                      }
+                    : s,
+                )
+              : [...base.students, stu];
+
+          const logAction =
+            existsIdx >= 0
+              ? `Cập nhật học sinh ${stu.name} (ID: ${stu.code})`
+              : `Đăng ký tài khoản học sinh ${stu.name} (ID: ${stu.code})`;
+          const logItem: ActivityLogItem = {
+            id: createId('log'),
+            actor: stu.name,
+            actorStudentId: stu.id,
+            action: logAction,
+            createdAt: now,
+          };
+
+          nextState = {
+            ...base,
+            students: nextStudents,
+            deletedStudentIds: nextDeletedStudents,
+            activityLog: [logItem, ...base.activityLog].slice(0, 40),
+          };
+        } else {
+          const incomingTime = Math.max(ts(member.teacher.updatedAt), ts(member.teacher.createdAt));
+          if (effectiveResetMs > 0 && incomingTime > 0 && incomingTime < effectiveResetMs) {
+            return base;
+          }
+          const teacher: RegisteredTeacherPublic = {
+            ...member.teacher,
+            updatedAt: member.teacher.updatedAt || now,
+            createdAt: member.teacher.createdAt || now,
+          };
+          memberId = teacher.id;
+          memberName = teacher.name;
+
+          const nextDeletedTeachers = { ...(base.deletedTeacherIds ?? {}) };
+          delete nextDeletedTeachers[teacher.id];
+
+          const existingTeachers = base.registeredTeachers ?? [];
+          const existsIdx = existingTeachers.findIndex((t) => t.id === teacher.id);
+          const nextTeachers =
+            existsIdx >= 0
+              ? existingTeachers.map((t, idx) => (idx === existsIdx ? teacher : t))
+              : [...existingTeachers, teacher];
+
+          const roleLabel =
+            teacher.role === 'teacher'
+              ? 'GV Chủ nhiệm'
+              : `GV Bộ môn${teacher.subject ? ` (${teacher.subject})` : ''}`;
+          const logAction =
+            existsIdx >= 0
+              ? `Cập nhật ${roleLabel} ${teacher.name} (ID: ${teacher.loginId})`
+              : `Đăng ký tài khoản ${roleLabel} ${teacher.name} (ID: ${teacher.loginId})`;
+          const logItem: ActivityLogItem = {
+            id: createId('log'),
+            actor: teacher.name,
+            actorStudentId: null,
+            action: logAction,
+            createdAt: now,
+          };
+
+          nextState = {
+            ...base,
+            registeredTeachers: nextTeachers,
+            deletedTeacherIds: nextDeletedTeachers,
+            activityLog: [logItem, ...base.activityLog].slice(0, 40),
+          };
         }
-        const stu: Student = {
-          ...member.student,
-          updatedAt: member.student.updatedAt || now,
-          createdAt: member.student.createdAt || now,
-        };
-        memberId = stu.id;
-        memberName = stu.name;
 
-        const nextDeletedStudents = { ...(base.deletedStudentIds ?? {}) };
-        delete nextDeletedStudents[stu.id];
+        const payload = stripForSharedSync(nextState);
+        const isFinalAttempt = attempt === CAS_MAX_ATTEMPTS - 1;
+        let writtenUpdatedAt: string | null = null;
 
-        const existsIdx = base.students.findIndex((s) => s.id === stu.id);
-        const nextStudents =
-          existsIdx >= 0
-            ? base.students.map((s, idx) =>
-                idx === existsIdx
-                  ? {
-                      ...s,
-                      ...stu,
-                      phone: s.phone ?? stu.phone ?? null,
-                      email: s.email ?? stu.email ?? null,
-                      address: s.address ?? stu.address ?? null,
-                      note: s.note ?? stu.note ?? null,
-                    }
-                  : s,
-              )
-            : [...base.students, stu];
+        if (expectedUpdatedAt) {
+          const { data, error } = await supabase
+            .from('class_state')
+            .update({ data: payload, updated_at: now })
+            .eq('id', REMOTE_ROW_ID)
+            .eq('updated_at', expectedUpdatedAt)
+            .select('updated_at')
+            .maybeSingle<{ updated_at?: string | null }>();
 
-        const logAction =
-          existsIdx >= 0
-            ? `Cập nhật học sinh ${stu.name} (ID: ${stu.code})`
-            : `Đăng ký tài khoản học sinh ${stu.name} (ID: ${stu.code})`;
-        const logItem: ActivityLogItem = {
-          id: createId('log'),
-          actor: stu.name,
-          actorStudentId: stu.id,
-          action: logAction,
-          createdAt: now,
-        };
+          if (error) throw error;
+          if (!data) {
+            if (!isFinalAttempt) {
+              await sleepWithJitter(attempt);
+              continue;
+            }
+            throw new ClassStateConflictError(
+              `CAS retry limit (${CAS_MAX_ATTEMPTS}) reached in upsertRegisteredMemberToCloud`,
+            );
+          }
+          writtenUpdatedAt = data.updated_at || now;
+        } else {
+          const { data, error } = await supabase
+            .from('class_state')
+            .upsert(
+              { id: REMOTE_ROW_ID, data: payload, updated_at: now },
+              { onConflict: 'id' },
+            )
+            .select('updated_at')
+            .maybeSingle<{ updated_at?: string | null }>();
 
-        nextState = {
-          ...base,
-          students: nextStudents,
-          deletedStudentIds: nextDeletedStudents,
-          activityLog: [logItem, ...base.activityLog].slice(0, 40),
-        };
-      } else {
-        const incomingTime = Math.max(ts(member.teacher.updatedAt), ts(member.teacher.createdAt));
-        if (effectiveResetMs > 0 && incomingTime > 0 && incomingTime < effectiveResetMs) {
-          return base;
+          if (error) throw error;
+          writtenUpdatedAt = data?.updated_at || now;
         }
-        const teacher: RegisteredTeacherPublic = {
-          ...member.teacher,
-          updatedAt: member.teacher.updatedAt || now,
-          createdAt: member.teacher.createdAt || now,
+
+        const updatedAt = writtenUpdatedAt || now;
+        lastClassStateCache = {
+          value: { state: nextState, updatedAt, rawUpdatedAt: updatedAt },
+          fetchedAt: Date.now(),
         };
-        memberId = teacher.id;
-        memberName = teacher.name;
+        emitLiveBroadcast({
+          type: 'member-registered',
+          kind: member.kind,
+          id: memberId,
+          name: memberName,
+        });
+        emitLiveBroadcast({
+          type: 'state-updated',
+          updatedAt,
+          reason: member.kind === 'student' ? 'student-registered' : 'teacher-registered',
+        });
 
-        const nextDeletedTeachers = { ...(base.deletedTeacherIds ?? {}) };
-        delete nextDeletedTeachers[teacher.id];
-
-        const existingTeachers = base.registeredTeachers ?? [];
-        const existsIdx = existingTeachers.findIndex((t) => t.id === teacher.id);
-        const nextTeachers =
-          existsIdx >= 0
-            ? existingTeachers.map((t, idx) => (idx === existsIdx ? teacher : t))
-            : [...existingTeachers, teacher];
-
-        const roleLabel =
-          teacher.role === 'teacher'
-            ? 'GV Chủ nhiệm'
-            : `GV Bộ môn${teacher.subject ? ` (${teacher.subject})` : ''}`;
-        const logAction =
-          existsIdx >= 0
-            ? `Cập nhật ${roleLabel} ${teacher.name} (ID: ${teacher.loginId})`
-            : `Đăng ký tài khoản ${roleLabel} ${teacher.name} (ID: ${teacher.loginId})`;
-        const logItem: ActivityLogItem = {
-          id: createId('log'),
-          actor: teacher.name,
-          actorStudentId: null,
-          action: logAction,
-          createdAt: now,
-        };
-
-        nextState = {
-          ...base,
-          registeredTeachers: nextTeachers,
-          deletedTeacherIds: nextDeletedTeachers,
-          activityLog: [logItem, ...base.activityLog].slice(0, 40),
-        };
+        return nextState;
       }
 
-      const payload = stripForSharedSync(nextState);
-      const { data, error } = await supabase
-        .from('class_state')
-        .upsert(
-          { id: REMOTE_ROW_ID, data: payload, updated_at: now },
-          { onConflict: 'id' },
-        )
-        .select('updated_at')
-        .maybeSingle<{ updated_at?: string | null }>();
-
-      if (error) throw error;
-
-      const updatedAt = data?.updated_at || now;
-      emitLiveBroadcast({
-        type: 'member-registered',
-        kind: member.kind,
-        id: memberId,
-        name: memberName,
-      });
-      emitLiveBroadcast({
-        type: 'state-updated',
-        updatedAt,
-        reason: member.kind === 'student' ? 'student-registered' : 'teacher-registered',
-      });
-
-      return nextState;
+      return null;
     });
   } catch (err) {
     reportNonFatal('remote', err, `upsertRegisteredMemberToCloud:${member.kind}`);
@@ -1818,7 +1865,7 @@ export async function upsertRegisteredMemberToCloud(
   }
 }
 
-/** Record tombstone and remove a student or teacher from cloud `class_state`. */
+/** Record tombstone and remove a student or teacher from cloud `class_state` via optimistic CAS. */
 export async function removeRegisteredMemberFromCloud(
   kind: 'student' | 'teacher',
   id: string,
@@ -1827,65 +1874,100 @@ export async function removeRegisteredMemberFromCloud(
 
   try {
     await enqueueClassStateWrite(async () => {
-      const remote = await fetchClassStateRemote();
-      if (!remote) return;
+      for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt += 1) {
+        const remote = await fetchClassStateRaw({ bypassCache: true });
+        if (!remote) return;
 
-      const base = remote.state;
-      const now = new Date().toISOString();
-      let nextState: PersistedState;
+        const base = remote.state;
+        const expectedUpdatedAt = remote.rawUpdatedAt;
+        const now = nextMonotonicIso(expectedUpdatedAt);
+        let nextState: PersistedState;
 
-      if (kind === 'student') {
-        const nextPaid = { ...base.fundPaid };
-        delete nextPaid[id];
-        const nextSeats: Record<string, string> = {};
-        for (const [k, sid] of Object.entries(base.seating.seats)) {
-          if (sid !== id) nextSeats[k] = sid;
-        }
-        const nextDutyLogs: Record<string, DutyDayLog> = {};
-        for (const [dateKey, dayLog] of Object.entries(base.dutyLogs ?? {})) {
-          const nextRecords = { ...dayLog.records };
-          delete nextRecords[id];
-          nextDutyLogs[dateKey] = {
-            ...dayLog,
-            assignedStudentIds: dayLog.assignedStudentIds.filter((sid) => sid !== id),
-            records: nextRecords,
+        if (kind === 'student') {
+          const nextPaid = { ...base.fundPaid };
+          delete nextPaid[id];
+          const nextSeats: Record<string, string> = {};
+          for (const [k, sid] of Object.entries(base.seating.seats)) {
+            if (sid !== id) nextSeats[k] = sid;
+          }
+          const nextDutyLogs: Record<string, DutyDayLog> = {};
+          for (const [dateKey, dayLog] of Object.entries(base.dutyLogs ?? {})) {
+            const nextRecords = { ...dayLog.records };
+            delete nextRecords[id];
+            nextDutyLogs[dateKey] = {
+              ...dayLog,
+              assignedStudentIds: dayLog.assignedStudentIds.filter((sid) => sid !== id),
+              records: nextRecords,
+            };
+          }
+          nextState = {
+            ...base,
+            students: base.students.filter((s) => s.id !== id),
+            entries: base.entries.filter((e) => e.studentId !== id),
+            kudos: base.kudos.filter((k) => k.toStudentId !== id),
+            dutyLogs: nextDutyLogs,
+            fundPaid: nextPaid,
+            seating: { ...base.seating, seats: nextSeats, updatedAt: now },
+            deletedStudentIds: { ...(base.deletedStudentIds ?? {}), [id]: now },
+          };
+        } else {
+          nextState = {
+            ...base,
+            registeredTeachers: (base.registeredTeachers ?? []).filter((t) => t.id !== id),
+            deletedTeacherIds: { ...(base.deletedTeacherIds ?? {}), [id]: now },
           };
         }
-        nextState = {
-          ...base,
-          students: base.students.filter((s) => s.id !== id),
-          entries: base.entries.filter((e) => e.studentId !== id),
-          kudos: base.kudos.filter((k) => k.toStudentId !== id),
-          dutyLogs: nextDutyLogs,
-          fundPaid: nextPaid,
-          seating: { ...base.seating, seats: nextSeats, updatedAt: now },
-          deletedStudentIds: { ...(base.deletedStudentIds ?? {}), [id]: now },
+
+        const payload = stripForSharedSync(nextState);
+        const isFinalAttempt = attempt === CAS_MAX_ATTEMPTS - 1;
+        let writtenUpdatedAt: string | null = null;
+
+        if (expectedUpdatedAt) {
+          const { data, error } = await supabase
+            .from('class_state')
+            .update({ data: payload, updated_at: now })
+            .eq('id', REMOTE_ROW_ID)
+            .eq('updated_at', expectedUpdatedAt)
+            .select('updated_at')
+            .maybeSingle<{ updated_at?: string | null }>();
+
+          if (error) throw error;
+          if (!data) {
+            if (!isFinalAttempt) {
+              await sleepWithJitter(attempt);
+              continue;
+            }
+            throw new ClassStateConflictError(
+              `CAS retry limit (${CAS_MAX_ATTEMPTS}) reached in removeRegisteredMemberFromCloud`,
+            );
+          }
+          writtenUpdatedAt = data.updated_at || now;
+        } else {
+          const { data, error } = await supabase
+            .from('class_state')
+            .upsert(
+              { id: REMOTE_ROW_ID, data: payload, updated_at: now },
+              { onConflict: 'id' },
+            )
+            .select('updated_at')
+            .maybeSingle<{ updated_at?: string | null }>();
+
+          if (error) throw error;
+          writtenUpdatedAt = data?.updated_at || now;
+        }
+
+        const updatedAt = writtenUpdatedAt || now;
+        lastClassStateCache = {
+          value: { state: nextState, updatedAt, rawUpdatedAt: updatedAt },
+          fetchedAt: Date.now(),
         };
-      } else {
-        nextState = {
-          ...base,
-          registeredTeachers: (base.registeredTeachers ?? []).filter((t) => t.id !== id),
-          deletedTeacherIds: { ...(base.deletedTeacherIds ?? {}), [id]: now },
-        };
+        emitLiveBroadcast({
+          type: 'state-updated',
+          updatedAt,
+          reason: kind === 'student' ? 'student-removed' : 'teacher-removed',
+        });
+        return;
       }
-
-      const payload = stripForSharedSync(nextState);
-      const { data, error } = await supabase
-        .from('class_state')
-        .upsert(
-          { id: REMOTE_ROW_ID, data: payload, updated_at: now },
-          { onConflict: 'id' },
-        )
-        .select('updated_at')
-        .maybeSingle<{ updated_at?: string | null }>();
-
-      if (error) throw error;
-
-      emitLiveBroadcast({
-        type: 'state-updated',
-        updatedAt: data?.updated_at || now,
-        reason: kind === 'student' ? 'student-removed' : 'teacher-removed',
-      });
     });
   } catch (err) {
     reportNonFatal('remote', err, `removeRegisteredMemberFromCloud:${kind}`);
@@ -2302,9 +2384,12 @@ export async function upsertAuthRegistryRemote(patch: {
           }
           reportNonFatal(
             'remote',
-            new Error('CAS retry limit reached; falling back to merged upsert'),
+            new ClassStateConflictError(
+              `CAS retry limit (${CAS_MAX_ATTEMPTS}) reached in upsertAuthRegistryRemote`,
+            ),
             'upsertAuthRegistryRemote',
           );
+          return false;
         }
 
         const { error: writeErr } = await supabase
@@ -2742,31 +2827,39 @@ function toFeedback(row: FeedbackRow): FeedbackItem {
   };
 }
 
-export async function fetchFeedbackRemote(): Promise<FeedbackItem[]> {
-  if (!isSupabaseConfigured) return [];
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export async function fetchFeedbackRemote(): Promise<FeedbackItem[] | null> {
+  if (!isSupabaseConfigured) return null;
   try {
     const { data, error } = await supabase
       .from('class_feedback')
       .select('id, author_id, author_name, anonymous, category, content, reply, resolved, created_at')
       .order('created_at', { ascending: false });
-    if (error) return [];
+    if (error) return null;
     return ((data as FeedbackRow[] | null) ?? []).map(toFeedback);
   } catch (err) {
     reportNonFatal('remote', err, 'fetchFeedbackRemote');
-    return [];
+    return null;
   }
 }
 
 export async function sendFeedbackRemote(item: {
   id: string;
+  authorId?: string | null;
   authorName: string;
   anonymous: boolean;
   category: FeedbackCategory;
   content: string;
 }): Promise<void> {
   if (!isSupabaseConfigured) return;
+  const validUuidAuthor =
+    typeof item.authorId === 'string' && UUID_PATTERN.test(item.authorId.trim())
+      ? item.authorId.trim()
+      : undefined;
   const { error } = await supabase.from('class_feedback').insert({
     id: item.id,
+    ...(validUuidAuthor ? { author_id: validUuidAuthor } : {}),
     author_name: item.anonymous ? 'Ẩn danh' : item.authorName,
     anonymous: item.anonymous,
     category: item.category,

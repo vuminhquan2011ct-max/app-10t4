@@ -176,18 +176,24 @@ export default function InsightsScreen() {
             <View style={styles.heroTexts}>
               <View style={styles.glassPill}>
                 <Ionicons name="sparkles" size={11} color="#FFFFFF" />
-                <Text style={styles.glassText}>CHỈ SỐ SỨC KHOẺ LỚP · HẠNG {health.grade}</Text>
+                <Text style={styles.glassText}>
+                  {health.isFreshStart
+                    ? 'KHỞI ĐỘNG TUẦN ĐẦU · LỚP MỚI'
+                    : `CHỈ SỐ SỨC KHOẺ LỚP · HẠNG ${health.grade}`}
+                </Text>
               </View>
-              <Text style={styles.heroTitle}>{health.score + ' / 100 điểm'}</Text>
+              <Text style={styles.heroTitle}>
+                {health.isFreshStart ? 'Sẵn sàng khởi động!' : `${health.score} / 100 điểm`}
+              </Text>
               <Text style={styles.heroSub}>{health.headline}</Text>
             </View>
             <ProgressRing
-              progress={health.score / 100}
+              progress={health.isFreshStart ? 0.08 : health.score / 100}
               size={92}
               color={'#FFFFFF'}
               trackColor={'rgba(255,255,255,0.24)'}
-              label={health.grade}
-              caption={`${health.score}%`}
+              label={health.isFreshStart ? 'MỚI' : health.grade}
+              caption={health.isFreshStart ? 'Tuần 1' : `${health.score}%`}
               textColor={'#FFFFFF'}
               captionColor={'rgba(255,255,255,0.86)'}
             />
@@ -445,12 +451,14 @@ export default function InsightsScreen() {
             </View>
             <Pressable
               onPress={() => ask(question)}
+              accessibilityRole="button"
+              accessibilityLabel="Gửi câu hỏi cho Trợ lý 10T4"
               style={({ pressed }) => [
                 styles.sendBtn,
                 { backgroundColor: theme.accent },
                 pressed && styles.pressed,
               ]}>
-              <Ionicons name="arrow-up" size={20} color="#FFFFFF" />
+              <Ionicons name="arrow-up" size={20} color={theme.accentOnFill} />
             </Pressable>
           </View>
 

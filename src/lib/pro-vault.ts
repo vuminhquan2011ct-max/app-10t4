@@ -319,6 +319,24 @@ export async function verifyProVaultCredential(
     };
   }
 
+  // Do NOT count auth/session 401s (missing/expired JWT) or burst 429 rate limits against password/PIN lockout.
+  const isAuthOrRateError =
+    remote.code === 'unauthorized' ||
+    remote.code === 'invalid_token' ||
+    remote.code === 'rate_limited' ||
+    (remote.status === 401 && Boolean(remote.code) && remote.code !== 'invalid_secret');
+  if (isAuthOrRateError) {
+    return {
+      ok: false,
+      remainingAttempts: Math.max(0, PRO_MAX_ATTEMPTS - failedAttempts),
+      error:
+        remote.error ||
+        (remote.code === 'rate_limited'
+          ? 'Thao tác quá nhanh. Vui lòng thử lại sau ít giây.'
+          : 'Phiên đăng nhập chưa có mã xác thực Supabase JWT hợp lệ. Vui lòng đăng nhập lại.'),
+    };
+  }
+
   // Do NOT count server configuration/5xx/non-401 errors against user lockout attempts.
   if (remote.status !== 401 && remote.status !== 429) {
     return {

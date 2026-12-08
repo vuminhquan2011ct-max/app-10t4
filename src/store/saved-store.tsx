@@ -21,6 +21,7 @@ import {
 import { reportNonFatal } from '@/lib/logger';
 import { sanitizeHttpUrl } from '@/lib/url-safety';
 import { useAuth } from '@/store/auth-store';
+import { isStorageQuotaError } from '@/store/persist';
 
 export type SavedItemKind =
   | 'announcement'
@@ -341,6 +342,24 @@ export function SavedProvider({ children }: { children: ReactNode }) {
     itemsRef.current = next;
     setItems(next);
     void AsyncStorage.setItem(key, JSON.stringify(next)).catch((err) => {
+      if (isStorageQuotaError(err) && next.length > 10) {
+        const trimmed = next
+          .slice(0, Math.max(10, Math.floor(next.length / 2)))
+          .map((item) => ({
+            ...item,
+            ...(item.subtitle && item.subtitle.length > 100
+              ? { subtitle: `${item.subtitle.slice(0, 97)}...` }
+              : {}),
+            preview: item.preview ? item.preview.slice(0, 120) : undefined,
+            imageUrl: undefined,
+          }));
+        itemsRef.current = trimmed;
+        setItems(trimmed);
+        void AsyncStorage.setItem(key, JSON.stringify(trimmed)).catch((retryErr) => {
+          reportNonFatal('saved-store', retryErr, 'persist-quota-trim');
+        });
+        return;
+      }
       reportNonFatal('saved-store', err, 'persist');
     });
   }, []);

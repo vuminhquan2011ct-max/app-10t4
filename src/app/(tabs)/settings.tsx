@@ -370,7 +370,7 @@ export default function SettingsScreen() {
   const hasGoogleLinked = auth.authProviders.includes('google');
   const hasGithubLinked = auth.authProviders.includes('github');
   const isOAuthWithoutPassword = !auth.hasAccountPassword;
-  const minPasswordChars = auth.email || auth.hasSupabaseAuth ? 6 : MIN_STUDENT_PASSWORD_LENGTH;
+  const minPasswordChars = Math.max(8, MIN_STUDENT_PASSWORD_LENGTH);
 
   const handleChangeOwnPassword = async () => {
     setPassError(null);
@@ -1383,7 +1383,7 @@ export default function SettingsScreen() {
                             <Ionicons
                               name={item.icon}
                               size={16}
-                              color={selected ? '#FFFFFF' : theme.textMuted}
+                              color={selected ? theme.accentOnFill : theme.textMuted}
                             />
                           </View>
                           <Text
@@ -1516,7 +1516,11 @@ export default function SettingsScreen() {
                               onSubmitEditing={handleConfirmTeacherSwitch}
                               style={[styles.passInput, { color: theme.text }]}
                             />
-                            <Pressable onPress={() => setShowTeacherPass((v) => !v)} hitSlop={10}>
+                            <Pressable
+                              onPress={() => setShowTeacherPass((v) => !v)}
+                              hitSlop={10}
+                              accessibilityRole="button"
+                              accessibilityLabel={showTeacherPass ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}>
                               <Ionicons
                                 name={showTeacherPass ? 'eye-off-outline' : 'eye-outline'}
                                 size={18}

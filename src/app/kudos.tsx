@@ -41,6 +41,7 @@ export default function KudosScreen() {
   const {
     classInfo,
     students,
+    classRosterPublic,
     kudos,
     currentStudentId,
     canViewAll,
@@ -56,11 +57,28 @@ export default function KudosScreen() {
   const decor = useDecor();
   const { showToast } = useToast();
 
+  const rosterPool = useMemo(
+    () => (classRosterPublic.length > 0 ? classRosterPublic : students),
+    [classRosterPublic, students],
+  );
+  const selectableRecipients = useMemo(() => {
+    const others = currentStudentId
+      ? rosterPool.filter((s) => s.id !== currentStudentId)
+      : rosterPool;
+    return others.length > 0 ? others : rosterPool;
+  }, [rosterPool, currentStudentId]);
+  const rosterById = useMemo(() => {
+    const map = new Map<string, { id: string; name: string }>();
+    for (const item of rosterPool) map.set(item.id, item);
+    for (const s of students) map.set(s.id, s);
+    return map;
+  }, [rosterPool, students]);
+
   const [composerOpen, setComposerOpen] = useState(Boolean(preselectId));
   const [recipientId, setRecipientId] = useState<string>(
-    preselectId && students.some((s) => s.id === preselectId)
+    preselectId && selectableRecipients.some((s) => s.id === preselectId)
       ? preselectId
-      : (students[0]?.id ?? ''),
+      : (selectableRecipients[0]?.id ?? ''),
   );
   const [sticker, setSticker] = useState<KudosSticker>('positive_vibes');
   const [message, setMessage] = useState(presetMessage ?? '');
@@ -77,11 +95,11 @@ export default function KudosScreen() {
       counts.set(k.toStudentId, (counts.get(k.toStudentId) ?? 0) + 1);
     }
     return Array.from(counts.entries())
-      .map(([id, count]) => ({ student: getStudent(id), count }))
+      .map(([id, count]) => ({ student: getStudent(id) ?? rosterById.get(id), count }))
       .filter((x) => Boolean(x.student))
       .sort((a, b) => b.count - a.count)
       .slice(0, 3);
-  }, [kudos, getStudent]);
+  }, [kudos, getStudent, rosterById]);
 
   const visible = useMemo(() => {
     return kudos.filter((item) => {
@@ -92,7 +110,7 @@ export default function KudosScreen() {
   }, [kudos, filter, currentStudentId]);
 
   const handleSend = async () => {
-    const target = recipientId || students[0]?.id;
+    const target = recipientId || selectableRecipients[0]?.id;
     if (!target) {
       showToast('Hãy chọn người nhận lời khen', 'warning');
       return;
@@ -198,11 +216,11 @@ export default function KudosScreen() {
               horizontal
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={styles.chips}>
-              {students.map((s) => (
+              {selectableRecipients.map((s) => (
                 <Chip
                   key={s.id}
                   label={s.name}
-                  selected={(recipientId || students[0]?.id) === s.id}
+                  selected={(recipientId || selectableRecipients[0]?.id) === s.id}
                   onPress={() => setRecipientId(s.id)}
                 />
               ))}
@@ -305,14 +323,26 @@ export default function KudosScreen() {
 
       {/* Kudos Feed */}
       {visible.length === 0 ? (
-        <EmptyState
-          icon={'heart-outline'}
-          title={'Chưa có lời khen nào ở mục này'}
-          message={'Hãy bấm "Gửi khen" để mang lại niềm vui bất ngờ cho một người bạn lớp 10T4!'}
-        />
+        <View style={{ alignItems: 'center', gap: Spacing.two }}>
+          <EmptyState
+            icon={'heart-outline'}
+            title={'Chưa có lời khen nào ở mục này'}
+            message={'Hãy gửi tấm thiệp Kudos đầu tiên để lan tỏa niềm vui cho một người bạn lớp 10T4!'}
+          />
+          <Button
+            label={composerOpen ? 'Đang mở khung gửi khen' : 'Gửi thiệp Kudos đầu tiên'}
+            icon={'heart'}
+            size={'sm'}
+            disabled={composerOpen}
+            onPress={() => setComposerOpen(true)}
+          />
+        </View>
       ) : (
         visible.map((item, idx) => {
-          const recipient = getStudent(item.toStudentId);
+          const recipient = getStudent(item.toStudentId) ?? rosterById.get(item.toStudentId);
+          const canOpenRecipient = Boolean(
+            recipient && (canViewAll || item.toStudentId === currentStudentId),
+          );
           const meta = KUDOS_STICKERS[item.sticker] ?? KUDOS_STICKERS.positive_vibes;
           const clapped = Boolean(clappedIds[item.id]);
 
@@ -325,13 +355,16 @@ export default function KudosScreen() {
                 ]}>
                 <View style={styles.kudosHead}>
                   <Pressable
+                    disabled={!canOpenRecipient}
                     onPress={() => {
-                      if (recipient) {
+                      if (canOpenRecipient && recipient) {
                         router.push({ pathname: '/student/[id]', params: { id: recipient.id } } as never);
                       }
                     }}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Xem hồ sơ ${recipient?.name ?? 'Thành viên lớp'}`}
+                    accessibilityRole={canOpenRecipient ? 'button' : undefined}
+                    accessibilityLabel={
+                      canOpenRecipient ? `Xem hồ sơ ${recipient?.name ?? 'Thành viên lớp'}` : undefined
+                    }
                     style={styles.recipientRow}>
                     <Avatar name={recipient?.name ?? '?'} size={42} ring />
                     <View style={styles.flex}>

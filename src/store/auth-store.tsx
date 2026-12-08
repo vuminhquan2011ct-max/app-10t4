@@ -29,6 +29,8 @@ import {
 import { Platform } from 'react-native';
 
 import { activateShieldLock, detectSessionStorageTamper } from '@/lib/client-shield';
+import { getDeviceSecurityHeaders } from '@/lib/device-identity';
+import { resetDriveGallerySessionState } from '@/lib/drive-gallery';
 import { reportNonFatal } from '@/lib/logger';
 import { hasStoredPasswordHash, verifyPasswordHash } from '@/lib/password-crypto';
 import { lockProVault } from '@/lib/pro-vault';
@@ -122,6 +124,106 @@ import {
 } from './remote';
 
 const MIN_EMAIL_PASSWORD_LENGTH = 8;
+
+type ProfileRow = {
+  id: string;
+  email: string | null;
+  display_name: string | null;
+  role: string | null;
+  status: string | null;
+  student_id: string | null;
+  avatar_url: string | null;
+  can_view_private: boolean | null;
+  created_at: string | null;
+  updated_at: string | null;
+};
+
+function toMemberRole(raw: string | null | undefined): MemberRole {
+  return raw === 'teacher' || raw === 'subject_teacher' || raw === 'editor' ? raw : 'student';
+}
+
+function toMemberStatus(raw: string | null | undefined): Profile['status'] {
+  if (raw === 'approved' || raw === 'pending') return raw;
+  return 'blocked';
+}
+
+/**
+ * Server-authoritative OAuth teacher elevation via `auth-gateway` (`upgrade_oauth_teacher`):
+ * verifies caller JWT + invite code, consumes the invite atomically, and updates
+ * `public.profiles` + `private.account_credentials` server-side.
+ */
+async function upgradeOAuthTeacherViaGateway(input: {
+  code: string;
+  role: 'teacher' | 'subject_teacher';
+  fullName: string;
+  subject: string | null;
+  loginId?: string;
+}): Promise<{ ok: boolean; role?: 'teacher' | 'subject_teacher'; error?: string }> {
+  try {
+    const [{ data: sessionData }, deviceHeaders] = await Promise.all([
+      supabase.auth.getSession(),
+      getDeviceSecurityHeaders().catch(() => ({}) as Record<string, string>),
+    ]);
+    const token = sessionData.session?.access_token?.trim();
+    if (!token) {
+      return {
+        ok: false,
+        error: 'Phiên Google/GitHub chưa có mã xác thực. Vui lòng đăng nhập lại rồi thử lại.',
+      };
+    }
+    const { data, error } = await supabase.functions.invoke('auth-gateway', {
+      body: {
+        action: 'upgrade_oauth_teacher',
+        code: input.code,
+        role: input.role,
+        fullName: input.fullName,
+        subject: input.subject,
+        ...(input.loginId?.trim() ? { loginId: input.loginId.trim() } : {}),
+      },
+      headers: { ...deviceHeaders, Authorization: `Bearer ${token}` },
+    });
+
+    if (error) {
+      let message: string | undefined;
+      const ctx = (error as { context?: { json?: () => Promise<unknown> } }).context;
+      if (ctx && typeof ctx.json === 'function') {
+        const body = (await ctx.json().catch(() => null)) as {
+          message?: unknown;
+          error?: unknown;
+        } | null;
+        if (body && typeof body.message === 'string' && body.message.trim()) {
+          message = body.message.trim();
+        } else if (body && typeof body.error === 'string' && body.error.trim()) {
+          message = body.error.trim();
+        }
+      }
+      return {
+        ok: false,
+        error: message || 'Không thể xác thực Mã mời giáo viên trên máy chủ. Vui lòng thử lại.',
+      };
+    }
+
+    const res = (data ?? null) as { ok?: unknown; role?: unknown; message?: unknown } | null;
+    if (!res || res.ok !== true) {
+      return {
+        ok: false,
+        error:
+          (res && typeof res.message === 'string' && res.message.trim()) ||
+          'Mã mời giáo viên không chính xác, đã hết hạn hoặc đã hết lượt sử dụng.',
+      };
+    }
+    return {
+      ok: true,
+      role: res.role === 'teacher' || res.role === 'subject_teacher' ? res.role : input.role,
+    };
+  } catch (err) {
+    reportNonFatal('auth-store', err, 'upgrade-oauth-teacher');
+    return {
+      ok: false,
+      error: 'Không thể kết nối tới máy chủ xác thực. Vui lòng kiểm tra mạng và thử lại.',
+    };
+  }
+}
 
 export type AccountRole = 'student' | 'subject_teacher' | 'teacher';
 
@@ -288,6 +390,8 @@ export type AuthStore = {
   error: string | null;
   offlineDemo: boolean;
   userId: string | null;
+  /** Real Supabase Auth `auth.users.id` UUID when signed in via Supabase JWT/OAuth/Email. */
+  supabaseUserId: string | null;
   email: string | null;
   profile: Profile | null;
   /** Active local account role (`student` | `subject_teacher` | `teacher`). */
@@ -596,6 +700,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             AsyncStorage.removeItem(PENDING_OAUTH_LINK_KEY).catch(() => {}),
             wipeLocalStudentAccounts(targetResetAt),
             wipeLocalTeacherAccounts(targetResetAt),
+            resetDriveGallerySessionState().catch((err) =>
+              reportNonFatal('auth-store', err, 'reset-drive-gallery-on-accounts-reset'),
+            ),
           ]);
 
           try {
@@ -2257,6 +2364,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return { ok: false, error: 'Vui lòng nhập họ và tên đầy đủ (tối thiểu 2 ký tự).' };
       }
 
+      let verifiedTeacherRole: 'teacher' | 'subject_teacher' | undefined;
       if (input.kind === 'teacher' || input.kind === 'subject_teacher') {
         const code = input.accessCode?.trim() ?? '';
         if (!code) {
@@ -2265,12 +2373,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             error: 'Vui lòng nhập Mã mời giáo viên để tạo tài khoản giáo viên.',
           };
         }
-        const inviteCheck = await verifyTeacherInviteServerMode(code);
-        if (!inviteCheck.ok) {
-          return { ok: false, error: inviteCheck.error };
-        }
         if (input.kind === 'subject_teacher' && !input.subject?.trim()) {
           return { ok: false, error: 'Vui lòng chọn hoặc nhập bộ môn giảng dạy.' };
+        }
+        const earlyOptionalPass = input.optionalPassword?.trim() ?? '';
+        if (earlyOptionalPass.length > 0 && earlyOptionalPass.length < MIN_EMAIL_PASSWORD_LENGTH) {
+          return {
+            ok: false,
+            error: `Mật khẩu Gmail cần tối thiểu ${MIN_EMAIL_PASSWORD_LENGTH} ký tự.`,
+          };
+        }
+        if (isServerSecurityEnabled() && isSupabaseConfigured) {
+          // Server-authoritative elevation: verifies JWT + consumes invite atomically in `auth-gateway`.
+          const upgrade = await upgradeOAuthTeacherViaGateway({
+            code,
+            role: input.kind,
+            fullName: cleanName,
+            subject: input.kind === 'subject_teacher' ? (input.subject?.trim() || null) : null,
+            loginId: input.loginId,
+          });
+          if (!upgrade.ok) {
+            return { ok: false, error: upgrade.error };
+          }
+          verifiedTeacherRole = upgrade.role ?? input.kind;
+        } else {
+          const inviteCheck = await verifyTeacherInviteServerMode(code);
+          if (!inviteCheck.ok) {
+            return { ok: false, error: inviteCheck.error };
+          }
+          verifiedTeacherRole = inviteCheck.role ?? input.kind;
         }
       }
 
@@ -2327,10 +2458,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return { ok: true };
         }
 
+        const effectiveTeacherRole = verifiedTeacherRole ?? input.kind;
         const res = await registerOAuthTeacherAccount({
           name: cleanName,
-          role: input.kind,
-          subject: input.kind === 'subject_teacher' ? (input.subject?.trim() || null) : null,
+          role: effectiveTeacherRole,
+          subject:
+            effectiveTeacherRole === 'subject_teacher' ? (input.subject?.trim() || null) : null,
           loginId: input.loginId,
           authUserId: pendingOAuthUser.authUserId,
           email: oauthEmail,
@@ -3799,6 +3932,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         AsyncStorage.removeItem(PASS_AUTH_KEY),
         AsyncStorage.removeItem(NEW_ACCOUNT_WELCOME_PENDING_KEY).catch(() => {}),
         AsyncStorage.removeItem(PENDING_OAUTH_LINK_KEY).catch(() => {}),
+        resetDriveGallerySessionState().catch((err) =>
+          reportNonFatal('auth-store', err, 'sign-out-reset-drive-gallery'),
+        ),
         isSupabaseConfigured
           ? supabase.auth
               .signOut()
@@ -3950,20 +4086,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       }
 
+      let upgradedViaGateway = false;
       if (needsTeacherAuth) {
         const cleanPass = options?.password?.trim() ?? '';
         if (!cleanPass) {
           return { ok: false, error: 'Vui lòng nhập Mã mời giáo viên.' };
         }
-        const inviteCheck = await verifyTeacherInviteServerMode(cleanPass, {
-          consume: true,
-          expectedRole: targetRole === 'teacher' ? 'teacher' : 'subject_teacher',
-        });
-        if (!inviteCheck.ok) {
-          return { ok: false, error: inviteCheck.error };
+        const expectedRole = targetRole === 'teacher' ? 'teacher' : 'subject_teacher';
+        if (isServerSecurityEnabled() && isSupabaseConfigured && supabaseUserId) {
+          const upgrade = await upgradeOAuthTeacherViaGateway({
+            code: cleanPass,
+            role: expectedRole,
+            fullName: nextName,
+            subject: expectedRole === 'subject_teacher' ? nextSubject : null,
+            loginId: loginId ?? undefined,
+          });
+          if (!upgrade.ok) {
+            return { ok: false, error: upgrade.error };
+          }
+          upgradedViaGateway = true;
+        } else {
+          const inviteCheck = await verifyTeacherInviteServerMode(cleanPass, {
+            expectedRole,
+          });
+          if (!inviteCheck.ok) {
+            return { ok: false, error: inviteCheck.error };
+          }
         }
       }
 
+      const preserveIdentity = targetRole === accountRole || upgradedViaGateway;
       try {
         await AsyncStorage.removeItem(NEW_ACCOUNT_WELCOME_PENDING_KEY).catch(() => {});
         setIsNewAccountWelcomePending(false);
@@ -3973,11 +4125,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           subjectName: nextSubject,
           studentId: null,
           teacherId: targetRole === accountRole ? teacherId : null,
-          loginId: targetRole === accountRole ? loginId : null,
-          email: targetRole === accountRole ? email : null,
-          avatarUrl: targetRole === accountRole ? avatarUrl : null,
-          authProviders: targetRole === accountRole ? authProviders : ['local'],
-          authUserId: targetRole === accountRole ? supabaseUserId : null,
+          loginId: preserveIdentity ? loginId : null,
+          email: preserveIdentity ? email : null,
+          avatarUrl: preserveIdentity ? avatarUrl : null,
+          authProviders: preserveIdentity ? authProviders : ['local'],
+          authUserId: preserveIdentity ? supabaseUserId : null,
           signedInAt: profile?.createdAt,
         });
         return { ok: true };
@@ -4151,8 +4303,59 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [unlocked, accountRole, subjectName, studentId, teacherId]);
 
   const refreshProfile = useCallback(async () => {}, []);
-  const fetchMembers = useCallback(async (): Promise<Profile[]> => [], []);
-  const updateMember = useCallback(async () => {}, []);
+
+  // GVCN-only member directory backed by `public.profiles` (RLS + server-verified teacher JWT).
+  const fetchMembers = useCallback(async (): Promise<Profile[]> => {
+    if (!isSupabaseConfigured || accountRole !== 'teacher' || !supabaseUserId) return [];
+    const { data, error: fetchErr } = await supabase
+      .from('profiles')
+      .select(
+        'id, email, display_name, role, status, student_id, avatar_url, can_view_private, created_at, updated_at',
+      )
+      .order('created_at', { ascending: false });
+    if (fetchErr) {
+      reportNonFatal('auth-store', fetchErr, 'fetch-members');
+      throw new Error(fetchErr.message || 'Không tải được danh sách thành viên.');
+    }
+    const nowIso = new Date().toISOString();
+    return ((data as ProfileRow[] | null) ?? []).map((row) => ({
+      id: row.id,
+      email: row.email ?? null,
+      displayName: row.display_name?.trim() || row.email || 'Thành viên',
+      role: toMemberRole(row.role),
+      status: toMemberStatus(row.status),
+      studentId: row.student_id ?? null,
+      avatarUrl: row.avatar_url ?? null,
+      canViewPrivate: Boolean(row.can_view_private),
+      createdAt: row.created_at ?? nowIso,
+      updatedAt: row.updated_at ?? row.created_at ?? nowIso,
+    }));
+  }, [accountRole, supabaseUserId]);
+
+  // GVCN-only approve / reject / role / student-link updates via `app_admin_update_member` RPC.
+  const updateMember = useCallback(
+    async (targetId: string, patch: MemberUpdatePatch): Promise<void> => {
+      if (!isSupabaseConfigured) {
+        throw new Error('Chưa cấu hình máy chủ Supabase.');
+      }
+      if (accountRole !== 'teacher' || !supabaseUserId) {
+        throw new Error('Chỉ Giáo viên chủ nhiệm (GVCN) mới được quản lý thành viên.');
+      }
+      const { error: rpcErr } = await supabase.rpc('app_admin_update_member', {
+        target: targetId,
+        new_role: patch.role ?? null,
+        new_status: patch.status ?? null,
+        new_student_id: patch.studentId ?? null,
+        clear_student: Boolean(patch.clearStudent),
+        new_can_view_private: patch.canViewPrivate ?? null,
+      });
+      if (rpcErr) {
+        reportNonFatal('auth-store', rpcErr, 'update-member');
+        throw new Error(rpcErr.message || 'Cập nhật thành viên thất bại.');
+      }
+    },
+    [accountRole, supabaseUserId],
+  );
   const clearError = useCallback(() => setError(null), []);
 
   const canEnterApp = unlocked && !passwordRecoveryPending && !needsProfileCompletion;
@@ -4167,6 +4370,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       error,
       offlineDemo: false,
       userId: unlocked ? (profile?.id ?? 'local-member') : null,
+      supabaseUserId: unlocked ? supabaseUserId : null,
       email,
       profile,
       accountRole,
@@ -4243,6 +4447,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       busy,
       error,
       unlocked,
+      supabaseUserId,
       email,
       profile,
       accountRole,

@@ -20,7 +20,7 @@ import { useToast } from '@/components/ui/toast';
 import { GROUP_PRESETS } from '@/constants/entry-meta';
 import { Radius, Spacing } from '@/constants/theme';
 import { SCHOOL_WEEKDAYS } from '@/constants/utilities-meta';
-import { useBrandGradient, useTheme } from '@/hooks/use-theme';
+import { useBrandGradient, useIsDark, useTheme } from '@/hooks/use-theme';
 import {
   currentSchoolWeekday,
   formatDateLong,
@@ -58,8 +58,11 @@ export default function ScheduleScreen() {
     updateDutyRoster,
     assignDutyForDate,
     markDutyCompletion,
+    pullNow,
   } = useClassStore();
   const theme = useTheme();
+  const isDark = useIsDark();
+  const onSuccessFg = isDark ? '#06281A' : '#FFFFFF';
   const gradient = useBrandGradient();
   const { showToast } = useToast();
 
@@ -271,7 +274,7 @@ export default function ScheduleScreen() {
   const isDutyToday = dutyDate === todayIso();
 
   return (
-    <Screen withTabBar={false}>
+    <Screen withTabBar={false} onRefresh={pullNow}>
       <PageHeader
         title={'Thời khóa biểu & Trực nhật'}
         subtitle={'Lớp ' + classInfo.name + ' · Lịch học, Phân công & Chấm trực nhật'}
@@ -638,12 +641,12 @@ export default function ScheduleScreen() {
                           <Ionicons
                             name="checkmark-circle"
                             size={14}
-                            color={status === 'completed' ? '#FFFFFF' : theme.success}
+                            color={status === 'completed' ? onSuccessFg : theme.success}
                           />
                           <Text
                             style={[
                               styles.gradeBtnText,
-                              { color: status === 'completed' ? '#FFFFFF' : theme.success },
+                              { color: status === 'completed' ? onSuccessFg : theme.success },
                             ]}>
                             Hoàn thành (+5đ)
                           </Text>

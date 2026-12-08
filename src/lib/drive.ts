@@ -21,8 +21,8 @@ export const DRIVE_CONFIG = {
   folderName: process.env.EXPO_PUBLIC_DRIVE_FOLDER_NAME?.trim() || 'K8T4_app',
   folderId:
     process.env.EXPO_PUBLIC_DRIVE_FOLDER_ID?.trim() || '1mjTLnW1ztWKD2PvKJ0aW8uowiLD5eR_D',
-  /** Direct upload through Google Apps Script safely handles up to ~25 MB per file. */
-  maxDirectUploadBytes: 25 * 1024 * 1024,
+  /** Direct upload through Supabase `drive-proxy` + Google Apps Script safely handles up to 12 MB raw (~16 MB Base64). Larger files should be linked from Google Drive. */
+  maxDirectUploadBytes: 12 * 1024 * 1024,
 } as const;
 
 export const DRIVE_FOLDER_URL = `https://drive.google.com/drive/folders/${DRIVE_CONFIG.folderId}`;
@@ -385,7 +385,7 @@ function formatDeleteDriveErrorMessage(
   const cleanMsg = serverMessage?.trim();
   if (cleanMsg) return cleanMsg;
   if (code === 'delete_not_permitted') {
-    return 'Bạn không có quyền xoá ảnh này (chỉ người đăng, Ban cán sự hoặc GVCN mới được xoá).';
+    return 'Bạn không có quyền xoá ảnh này (chỉ người đăng, quản trị thư viện hoặc GVCN mới được xoá).';
   }
   if (code === 'forbidden_delete') {
     return 'Hành vi xoá ảnh bị từ chối vì không đúng quyền sở hữu.';
@@ -399,8 +399,24 @@ function formatDeleteDriveErrorMessage(
   return proxyError?.trim() || 'Không thể xoá tệp khỏi Google Drive qua cổng bảo mật.';
 }
 
-function isTransientStatus(status: number): boolean {
-  return status === 408 || status === 429 || status >= 500;
+function isRetryableUploadResponse(
+  status: number,
+  networkError: boolean,
+  errorCode?: string,
+  errorMessage?: string,
+): boolean {
+  // Never auto-retry after upstream/client timeouts or invalid upstream JSON:
+  // Google Apps Script may have already written the file, so retrying would create duplicate orphans.
+  if (errorCode === 'upstream_timeout' || errorCode === 'upstream_invalid_json') return false;
+  if (status === 504) return false;
+  if (networkError) {
+    const msg = (errorMessage ?? '').toLowerCase();
+    if (msg.includes('quá thời gian') || msg.includes('timeout') || msg.includes('abort')) {
+      return false;
+    }
+    return true;
+  }
+  return status === 408 || status === 429 || status === 503 || status === 500;
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -452,8 +468,15 @@ export async function uploadFileToDrive(params: UploadToDriveParams): Promise<Up
       payload: proxyPayload,
     });
 
+    const payload = proxyRes.data;
+    const uploadErrCode = typeof payload?.error === 'string' ? payload.error.trim() : undefined;
     if (
-      (proxyRes.networkError || isTransientStatus(proxyRes.status)) &&
+      isRetryableUploadResponse(
+        proxyRes.status,
+        proxyRes.networkError,
+        uploadErrCode,
+        proxyRes.error,
+      ) &&
       attempt < DRIVE_UPLOAD_MAX_ATTEMPTS
     ) {
       lastProxyError = new Error(
@@ -465,7 +488,6 @@ export async function uploadFileToDrive(params: UploadToDriveParams): Promise<Up
       continue;
     }
 
-    const payload = proxyRes.data;
     if (!proxyRes.ok || payload?.status !== 'success' || !payload?.fileInfo?.id) {
       throw new Error(
         payload?.message ||
@@ -501,7 +523,7 @@ export async function uploadFileToDrive(params: UploadToDriveParams): Promise<Up
 
 /**
  * Request Drive deletion strictly through the authenticated Supabase Edge Function
- * `drive-proxy` (server verifies owner / GVCN / officer RBAC, signs the upstream
+ * `drive-proxy` (server verifies owner / GVCN / explicit editor RBAC, signs the upstream
  * Apps Script request with HMAC-SHA256, purges Google Drive + Sheets, and atomically
  * cleans up `public.class_photos`).
  *

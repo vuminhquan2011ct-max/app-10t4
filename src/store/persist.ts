@@ -27,6 +27,7 @@ import {
   normalizeCustomGrants,
   normalizePositionsList,
 } from '@/lib/officer-roles';
+import { sanitizeHttpUrl } from '@/lib/url-safety';
 import type {
   ActivityLogItem,
   Announcement,
@@ -36,6 +37,7 @@ import type {
   AttendanceDay,
   ClassResource,
   ClassTask,
+  DriveAttachment,
   DutyCompletionStatus,
   DutyDayLog,
   DutyRoster,
@@ -211,6 +213,42 @@ function sanitizeAnnouncementReplies(raw: unknown): AnnouncementReply[] {
   );
 }
 
+function sanitizeDriveAttachments(raw: unknown): DriveAttachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: DriveAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const att = item as Partial<DriveAttachment>;
+    if (typeof att.id !== 'string' || !att.id.trim()) continue;
+    const safeUrl = sanitizeHttpUrl(att.url);
+    if (!safeUrl) continue;
+    const safeThumb =
+      typeof att.thumbnailUrl === 'string' && att.thumbnailUrl.trim()
+        ? (sanitizeHttpUrl(att.thumbnailUrl) ?? null)
+        : (att.thumbnailUrl ?? null);
+    const safeDownload =
+      typeof att.downloadUrl === 'string' && att.downloadUrl.trim()
+        ? (sanitizeHttpUrl(att.downloadUrl) ?? null)
+        : (att.downloadUrl ?? null);
+    out.push({
+      id: att.id.trim(),
+      name: typeof att.name === 'string' && att.name.trim() ? att.name.trim() : 'Tệp đính kèm',
+      url: safeUrl,
+      ...(safeThumb !== undefined ? { thumbnailUrl: safeThumb } : {}),
+      ...(safeDownload !== undefined ? { downloadUrl: safeDownload } : {}),
+      ...(att.mimeType !== undefined ? { mimeType: att.mimeType ?? null } : {}),
+      ...(typeof att.sizeBytes === 'number' && Number.isFinite(att.sizeBytes)
+        ? { sizeBytes: att.sizeBytes }
+        : {}),
+      kind:
+        att.kind === 'photo' || att.kind === 'video' || att.kind === 'document'
+          ? att.kind
+          : 'document',
+    });
+  }
+  return out;
+}
+
 function sanitizeAnnouncements(raw: unknown, fallback: Announcement[]): Announcement[] {
   if (!Array.isArray(raw)) return fallback;
   return (raw as Announcement[])
@@ -230,6 +268,7 @@ function sanitizeAnnouncements(raw: unknown, fallback: Announcement[]): Announce
           : null;
       const acknowledgedBy = sanitizeStringIdList(ann.acknowledgedBy);
       const replies = sanitizeAnnouncementReplies(ann.replies);
+      const attachments = sanitizeDriveAttachments(ann.attachments);
       const updatedAt =
         typeof ann.updatedAt === 'string' && ann.updatedAt.trim() ? ann.updatedAt.trim() : undefined;
 
@@ -240,6 +279,7 @@ function sanitizeAnnouncements(raw: unknown, fallback: Announcement[]): Announce
         authorStudentId,
         acknowledgedBy,
         replies,
+        ...(attachments !== undefined ? { attachments } : {}),
         ...(updatedAt ? { updatedAt } : {}),
       };
     });
@@ -361,6 +401,7 @@ export function hydrateState(parsed: Partial<PersistedState> | null | undefined)
     }),
     entries: (parsed.entries as Entry[]).map((e) => ({
       ...e,
+      proofUrl: e.proofUrl ? (sanitizeHttpUrl(e.proofUrl) ?? null) : null,
       ...(typeof e.subject === 'string' && e.subject.trim()
         ? { subject: e.subject.trim() }
         : e.subject === null
@@ -407,7 +448,10 @@ export function hydrateState(parsed: Partial<PersistedState> | null | undefined)
       ? (parsed.polls as Poll[])
       : buildInitialPolls(classInfo.teacherName),
     tasks: Array.isArray(parsed.tasks)
-      ? (parsed.tasks as ClassTask[])
+      ? (parsed.tasks as ClassTask[]).map((t) => {
+          const safeAttachments = sanitizeDriveAttachments(t.attachments);
+          return safeAttachments !== undefined ? { ...t, attachments: safeAttachments } : t;
+        })
       : buildInitialTasks(classInfo.teacherName),
     feedback: Array.isArray(parsed.feedback)
       ? (parsed.feedback as FeedbackItem[])
@@ -419,7 +463,10 @@ export function hydrateState(parsed: Partial<PersistedState> | null | undefined)
       ? (parsed.kudos as KudosItem[])
       : buildInitialKudos(parsed.students as Student[], classInfo.teacherName),
     resources: Array.isArray(parsed.resources)
-      ? (parsed.resources as ClassResource[])
+      ? (parsed.resources as ClassResource[]).map((r) => ({
+          ...r,
+          url: sanitizeHttpUrl(r.url) ?? '',
+        }))
       : buildInitialResources(classInfo.teacherName),
     seating:
       parsed.seating &&

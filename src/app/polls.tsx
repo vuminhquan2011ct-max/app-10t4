@@ -30,6 +30,7 @@ export default function PollsScreen() {
     votePoll,
     togglePollClosed,
     removePoll,
+    pullNow,
   } = useClassStore();
   const theme = useTheme();
   const gradient = useBrandGradient();
@@ -71,7 +72,7 @@ export default function PollsScreen() {
   };
 
   return (
-    <Screen withTabBar={false}>
+    <Screen withTabBar={false} onRefresh={pullNow}>
       <PageHeader
         title={'Bình chọn lớp ' + classInfo.name}
         subtitle={'Lấy ý kiến tập thể nhanh chóng, công khai & minh bạch'}
@@ -117,11 +118,21 @@ export default function PollsScreen() {
       ) : null}
 
       {polls.length === 0 ? (
-        <EmptyState
-          icon={'bar-chart-outline'}
-          title={'Chưa có bình chọn nào'}
-          message={'Giáo viên hoặc ban cán sự có thể tạo khảo sát để cả lớp biểu quyết.'}
-        />
+        <View style={{ alignItems: 'center', gap: Spacing.two }}>
+          <EmptyState
+            icon={'bar-chart-outline'}
+            title={'Chưa có bình chọn nào'}
+            message={'Giáo viên hoặc ban cán sự có thể tạo khảo sát để cả lớp biểu quyết công khai.'}
+          />
+          {canEditClass && !composerOpen ? (
+            <Button
+              label={'Tạo bình chọn đầu tiên'}
+              size={'sm'}
+              icon={'add-circle-outline'}
+              onPress={() => setComposerOpen(true)}
+            />
+          ) : null}
+        </View>
       ) : (
         polls.map((poll, idx) => {
           const allVotes = Object.values(poll.votes ?? {});

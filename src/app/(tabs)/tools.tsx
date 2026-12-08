@@ -19,6 +19,7 @@ import { buildClassSummaryReport, formatVnd, shareOrCopyText } from '@/lib/expor
 import { computeClassHealth, getLivePeriodStatus, stripVietnamese } from '@/lib/intelligence';
 import { useClassStore } from '@/store/class-store';
 import { useDecor } from '@/store/decor-store';
+import { useSaved } from '@/store/saved-store';
 
 type IoniconName = keyof typeof Ionicons.glyphMap;
 
@@ -73,6 +74,7 @@ export default function ToolsScreen() {
   const { openPalette } = useCommandPalette();
   const { showToast } = useToast();
   const decor = useDecor();
+  const { count: savedCount } = useSaved();
   const mascot = MASCOTS[decor.mascotId] ?? MASCOTS.foxy;
 
   const [query, setQuery] = useState('');
@@ -120,12 +122,21 @@ export default function ToolsScreen() {
     {
       title: 'Trợ lý Thông minh',
       desc: 'Điểm sức khoẻ lớp, cảnh báo sớm & hỏi đáp tiếng Việt tức thì',
-      kpi: `Hạng ${health.grade} · ${health.score}/100 điểm`,
+      kpi: health.isFreshStart ? 'Khởi động tuần đầu' : `Hạng ${health.grade} · ${health.score}/100 điểm`,
       icon: 'sparkles',
       color: 'purple',
       soft: 'purpleSoft',
       route: '/insights',
       tag: 'AI',
+    },
+    {
+      title: 'Kho Đã Lưu',
+      desc: 'Lưu trữ thông báo, ảnh Drive, tài liệu & bài viết quan trọng của riêng bạn',
+      kpi: savedCount > 0 ? `${savedCount} mục đã đánh dấu` : 'Chưa lưu mục nào',
+      icon: 'bookmark',
+      color: 'purple',
+      soft: 'purpleSoft',
+      route: '/saved',
     },
     {
       title: 'Kho Tài liệu & Đề cương',
@@ -148,7 +159,12 @@ export default function ToolsScreen() {
     {
       title: 'Nhiệm vụ & Deadline',
       desc: 'Theo dõi bài tập, dự án nhóm & tích hoàn thành cá nhân',
-      kpi: todoTasks > 0 ? `Còn ${todoTasks} việc cần làm` : 'Đã hoàn thành hết',
+      kpi:
+        tasks.length === 0
+          ? 'Chưa có nhiệm vụ nào'
+          : todoTasks > 0
+            ? `Còn ${todoTasks} việc cần làm`
+            : 'Đã hoàn thành hết',
       icon: 'list-circle',
       color: 'success',
       soft: 'successSoft',
@@ -569,7 +585,7 @@ export default function ToolsScreen() {
               ]}>
               <Ionicons name="shield-checkmark-outline" size={13} color={theme.accentText} />
               <Text style={[styles.healthBadgeText, { color: theme.accentText }]}>
-                {`Hạng ${health.grade} · ${health.score}đ`}
+                {health.isFreshStart ? 'Khởi động' : `Hạng ${health.grade} · ${health.score}đ`}
               </Text>
             </Pressable>
           </View>

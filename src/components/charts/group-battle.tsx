@@ -40,43 +40,61 @@ export const GroupBattle = memo(function GroupBattle({ groups }: GroupBattleProp
         </View>
       </View>
 
-      <View style={styles.list}>
-        {groups.map((item, idx) => {
-          const isLeader = idx === 0 && item.points > 0;
-          const pct = item.points > 0 ? Math.max(8, Math.round((item.points / maxPts) * 100)) : 0;
+      {groups.length === 0 ? (
+        <View style={[styles.emptyBox, { backgroundColor: theme.backgroundElement }]}>
+          <Ionicons name="people-outline" size={22} color={theme.textMuted} />
+          <Text style={[styles.emptyTitle, { color: theme.text }]}>Chưa có dữ liệu các Tổ</Text>
+          <Text style={[styles.emptySub, { color: theme.textMuted }]}>
+            Phân tổ cho học sinh để theo dõi cuộc đua thi đua giữa các tổ.
+          </Text>
+        </View>
+      ) : (
+        <View style={styles.list}>
+          {groups.every((g) => g.points === 0) ? (
+            <View style={[styles.freshHint, { backgroundColor: theme.accentSoft }]}>
+              <Ionicons name="sparkles-outline" size={14} color={theme.accentText} />
+              <Text style={[styles.freshHintText, { color: theme.accentText }]}>
+                Tuần thi đua mới — ghi điểm đầu tiên để tổ bạn vươn lên dẫn đầu!
+              </Text>
+            </View>
+          ) : null}
+          {groups.map((item, idx) => {
+            const isLeader = idx === 0 && item.points > 0;
+            const pct = item.points > 0 ? Math.max(8, Math.round((item.points / maxPts) * 100)) : 0;
 
-          return (
-            <View key={item.group} style={styles.row}>
-              <View style={styles.rowTop}>
-                <View style={styles.groupMeta}>
-                  {isLeader ? (
-                    <Ionicons name="trophy" size={14} color={theme.gold} />
-                  ) : (
-                    <Text style={[styles.rankIdx, { color: theme.textMuted }]}>{'#' + (idx + 1)}</Text>
-                  )}
-                  <Text style={[styles.groupName, { color: theme.text }]}>{item.group}</Text>
-                  <Text style={[styles.members, { color: theme.textMuted }]}>
-                    {`${item.students} bạn · TB ${formatPoints(item.avgPoints)}đ`}
+            return (
+              <View key={item.group} style={styles.row}>
+                <View style={styles.rowTop}>
+                  <View style={styles.groupMeta}>
+                    {isLeader ? (
+                      <Ionicons name="trophy" size={14} color={theme.gold} />
+                    ) : (
+                      <Text style={[styles.rankIdx, { color: theme.textMuted }]}>{'#' + (idx + 1)}</Text>
+                    )}
+                    <Text style={[styles.groupName, { color: theme.text }]}>{item.group}</Text>
+                    <Text style={[styles.members, { color: theme.textMuted }]}>
+                      {`${item.students} bạn · TB ${formatPoints(item.avgPoints)}đ`}
+                    </Text>
+                  </View>
+                  <Text style={[styles.pts, { color: isLeader ? theme.gold : theme.accentText }]}>
+                    {`${formatPoints(item.points)} đ`}
                   </Text>
                 </View>
-                <Text style={[styles.pts, { color: isLeader ? theme.gold : theme.accentText }]}>
-                  {`${formatPoints(item.points)} đ`}
-                </Text>
+                <View style={[styles.track, { backgroundColor: theme.backgroundElement }]}>
+                  {pct > 0 ? (
+                    <LinearGradient
+                      colors={isLeader ? ['#F59E0B', '#F97316'] : gradient}
+                      start={{ x: 0, y: 0 }}
+                      end={{ x: 1, y: 0 }}
+                      style={[styles.fill, { width: `${pct}%` as `${number}%` }]}
+                    />
+                  ) : null}
+                </View>
               </View>
-              <View style={[styles.track, { backgroundColor: theme.backgroundElement }]}>
-                {pct > 0 ? (
-                  <LinearGradient
-                    colors={isLeader ? ['#F59E0B', '#F97316'] : gradient}
-                    start={{ x: 0, y: 0 }}
-                    end={{ x: 1, y: 0 }}
-                    style={[styles.fill, { width: `${pct}%` as `${number}%` }]}
-                  />
-                ) : null}
-              </View>
-            </View>
-          );
-        })}
-      </View>
+            );
+          })}
+        </View>
+      )}
     </Card>
   );
 });
@@ -98,4 +116,23 @@ const styles = StyleSheet.create({
   pts: { fontSize: 14, fontWeight: '900' },
   track: { height: 9, borderRadius: 5, overflow: 'hidden' },
   fill: { height: 9, borderRadius: 5 },
+  emptyBox: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: Spacing.four,
+    paddingHorizontal: Spacing.three,
+    borderRadius: Radius.md,
+  },
+  emptyTitle: { fontSize: 13.5, fontWeight: '800', textAlign: 'center' },
+  emptySub: { fontSize: 12, lineHeight: 17, textAlign: 'center', maxWidth: 280 },
+  freshHint: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: Spacing.two + 2,
+    paddingVertical: 8,
+    borderRadius: Radius.sm,
+  },
+  freshHintText: { flex: 1, fontSize: 12, fontWeight: '700', lineHeight: 17 },
 });

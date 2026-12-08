@@ -189,8 +189,8 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
       },
       {
         id: 'ai-insights',
-        title: `Hạng ${health.grade}`,
-        metric: `${health.score}đ`,
+        title: health.isFreshStart ? 'Khởi động' : `Hạng ${health.grade}`,
+        metric: health.isFreshStart ? 'Mới' : `${health.score}đ`,
         icon: 'analytics',
         gradient: isDark ? ['#0E7490', '#3730A3'] : ['#06B6D4', '#4F46E5'],
         ringAccent: '#CFFAFE',
@@ -244,6 +244,7 @@ export const SocialStoriesRail = memo(function SocialStoriesRail({
     attendanceBadge,
     health.grade,
     health.score,
+    health.isFreshStart,
     seatBadge,
     coins,
     claimableMissionCount,

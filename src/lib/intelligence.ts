@@ -158,8 +158,9 @@ export type SmartAlert = {
 
 export type ClassHealthReport = {
   score: number;
-  grade: 'S' | 'A+' | 'A' | 'B+' | 'B' | 'C';
+  grade: 'S' | 'A+' | 'A' | 'B+' | 'B' | 'C' | 'Mới';
   headline: string;
+  isFreshStart?: boolean;
   pillars: HealthPillar[];
   alerts: SmartAlert[];
 };
@@ -225,8 +226,10 @@ export function computeClassHealth(ctx: IntelligenceContext): ClassHealthReport 
       else if (rec.status === 'late') presentWeighted += 0.75;
     }
   }
+  const isFreshStart = totals.entries === 0 && totalAttRecords === 0;
+
   const attendanceScore =
-    totalAttRecords === 0 ? 85 : Math.round((presentWeighted / totalAttRecords) * 100);
+    totalAttRecords === 0 ? 0 : Math.round((presentWeighted / totalAttRecords) * 100);
 
   // 2. Momentum / Goal Pillar
   const goalPoints = Math.max(10, classInfo.goalPoints ?? 200);
@@ -246,28 +249,48 @@ export function computeClassHealth(ctx: IntelligenceContext): ClassHealthReport 
     tasks.length === 0
       ? 92
       : Math.max(40, 100 - overdueTasks.length * 18);
-  const disciplineScore = Math.round(reviewVelocity * 0.55 + taskHealth * 0.45);
+  const disciplineScore = isFreshStart
+    ? 0
+    : Math.round(reviewVelocity * 0.55 + taskHealth * 0.45);
 
   // 4. Community & Engagement Pillar
-  const duesPct = students.length === 0 ? 100 : Math.round((fundSummary.paidCount / students.length) * 100);
-  const communityBonus = Math.min(100, 55 + kudos.length * 6 + resources.length * 5 + polls.length * 4);
-  const engagementScore = Math.round(communityBonus * 0.65 + duesPct * 0.35);
+  const hasFundActivity =
+    ctx.fundTransactions.length > 0 || fundSummary.paidCount > 0;
+  const duesPct =
+    students.length === 0 || !hasFundActivity
+      ? 0
+      : Math.round((fundSummary.paidCount / students.length) * 100);
+  const communityActivityCount = kudos.length + resources.length + polls.length;
+  const communityBonus =
+    communityActivityCount === 0
+      ? 0
+      : Math.min(100, 55 + kudos.length * 6 + resources.length * 5 + polls.length * 4);
+  const engagementScore = isFreshStart
+    ? Math.min(100, communityActivityCount * 15)
+    : Math.round(
+        hasFundActivity
+          ? communityBonus * 0.65 + duesPct * 0.35
+          : communityBonus,
+      );
 
-  const score = Math.max(
-    0,
-    Math.min(
-      100,
-      Math.round(
-        attendanceScore * 0.28 +
-          momentumScore * 0.28 +
-          disciplineScore * 0.22 +
-          engagementScore * 0.22,
-      ),
-    ),
-  );
+  const score = isFreshStart
+    ? 0
+    : Math.max(
+        0,
+        Math.min(
+          100,
+          Math.round(
+            (totalAttRecords === 0 ? 85 : attendanceScore) * 0.28 +
+              momentumScore * 0.28 +
+              disciplineScore * 0.22 +
+              engagementScore * 0.22,
+          ),
+        ),
+      );
 
-  const grade: ClassHealthReport['grade'] =
-    score >= 92
+  const grade: ClassHealthReport['grade'] = isFreshStart
+    ? 'Mới'
+    : score >= 92
       ? 'S'
       : score >= 85
         ? 'A+'
@@ -279,8 +302,9 @@ export function computeClassHealth(ctx: IntelligenceContext): ClassHealthReport 
               ? 'B'
               : 'C';
 
-  const headline =
-    score >= 90
+  const headline = isFreshStart
+    ? `Chưa đủ dữ liệu tuần đầu — Hãy bắt đầu điểm danh, ghi nhận thành tích hoặc đăng thông báo đầu tiên để kích hoạt bảng phân tích lớp ${classInfo.name}!`
+    : score >= 90
       ? `Lớp ${classInfo.name} đang đạt phong độ đỉnh cao! Tinh thần thi đua và gắn kết xuất sắc.`
       : score >= 80
         ? `Lớp ${classInfo.name} vận hành rất ổn định. Hãy giữ vững nhịp độ và khích lệ thêm các bạn mới.`
@@ -302,7 +326,7 @@ export function computeClassHealth(ctx: IntelligenceContext): ClassHealthReport 
       id: 'momentum',
       label: 'Động lực thi đua',
       score: momentumScore,
-      metric: `${goalPct}% mục tiêu`,
+      metric: isFreshStart ? 'Chưa có điểm' : `${goalPct}% mục tiêu`,
       icon: 'flame',
       color: 'accent',
       soft: 'accentSoft',
@@ -311,7 +335,12 @@ export function computeClassHealth(ctx: IntelligenceContext): ClassHealthReport 
       id: 'discipline',
       label: 'Tiến độ & Duyệt',
       score: disciplineScore,
-      metric: overdueTasks.length > 0 ? `${overdueTasks.length} quá hạn` : 'Đúng tiến độ',
+      metric:
+        overdueTasks.length > 0
+          ? `${overdueTasks.length} quá hạn`
+          : isFreshStart && tasks.length === 0
+            ? 'Chưa có nhiệm vụ'
+            : 'Đúng tiến độ',
       icon: 'shield-checkmark',
       color: 'purple',
       soft: 'purpleSoft',
@@ -432,7 +461,7 @@ export function computeClassHealth(ctx: IntelligenceContext): ClassHealthReport 
   }
 
   const unpaidCount = students.filter((s) => !fundPaid[s.id]).length;
-  if (unpaidCount > 0 && students.length > 0) {
+  if (unpaidCount > 0 && students.length > 0 && hasFundActivity) {
     alerts.push({
       id: 'fund-dues',
       severity: 'opportunity',
@@ -484,7 +513,7 @@ export function computeClassHealth(ctx: IntelligenceContext): ClassHealthReport 
     });
   }
 
-  return { score, grade, headline, pillars, alerts };
+  return { score, grade, headline, isFreshStart, pillars, alerts };
 }
 
 /* ---------- Natural Vietnamese Copilot Q&A ---------- */
@@ -721,15 +750,22 @@ export function answerClassQuery(rawQuery: string, ctx: IntelligenceContext): Co
   // 5. Class Fund
   if (q.includes('quy') || q.includes('tien') || q.includes('thu chi') || q.includes('dong quy')) {
     const unpaid = students.filter((s) => !fundPaid[s.id]);
+    const hasFundData = ctx.fundTransactions.length > 0 || fundSummary.paidCount > 0;
     return {
       title: `Tình hình Quỹ lớp ${classInfo.name}`,
       badge: formatVnd(fundSummary.balance),
-      summary: `Tổng thu ${formatVnd(fundSummary.totalIncome)} · Tổng chi ${formatVnd(fundSummary.totalExpense)}.`,
+      summary: hasFundData
+        ? `Tổng thu ${formatVnd(fundSummary.totalIncome)} · Tổng chi ${formatVnd(fundSummary.totalExpense)}.`
+        : 'Chưa có giao dịch thu chi hoặc kỳ đóng quỹ nào được ghi nhận.',
       bullets: [
         `Đã đóng quỹ: ${fundSummary.paidCount}/${students.length} học sinh`,
-        unpaid.length > 0
-          ? `Chưa đánh dấu đóng (${unpaid.length}): ${unpaid.slice(0, 5).map((s) => s.name).join(', ')}${unpaid.length > 5 ? '...' : ''}`
-          : 'Cả lớp đã hoàn thành đóng quỹ 100%! 🎉',
+        students.length === 0
+          ? 'Chưa có danh sách học sinh trong phạm vi hiển thị.'
+          : !hasFundData
+            ? 'Bắt đầu thêm khoản thu/chi đầu tiên hoặc đánh dấu đóng quỹ trong mục Quỹ lớp.'
+            : unpaid.length > 0
+              ? `Chưa đánh dấu đóng (${unpaid.length}): ${unpaid.slice(0, 5).map((s) => s.name).join(', ')}${unpaid.length > 5 ? '...' : ''}`
+              : 'Cả lớp đã hoàn thành đóng quỹ 100%! 🎉',
       ],
       actionLabel: 'Mở Sổ Quỹ lớp',
       actionRoute: '/fund',
@@ -741,15 +777,19 @@ export function answerClassQuery(rawQuery: string, ctx: IntelligenceContext): Co
     const todo = tasks.filter((t) => !doneTaskIds[t.id]);
     return {
       title: 'Nhiệm vụ & Deadline lớp',
-      badge: `${todo.length} việc cần làm`,
+      badge: tasks.length === 0 ? 'Chưa có nhiệm vụ' : `${todo.length} việc cần làm`,
       summary:
-        todo.length > 0
-          ? `Việc gần nhất: "${todo[0].title}" (${relativeDay(todo[0].dueDate)}).`
-          : 'Tuyệt vời! Bạn đã hoàn thành hết tất cả nhiệm vụ hiện có 🎉',
+        tasks.length === 0
+          ? 'Hiện chưa có nhiệm vụ hoặc bài tập nào được tạo cho lớp.'
+          : todo.length > 0
+            ? `Việc gần nhất: "${todo[0].title}" (${relativeDay(todo[0].dueDate)}).`
+            : 'Tuyệt vời! Bạn đã hoàn thành hết tất cả nhiệm vụ hiện có 🎉',
       bullets:
-        todo.length > 0
-          ? todo.slice(0, 5).map((t) => `[${t.subject}] ${t.title} — ${relativeDay(t.dueDate)} (${formatDate(t.dueDate)})`)
-          : [`Tổng số nhiệm vụ đã hoàn thành: ${tasks.length}`],
+        tasks.length === 0
+          ? ['Tạo bài tập hoặc deadline đầu tiên trong bảng Nhiệm vụ để cả lớp cùng theo dõi.']
+          : todo.length > 0
+            ? todo.slice(0, 5).map((t) => `[${t.subject}] ${t.title} — ${relativeDay(t.dueDate)} (${formatDate(t.dueDate)})`)
+            : [`Tổng số nhiệm vụ đã hoàn thành: ${tasks.length}`],
       actionLabel: 'Mở Bảng Nhiệm vụ',
       actionRoute: '/tasks',
     };
@@ -864,7 +904,7 @@ export function answerClassQuery(rawQuery: string, ctx: IntelligenceContext): Co
   const health = computeClassHealth(ctx);
   return {
     title: `Tổng quan thông minh lớp ${classInfo.name}`,
-    badge: `Hạng ${health.grade} · ${health.score}/100`,
+    badge: health.isFreshStart ? 'Khởi động tuần đầu' : `Hạng ${health.grade} · ${health.score}/100`,
     summary: health.headline,
     bullets: [
       `Sĩ số: ${totals.students} bạn · Tổng điểm: ${formatPoints(totals.points)}/${classInfo.goalPoints ?? 200} điểm`,

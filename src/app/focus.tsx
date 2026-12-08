@@ -216,6 +216,8 @@ const FocusTimerDial = memo(function FocusTimerDial({
       <View style={styles.controls}>
         <Pressable
           onPress={reset}
+          accessibilityRole="button"
+          accessibilityLabel="Đặt lại đồng hồ tập trung"
           style={({ pressed }) => [
             styles.secBtn,
             { backgroundColor: theme.backgroundElement },
@@ -233,6 +235,8 @@ const FocusTimerDial = memo(function FocusTimerDial({
 
         <Pressable
           onPress={addMinute}
+          accessibilityRole="button"
+          accessibilityLabel="Thêm 1 phút vào đồng hồ"
           style={({ pressed }) => [
             styles.secBtn,
             { backgroundColor: theme.accentSoft },
@@ -346,6 +350,9 @@ export default function FocusScreen() {
               <Pressable
                 key={item.id}
                 onPress={() => selectPreset(item)}
+                accessibilityRole="radio"
+                accessibilityState={{ selected: active }}
+                accessibilityLabel={`Chế độ ${item.label}`}
                 style={({ pressed }) => [
                   styles.presetChip,
                   {
@@ -357,9 +364,9 @@ export default function FocusScreen() {
                 <Ionicons
                   name={item.icon}
                   size={15}
-                  color={active ? '#FFFFFF' : theme.textSecondary}
+                  color={active ? theme.accentOnFill : theme.textSecondary}
                 />
-                <Text style={[styles.presetText, { color: active ? '#FFFFFF' : theme.text }]}>
+                <Text style={[styles.presetText, { color: active ? theme.accentOnFill : theme.text }]}>
                   {item.label}
                 </Text>
               </Pressable>

@@ -21,7 +21,7 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { FadeIn } from '@/components/ui/fade-in';
 import { Screen } from '@/components/ui/screen';
 import { useToast } from '@/components/ui/toast';
-import { GROUP_PRESETS } from '@/constants/entry-meta';
+import { GROUP_PRESETS, STUDY_STAMP_POINTS } from '@/constants/entry-meta';
 import { Radius, Shadow, Spacing } from '@/constants/theme';
 import { useBrandGradient, useTheme } from '@/hooks/use-theme';
 import { shareOrCopyText } from '@/lib/export';
@@ -128,8 +128,15 @@ export default function RandomizerScreen() {
 
   const handleRewardWinner = () => {
     if (!winner) return;
-    quickReward(winner.id, 'Phát biểu xây dựng bài (Gọi tên ngẫu nhiên)', 1, 'study', 'activity', 'class');
-    showToast(`Đã cộng +1 điểm phát biểu cho ${winner.name}!`);
+    quickReward(
+      winner.id,
+      'Phát biểu xây dựng bài (Gọi tên ngẫu nhiên)',
+      STUDY_STAMP_POINTS,
+      'study',
+      'study',
+      'class',
+    );
+    showToast(`Đã cộng +1 Stamp (+0,25đ phát biểu) cho ${winner.name}!`);
   };
 
   const generateTeams = () => {
@@ -177,6 +184,9 @@ export default function RandomizerScreen() {
             <Pressable
               key={tab.key}
               onPress={() => setMode(tab.key)}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: active }}
+              accessibilityLabel={tab.label}
               style={[
                 styles.segBtn,
                 active && { backgroundColor: theme.accentSoft },
@@ -203,11 +213,19 @@ export default function RandomizerScreen() {
           }
         />
       ) : students.length === 0 ? (
-        <EmptyState
-          icon={'people-outline'}
-          title={'Chưa có học sinh nào'}
-          message={'Hãy thêm học sinh vào lớp trước khi quay gọi tên hoặc chia nhóm.'}
-        />
+        <View style={{ alignItems: 'center', gap: Spacing.two }}>
+          <EmptyState
+            icon={'people-outline'}
+            title={'Chưa có học sinh nào'}
+            message={'Hãy thêm học sinh vào lớp trước khi quay gọi tên hoặc chia nhóm.'}
+          />
+          <Button
+            label={'Thêm học sinh ngay'}
+            size={'sm'}
+            icon={'person-add-outline'}
+            onPress={() => router.push('/student-form' as never)}
+          />
+        </View>
       ) : mode === 'pick' ? (
         <>
           {/* Filter by group */}
@@ -282,7 +300,7 @@ export default function RandomizerScreen() {
                 <View style={styles.actionRow}>
                   {role === 'teacher' ? (
                     <Button
-                      label={'+1đ phát biểu'}
+                      label={'+1 Stamp (+0,25đ)'}
                       size={'sm'}
                       icon={'ribbon'}
                       style={styles.flex}
@@ -308,6 +326,9 @@ export default function RandomizerScreen() {
           <Card style={styles.optCard}>
             <Pressable
               onPress={() => setNoRepeat((v) => !v)}
+              accessibilityRole="switch"
+              accessibilityState={{ checked: noRepeat }}
+              accessibilityLabel="Không gọi lặp lại"
               style={styles.optRow}>
               <View style={styles.flex}>
                 <Text style={[styles.optTitle, { color: theme.text }]}>Không gọi lặp lại</Text>
@@ -328,7 +349,11 @@ export default function RandomizerScreen() {
                   <Text style={[styles.optTitle, { color: theme.text }]}>
                     Đã gọi ({pickedIds.length})
                   </Text>
-                  <Pressable onPress={() => { setPickedIds([]); showToast('Đã làm mới vòng gọi!', 'info'); }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Làm mới danh sách đã gọi"
+                    hitSlop={8}
+                    onPress={() => { setPickedIds([]); showToast('Đã làm mới vòng gọi!', 'info'); }}>
                     <Text style={{ color: theme.accentText, fontSize: 12, fontWeight: '800' }}>
                       Làm mới
                     </Text>
@@ -357,6 +382,9 @@ export default function RandomizerScreen() {
                 <Pressable
                   key={n}
                   onPress={() => setTeamCount(n)}
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: teamCount === n }}
+                  accessibilityLabel={`Chia thành ${n} nhóm`}
                   style={[
                     styles.countBtn,
                     {
@@ -366,7 +394,7 @@ export default function RandomizerScreen() {
                   <Text
                     style={[
                       styles.countText,
-                      { color: teamCount === n ? '#FFFFFF' : theme.text },
+                      { color: teamCount === n ? theme.accentOnFill : theme.text },
                     ]}>
                     {n}
                   </Text>

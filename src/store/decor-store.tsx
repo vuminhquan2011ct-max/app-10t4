@@ -43,7 +43,9 @@ import {
   type StickerRarity,
 } from '@/constants/rewards-meta';
 import { shiftIsoDate, todayIso } from '@/lib/date';
+import { reportNonFatal } from '@/lib/logger';
 import { useAuth } from '@/store/auth-store';
+import { isStorageQuotaError } from '@/store/persist';
 import { useThemePreference } from '@/store/theme-store';
 
 const DECOR_STORAGE_PREFIX = 'class10t4:decor:v2:';
@@ -379,10 +381,27 @@ export function DecorProvider({ children }: { children: ReactNode }) {
       return;
     }
     dirtyPersistRef.current = false;
-    const serialized = JSON.stringify(stateRef.current);
+    const storageKey = `${DECOR_STORAGE_PREFIX}${scope}`;
+    const snapshot = stateRef.current;
+    const serialized = JSON.stringify(snapshot);
     if (serialized === lastWrittenJsonRef.current) return;
     lastWrittenJsonRef.current = serialized;
-    AsyncStorage.setItem(`${DECOR_STORAGE_PREFIX}${scope}`, serialized).catch(() => {});
+    AsyncStorage.setItem(storageKey, serialized).catch((err) => {
+      if (isStorageQuotaError(err)) {
+        const compactState: StoredDecor = {
+          ...snapshot,
+          canvasItems: snapshot.canvasItems.slice(0, 12),
+          claimedMissions: snapshot.claimedMissions.slice(-20),
+        };
+        const compactSerialized = JSON.stringify(compactState);
+        lastWrittenJsonRef.current = compactSerialized;
+        void AsyncStorage.setItem(storageKey, compactSerialized).catch((retryErr) => {
+          reportNonFatal('decor-store', retryErr, 'persist-quota-trim');
+        });
+        return;
+      }
+      reportNonFatal('decor-store', err, 'persist');
+    });
   }, []);
 
   // Hydrate isolated per-account decor, coins, stickers & missions from AsyncStorage

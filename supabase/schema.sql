@@ -924,6 +924,7 @@ grant execute on function public.app_bulk_add_students(text[], text, boolean) to
 -- ---------------------------------------------------------------------
 create table if not exists public.class_photos (
   id uuid primary key default gen_random_uuid(),
+  uploader_uid uuid default auth.uid(),
   uploader_name text not null default 'Thành viên 10T4',
   uploader_role text not null default 'student',
   uploader_subject text,
@@ -941,6 +942,7 @@ create table if not exists public.class_photos (
   created_at timestamptz not null default now()
 );
 
+alter table public.class_photos add column if not exists uploader_uid uuid default auth.uid();
 alter table public.class_photos add column if not exists uploader_role text not null default 'student';
 alter table public.class_photos add column if not exists uploader_subject text;
 alter table public.class_photos add column if not exists file_name text;

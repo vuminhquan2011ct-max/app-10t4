@@ -12,7 +12,9 @@ import {
   DRIVE_CONFIG,
   cacheLocalPreviewUri,
   detectDriveMediaKind,
+  estimateBytesFromBase64,
   formatBytes,
+  revokeLocalPreviewUri,
   uploadFileToDrive,
   type DriveUploaderRole,
   type UploadedDriveFile,
@@ -59,7 +61,9 @@ export interface DriveUploadButtonProps {
   onLargeFileDetected?: (fileName: string, sizeBytes: number) => void;
 }
 
-const UPLOAD_CONCURRENCY = 3;
+const UPLOAD_CONCURRENCY = 2;
+const LARGE_FILE_SERIAL_THRESHOLD_BYTES = 5 * 1024 * 1024;
+const MAX_DIRECT_UPLOAD_MB = Math.round(DRIVE_CONFIG.maxDirectUploadBytes / (1024 * 1024));
 
 type PreparedPayload = {
   fileName: string;
@@ -98,8 +102,8 @@ function guessNameFromUri(uri: string, fallbackPrefix: string, mimeType?: string
 
 /**
  * Cross-platform (Web + iOS + Android) high-speed Google Drive (`K8T4_app`) upload
- * button with client-side image compression, bounded parallel uploads (concurrency=3),
- * and instant (<50ms) optimistic local preview callbacks.
+ * button with client-side image compression, bounded parallel uploads (concurrency=2;
+ * serial for files >5 MB), and instant (<50ms) optimistic local preview callbacks.
  */
 export function DriveUploadButton({
   label = 'Tải ảnh / file lên Drive',
@@ -166,21 +170,24 @@ export function DriveUploadButton({
             preview.sizeBytes > DRIVE_CONFIG.maxDirectUploadBytes
           ) {
             onLargeFileDetected?.(preview.fileName, preview.sizeBytes);
-            const largeMsg = `"${preview.fileName}" (${formatBytes(preview.sizeBytes)}) vượt 25 MB — hãy bấm "Mở Drive ${DRIVE_CONFIG.folderName}" để tải file lớn (GB) trực tiếp!`;
+            const largeMsg = `"${preview.fileName}" (${formatBytes(preview.sizeBytes)}) vượt ${MAX_DIRECT_UPLOAD_MB} MB — hãy tải lên Google Drive riêng rồi dán link chia sẻ để giữ ứng dụng mượt mà!`;
             errors.push(largeMsg);
+            revokeLocalPreviewUri(preview.localUri);
             onItemFailed?.(preview.tempId, largeMsg);
             continue;
           }
 
           const prepared = await job.prepare();
+          const actualBytes =
+            typeof prepared.sizeBytes === 'number' && prepared.sizeBytes > 0
+              ? prepared.sizeBytes
+              : estimateBytesFromBase64(prepared.base64Content);
 
-          if (
-            prepared.sizeBytes &&
-            prepared.sizeBytes > DRIVE_CONFIG.maxDirectUploadBytes
-          ) {
-            onLargeFileDetected?.(prepared.fileName, prepared.sizeBytes);
-            const largeMsg = `"${prepared.fileName}" (${formatBytes(prepared.sizeBytes)}) vượt 25 MB — hãy bấm "Mở Drive ${DRIVE_CONFIG.folderName}" để tải file lớn (GB) trực tiếp!`;
+          if (actualBytes > DRIVE_CONFIG.maxDirectUploadBytes) {
+            onLargeFileDetected?.(prepared.fileName, actualBytes);
+            const largeMsg = `"${prepared.fileName}" (${formatBytes(actualBytes)}) vượt ${MAX_DIRECT_UPLOAD_MB} MB — hãy tải lên Google Drive riêng rồi dán link chia sẻ để giữ ứng dụng mượt mà!`;
             errors.push(largeMsg);
+            revokeLocalPreviewUri(preview.localUri);
             onItemFailed?.(preview.tempId, largeMsg);
             continue;
           }
@@ -189,7 +196,7 @@ export function DriveUploadButton({
             fileName: prepared.fileName,
             mimeType: prepared.mimeType || 'application/octet-stream',
             base64Content: prepared.base64Content,
-            sizeBytes: prepared.sizeBytes,
+            sizeBytes: actualBytes,
             uploaderName,
             uploaderRole,
             category,
@@ -206,6 +213,7 @@ export function DriveUploadButton({
           const msg =
             fileErr instanceof Error ? fileErr.message : `Lỗi khi tải "${preview.fileName}"`;
           errors.push(msg);
+          revokeLocalPreviewUri(preview.localUri);
           onItemFailed?.(preview.tempId, msg);
         } finally {
           completed += 1;
@@ -220,7 +228,14 @@ export function DriveUploadButton({
     };
 
     try {
-      const workerCount = Math.min(UPLOAD_CONCURRENCY, total);
+      const hasLargePayload = jobs.some(
+        (j) =>
+          (typeof j.preview.sizeBytes === 'number' &&
+            j.preview.sizeBytes > LARGE_FILE_SERIAL_THRESHOLD_BYTES) ||
+          (j.preview.kind !== 'image' && !j.preview.sizeBytes),
+      );
+      const effectiveConcurrency = hasLargePayload ? 1 : UPLOAD_CONCURRENCY;
+      const workerCount = Math.min(effectiveConcurrency, total);
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
       const uploadedList = uploadedSlots.filter((f): f is UploadedDriveFile => f !== null);

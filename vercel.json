@@ -17,7 +17,7 @@
         { "key": "X-Robots-Tag", "value": "noindex, nofollow, noarchive, nosnippet, noai, noimageai" },
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://*.supabase.co wss://*.supabase.co https://lh3.googleusercontent.com https://drive.google.com; frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'; upgrade-insecure-requests"
+          "value": "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https://lh3.googleusercontent.com https://drive.google.com https://*.googleusercontent.com https://avatars.githubusercontent.com https://*.supabase.co; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://*.supabase.co wss://*.supabase.co https://lh3.googleusercontent.com https://drive.google.com; frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'; upgrade-insecure-requests"
         }
       ]
     },
@@ -60,7 +60,7 @@
       ]
     },
     {
-      "source": "/(metadata\\.json|manifest\\.json|favicon\\.ico|robots\\.txt)",
+      "source": "/(metadata\\.json|manifest\\.json|favicon\\.ico|favicon\\.svg|apple-touch-icon\\.png|robots\\.txt)",
       "headers": [
         {
           "key": "Cache-Control",
@@ -71,7 +71,7 @@
   ],
   "rewrites": [
     {
-      "source": "/((?!_expo/|assets/|favicon\\.ico|robots\\.txt|manifest\\.json|metadata\\.json).*)",
+      "source": "/((?!_expo/|assets/|favicon\\.ico|favicon\\.svg|apple-touch-icon\\.png|robots\\.txt|manifest\\.json|metadata\\.json).*)",
       "destination": "/index.html"
     }
   ]

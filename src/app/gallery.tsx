@@ -12,7 +12,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { router, useFocusEffect } from 'expo-router';
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -123,10 +123,279 @@ function getMediaPreviewUrl(item: DriveMediaItem): string | undefined {
 }
 
 const GALLERY_PAGE_SIZE = 24;
+const MAX_DIRECT_UPLOAD_MB = Math.round(DRIVE_CONFIG.maxDirectUploadBytes / (1024 * 1024));
 
 function ListItemGap() {
   return <View style={styles.itemGap} />;
 }
+
+type GalleryMediaCardProps = {
+  item: DriveMediaItem;
+  deletable: boolean;
+  bookmarked: boolean;
+  isDeletingThis: boolean;
+  anyDeleting: boolean;
+  onToggleSave: (item: DriveMediaItem) => void;
+  onPreview: (item: DriveMediaItem) => void;
+  onOpenLink: (url: string) => void;
+  onCopyLink: (item: DriveMediaItem) => void;
+  onDelete: (item: DriveMediaItem) => void;
+};
+
+const GalleryMediaCard = memo(function GalleryMediaCard({
+  item,
+  deletable,
+  bookmarked,
+  isDeletingThis,
+  anyDeleting,
+  onToggleSave,
+  onPreview,
+  onOpenLink,
+  onCopyLink,
+  onDelete,
+}: GalleryMediaCardProps) {
+  const theme = useTheme();
+  const isPhoto = item.itemType === 'photo';
+  const isTkb = isTimetablePhotoItem(item);
+  const roleMeta = roleBadgeStyle(item.uploaderRole);
+  const catMeta = DRIVE_MEDIA_CATEGORIES[item.category] ?? DRIVE_MEDIA_CATEGORIES.other;
+  const fileVisual = getFileVisualMeta(item.fileName, item.mimeType);
+  const fileSoftKey = `${fileVisual.tone}Soft` as
+    | 'accentSoft'
+    | 'dangerSoft'
+    | 'successSoft'
+    | 'warningSoft'
+    | 'purpleSoft';
+
+  return (
+    <Card
+      style={[
+        styles.itemCard,
+        item.pending && { borderColor: theme.accent, borderWidth: 1.2 },
+      ]}>
+      {/* Header: Avatar + Uploader + Role Badge + 1-Tap Bookmark */}
+      <View style={styles.itemHead}>
+        <Avatar name={item.uploaderName} size={38} />
+        <View style={styles.flex}>
+          <View style={styles.uploaderRow}>
+            <Text style={[styles.uploaderName, { color: theme.text }]} numberOfLines={1}>
+              {item.uploaderName}
+            </Text>
+            <View style={[styles.softPill, { backgroundColor: theme[roleMeta.soft] }]}>
+              <Ionicons name={roleMeta.icon} size={11} color={theme[roleMeta.color]} />
+              <Text
+                style={[styles.softPillText, { color: theme[roleMeta.color] }]}
+                numberOfLines={1}>
+                {formatUploaderRoleLabel(item.uploaderRole, item.uploaderSubject)}
+              </Text>
+            </View>
+          </View>
+          <Text style={{ color: theme.textMuted, fontSize: 11.5, fontWeight: '500' }} numberOfLines={1}>
+            {item.pending
+              ? `Đang đồng bộ nhanh lên Google Drive ${item.folderName}...`
+              : [
+                  new Date(item.createdAt).toLocaleString('vi-VN', {
+                    day: '2-digit',
+                    month: '2-digit',
+                    year: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  }),
+                  item.sizeBytes > 0 ? formatBytes(item.sizeBytes) : null,
+                  `Drive ${item.folderName}`,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+          </Text>
+        </View>
+
+        {!item.pending ? (
+          <Pressable
+            onPress={() => onToggleSave(item)}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel={
+              bookmarked ? `Bỏ lưu ${item.fileName}` : `Lưu ${item.fileName} vào Kho Đã Lưu`
+            }
+            style={({ pressed }) => [
+              styles.bookmarkBtn,
+              {
+                backgroundColor: bookmarked ? theme.accentSoft : theme.backgroundElement,
+              },
+              pressed && styles.pressed,
+            ]}>
+            <Ionicons
+              name={bookmarked ? 'bookmark' : 'bookmark-outline'}
+              size={17}
+              color={bookmarked ? theme.accent : theme.textSecondary}
+            />
+          </Pressable>
+        ) : null}
+      </View>
+
+      {/* Clean Category + Status Pills */}
+      <View style={styles.metaBadges}>
+        <View
+          style={[
+            styles.softPill,
+            { backgroundColor: isTkb ? theme.accentSoft : theme[catMeta.soft] },
+          ]}>
+          <Ionicons
+            name={isTkb ? 'calendar-outline' : catMeta.icon}
+            size={11.5}
+            color={isTkb ? theme.accentText : theme[catMeta.color]}
+          />
+          <Text
+            style={[
+              styles.softPillText,
+              { color: isTkb ? theme.accentText : theme[catMeta.color] },
+            ]}>
+            {isTkb ? 'Thời khóa biểu' : catMeta.label}
+          </Text>
+        </View>
+
+        {item.pending ? (
+          <View style={[styles.softPill, { backgroundColor: theme.accentSoft }]}>
+            <Ionicons name="cloud-upload-outline" size={11.5} color={theme.accentText} />
+            <Text style={[styles.softPillText, { color: theme.accentText }]}>Đang tải lên...</Text>
+          </View>
+        ) : item.localOnly ? (
+          <View style={[styles.softPill, { backgroundColor: theme.warningSoft }]}>
+            <Ionicons name="phone-portrait-outline" size={11.5} color={theme.warning} />
+            <Text style={[styles.softPillText, { color: theme.warning }]}>Lưu cục bộ</Text>
+          </View>
+        ) : null}
+      </View>
+
+      {item.caption ? (
+        <Text style={[styles.caption, { color: theme.text }]}>{item.caption}</Text>
+      ) : null}
+
+      {/* Media Body */}
+      {isPhoto ? (
+        <Pressable
+          disabled={Boolean(item.pending)}
+          onPress={() => onPreview(item)}
+          accessibilityRole="button"
+          accessibilityLabel={`Xem ảnh ${item.caption || item.fileName}`}
+          style={({ pressed }) => [
+            styles.photoFrame,
+            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            pressed && styles.pressed,
+          ]}>
+          <DriveImage
+            driveFileId={item.driveFileId}
+            primaryUri={item.imageUrl}
+            localUri={item.localPreviewUri}
+            width={800}
+            contentFit="cover"
+            style={styles.photo}
+          />
+          {item.pending ? (
+            <View style={styles.pendingBanner}>
+              <ActivityIndicator size="small" color="#FFFFFF" />
+              <Text style={styles.photoOverlayText} numberOfLines={1}>
+                {`Đang đồng bộ "${item.fileName}"...`}
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.photoOverlay}>
+              <Ionicons name="expand-outline" size={13} color="#FFFFFF" />
+              <Text style={styles.photoOverlayText} numberOfLines={1}>
+                {item.fileName}
+              </Text>
+            </View>
+          )}
+        </Pressable>
+      ) : (
+        <View
+          style={[
+            styles.docBox,
+            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+          ]}>
+          <View style={[styles.docIcon, { backgroundColor: theme[fileSoftKey] }]}>
+            {item.pending ? (
+              <ActivityIndicator size="small" color={theme[fileVisual.tone]} />
+            ) : (
+              <Ionicons name={fileVisual.icon} size={22} color={theme[fileVisual.tone]} />
+            )}
+          </View>
+          <View style={styles.flex}>
+            <Text style={[styles.docName, { color: theme.text }]} numberOfLines={2}>
+              {item.fileName}
+            </Text>
+            <Text style={{ color: theme.textMuted, fontSize: 11.5, fontWeight: '600' }}>
+              {item.pending
+                ? `Đang chuyển lên Google Drive ${DRIVE_CONFIG.folderName}...`
+                : [
+                    fileVisual.badge,
+                    item.sizeBytes > 0
+                      ? formatBytes(item.sizeBytes)
+                      : 'Lưu trên Google Drive',
+                  ].join(' · ')}
+            </Text>
+          </View>
+        </View>
+      )}
+
+      {/* Footer Actions */}
+      {!item.pending ? (
+        <View style={[styles.itemFooter, { borderColor: theme.border }]}>
+          <Pressable
+            onPress={() => onOpenLink(item.driveUrl)}
+            style={({ pressed }) => [
+              styles.footerPill,
+              { backgroundColor: theme.accentSoft },
+              pressed && styles.pressed,
+            ]}>
+            <Ionicons name="open-outline" size={14} color={theme.accentText} />
+            <Text style={[styles.footerPillText, { color: theme.accentText }]}>Mở Drive</Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => onOpenLink(item.downloadUrl)}
+            style={({ pressed }) => [
+              styles.footerPill,
+              { backgroundColor: theme.successSoft },
+              pressed && styles.pressed,
+            ]}>
+            <Ionicons name="download-outline" size={14} color={theme.success} />
+            <Text style={[styles.footerPillText, { color: theme.success }]}>Tải về</Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => onCopyLink(item)}
+            accessibilityRole="button"
+            accessibilityLabel={`Sao chép link ${item.fileName}`}
+            style={({ pressed }) => [
+              styles.footerIconBtn,
+              { backgroundColor: theme.backgroundElement },
+              pressed && styles.pressed,
+            ]}>
+            <Ionicons name="copy-outline" size={15} color={theme.textSecondary} />
+          </Pressable>
+
+          {deletable ? (
+            isDeletingThis ? (
+              <View style={[styles.deletingPill, { backgroundColor: theme.dangerSoft }]}>
+                <ActivityIndicator size="small" color={theme.danger} />
+                <Text style={[styles.deletingText, { color: theme.danger }]}>Đang xoá...</Text>
+              </View>
+            ) : (
+              <ConfirmActionButton
+                onConfirm={() => onDelete(item)}
+                confirmLabel={'Xoá sạch?'}
+                accessibilityLabel={`Xoá ${item.fileName} khỏi thư viện và Google Drive`}
+                confirmAccessibilityLabel={`Nhấn lại để xoá sạch ${item.fileName} khỏi thư viện và Google Drive`}
+                disabled={anyDeleting}
+              />
+            )
+          ) : null}
+        </View>
+      ) : null}
+    </Card>
+  );
+});
 
 export default function GalleryScreen() {
   const auth = useAuth();
@@ -211,11 +480,12 @@ export default function GalleryScreen() {
 
   // Snapshot metadata per tempId so concurrent uploads keep exact caption/category.
   const pendingMetaRef = useRef<Map<string, SaveDriveMediaMeta>>(new Map());
+  const listRef = useRef<FlatList<DriveMediaItem>>(null);
 
-  // Refresh silently whenever the screen regains navigation focus.
+  // Refresh silently whenever the screen regains navigation focus (conditional marker check).
   useFocusEffect(
     useCallback(() => {
-      void refresh({ silent: true });
+      void refresh({ silent: true, conditional: true });
     }, [refresh]),
   );
 
@@ -432,13 +702,16 @@ export default function GalleryScreen() {
 
   const handleAttachLargeDriveFile = async () => {
     if (!largeUrl.trim()) {
-      showToast('Hãy dán link chia sẻ file từ Google Drive K8T4_app', 'warning');
+      showToast('Hãy dán link chia sẻ file từ Google Drive', 'warning');
       return;
     }
     setSavingLarge(true);
     setActionError('');
     try {
       const parsedMb = Number.parseFloat(largeSizeMb.replace(',', '.'));
+      // Strip `[TKB]` on external link paste so official timetable uploads always go through
+      // the atomic server-side replacement path (`drive-proxy` + `ThoiKhoaBieu_Lop`).
+      const safeExternalCaption = stripTimetableTag(caption);
       const res = await saveExternalDriveLinkToGallery({
         driveUrl: largeUrl,
         fileName: largeName.trim() || 'Tệp dung lượng lớn (GB)',
@@ -449,21 +722,17 @@ export default function GalleryScreen() {
           uploaderName: uploaderName.trim() || defaultUploaderName,
           uploaderRole: memberRole,
           uploaderSubject: isSubjectTeacher ? subjectName : null,
-          caption: canManageTimetablePhoto ? caption : stripTimetableTag(caption),
+          caption: safeExternalCaption,
           category: largeKind === 'video' ? 'media' : category,
         },
       });
       if (res.warning) setActionError(res.warning);
-      const saved = res.items[0];
-      if (saved && isTimetablePhotoItem(saved)) {
-        void pruneOlderTimetableItemsLocally(saved.driveFileId, saved.id);
-      }
       setLargeUrl('');
       setLargeName('');
       setLargeSizeMb('');
       setCaption('');
       setLargePanelOpen(false);
-      showToast(`Đã gắn tệp từ Google Drive ${DRIVE_CONFIG.folderName}!`);
+      showToast(`Đã gắn tệp vào Kho lớp (${DRIVE_CONFIG.folderName})!`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Link Google Drive chưa hợp lệ';
       showToast(msg, 'danger');
@@ -472,56 +741,62 @@ export default function GalleryScreen() {
     }
   };
 
-  const canDeleteItem = (item: DriveMediaItem): boolean =>
-    canDeleteDriveMediaItem(item, {
-      isTeacher,
-      isOfficer,
-      memberRole,
-      authUserId: auth.userId,
-    });
+  const canDeleteItem = useCallback(
+    (item: DriveMediaItem): boolean =>
+      canDeleteDriveMediaItem(item, {
+        isTeacher,
+        isOfficer,
+        memberRole,
+        authUserId: auth.userId,
+      }),
+    [isTeacher, isOfficer, memberRole, auth.userId],
+  );
 
-  const handleDeleteConfirmed = async (item: DriveMediaItem) => {
-    if (deletingId) return;
-    setActionError('');
-    setDeletingId(item.id);
-    try {
-      const isTkb = isTimetablePhotoItem(item);
-      const res = await deleteUploadedFileEverywhere({
-        id: item.id,
-        driveFileId: item.driveFileId,
-        fileUrl: item.driveUrl || item.imageUrl,
-        fileName: item.fileName,
-        category: isTkb ? 'timetable' : item.category,
-        caption: item.caption,
-        isTimetable: isTkb,
-        localOnly: item.localOnly,
-      });
-      if (!res.ok) {
-        const errMsg =
-          res.error || 'Không thể xoá ảnh khỏi Google Drive. Vui lòng thử lại sau.';
-        setActionError(errMsg);
-        showToast(errMsg, 'danger');
-        return;
+  const handleDeleteConfirmed = useCallback(
+    async (item: DriveMediaItem) => {
+      if (deletingId) return;
+      setActionError('');
+      setDeletingId(item.id);
+      try {
+        const isTkb = isTimetablePhotoItem(item);
+        const res = await deleteUploadedFileEverywhere({
+          id: item.id,
+          driveFileId: item.driveFileId,
+          fileUrl: item.driveUrl || item.imageUrl,
+          fileName: item.fileName,
+          category: isTkb ? 'timetable' : item.category,
+          caption: item.caption,
+          isTimetable: isTkb,
+          localOnly: item.localOnly,
+        });
+        if (!res.ok) {
+          const errMsg =
+            res.error || 'Không thể xoá ảnh khỏi Google Drive. Vui lòng thử lại sau.';
+          setActionError(errMsg);
+          showToast(errMsg, 'danger');
+          return;
+        }
+        removeSaved('photo', getMediaSaveRefId(item));
+        setPreviewItem((cur) => (cur?.id === item.id ? null : cur));
+        showToast(
+          res.permanentlyDeleted
+            ? 'Đã xoá sạch vĩnh viễn ảnh khỏi thư viện và Google Drive!'
+            : res.driveDeleted || res.trashedDrive || res.removedSheetRows > 0
+              ? 'Đã xoá sạch ảnh khỏi thư viện và Google Drive!'
+              : 'Đã xoá ảnh khỏi kho lớp và đồng bộ mọi thiết bị!',
+          'success',
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Lỗi khi xoá ảnh trên Google Drive.';
+        setActionError(msg);
+        showToast(msg, 'danger');
+      } finally {
+        setDeletingId(null);
       }
-      removeSaved('photo', getMediaSaveRefId(item));
-      if (previewItem?.id === item.id) setPreviewItem(null);
-      showToast(
-        res.permanentlyDeleted
-          ? 'Đã xoá sạch vĩnh viễn ảnh khỏi thư viện và Google Drive!'
-          : res.driveDeleted || res.trashedDrive || res.removedSheetRows > 0
-            ? 'Đã xoá sạch ảnh khỏi thư viện và Google Drive!'
-            : 'Đã xoá ảnh khỏi kho lớp và đồng bộ mọi thiết bị!',
-        'success',
-      );
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Lỗi khi xoá ảnh trên Google Drive.';
-      setActionError(msg);
-      showToast(msg, 'danger');
-    } finally {
-      setDeletingId(null);
-    }
-  };
+    },
+    [deletingId, deleteUploadedFileEverywhere, removeSaved, showToast],
+  );
 
   const handleExportExcel = async () => {
     if (exportingExcel) return;
@@ -559,20 +834,39 @@ export default function GalleryScreen() {
     }
   };
 
-  const openDriveFolder = () => {
+  const openDriveFolder = useCallback(() => {
     Linking.openURL(DRIVE_FOLDER_URL).catch(() =>
       showToast('Không thể mở thư mục Google Drive', 'warning'),
     );
-  };
+  }, [showToast]);
 
-  const openLink = (url: string) => {
-    const safe = sanitizeHttpUrl(url);
-    if (!safe) {
-      showToast('Liên kết tệp không hợp lệ hoặc không an toàn', 'warning');
-      return;
-    }
-    Linking.openURL(safe).catch(() => showToast('Không thể mở liên kết tệp', 'warning'));
-  };
+  const openLink = useCallback(
+    (url: string) => {
+      const safe = sanitizeHttpUrl(url);
+      if (!safe) {
+        showToast('Liên kết tệp không hợp lệ hoặc không an toàn', 'warning');
+        return;
+      }
+      Linking.openURL(safe).catch(() => showToast('Không thể mở liên kết tệp', 'warning'));
+    },
+    [showToast],
+  );
+
+  const handleCopyItemLink = useCallback(
+    (item: DriveMediaItem) => {
+      void shareOrCopyText(item.driveUrl, item.fileName).then((res) => {
+        showToast(res === 'copied' ? 'Đã sao chép link Google Drive!' : 'Đã mở chia sẻ link!');
+      });
+    },
+    [showToast],
+  );
+
+  const handleDeleteItem = useCallback(
+    (item: DriveMediaItem) => {
+      void handleDeleteConfirmed(item);
+    },
+    [handleDeleteConfirmed],
+  );
 
   const filterKey = `${query}|${albumFilter}|${roleFilter}`;
   const [pageState, setPageState] = useState({ key: filterKey, limit: GALLERY_PAGE_SIZE });
@@ -642,20 +936,22 @@ export default function GalleryScreen() {
                 </Text>
               </Pressable>
 
-              <Pressable
-                onPress={openDriveFolder}
-                accessibilityRole="button"
-                accessibilityLabel="Mở thư mục Google Drive"
-                style={({ pressed }) => [
-                  styles.driveFolderPill,
-                  { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-                  pressed && styles.pressed,
-                ]}>
-                <Ionicons name="folder-open-outline" size={13.5} color={theme.textSecondary} />
-                <Text style={[styles.driveFolderPillText, { color: theme.textSecondary }]}>
-                  Drive ↗
-                </Text>
-              </Pressable>
+              {isTeacher ? (
+                <Pressable
+                  onPress={openDriveFolder}
+                  accessibilityRole="button"
+                  accessibilityLabel="Mở thư mục Google Drive"
+                  style={({ pressed }) => [
+                    styles.driveFolderPill,
+                    { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+                    pressed && styles.pressed,
+                  ]}>
+                  <Ionicons name="folder-open-outline" size={13.5} color={theme.textSecondary} />
+                  <Text style={[styles.driveFolderPillText, { color: theme.textSecondary }]}>
+                    Drive ↗
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           </View>
 
@@ -924,7 +1220,7 @@ export default function GalleryScreen() {
             mode={'both'}
             mediaLabel={'Tải Ảnh / Video'}
             fileLabel={'Tải File / Tài liệu'}
-            multiple
+            multiple={!/\[tkb\]/i.test(caption)}
             accept="*/*"
             uploaderName={uploaderName.trim() || defaultUploaderName}
             uploaderRole={memberRole}
@@ -986,7 +1282,7 @@ export default function GalleryScreen() {
                 onChange={setCategory}
               />
 
-              {/* Large-File (25MB -> Multi-GB) Direct Google Drive K8T4_app Panel */}
+              {/* Large-File (>12MB -> Multi-GB) External Google Drive Link Panel */}
               <Pressable
                 onPress={() => setLargePanelOpen((v) => !v)}
                 style={[
@@ -995,7 +1291,7 @@ export default function GalleryScreen() {
                 ]}>
                 <Ionicons name="rocket-outline" size={16} color={theme.purple} />
                 <Text style={[styles.largeToggleText, { color: theme.text }]}>
-                  {`File siêu lớn (> 25 MB / hàng GB)? Gắn link Drive ${DRIVE_CONFIG.folderName}`}
+                  {`File siêu lớn (> ${MAX_DIRECT_UPLOAD_MB} MB / hàng GB)? Dán link Google Drive`}
                 </Text>
                 <Ionicons
                   name={largePanelOpen ? 'chevron-up' : 'chevron-down'}
@@ -1014,15 +1310,19 @@ export default function GalleryScreen() {
                     },
                   ]}>
                   <Text style={{ color: theme.textSecondary, fontSize: 12, lineHeight: 18 }}>
-                    {`Với video kỷ yếu hoặc file nén nặng hàng trăm MB – nhiều GB, tải trực tiếp vào thư mục Google Drive "${DRIVE_CONFIG.folderName}" rồi dán link chia sẻ vào đây:`}
+                    {isTeacher
+                      ? `Với video kỷ yếu hoặc file nén nặng (> ${MAX_DIRECT_UPLOAD_MB} MB), hãy tải trực tiếp vào Google Drive "${DRIVE_CONFIG.folderName}" (chế độ chia sẻ Xem) rồi dán link vào đây:`
+                      : `Với video kỷ yếu hoặc file nén nặng (> ${MAX_DIRECT_UPLOAD_MB} MB), hãy tải lên Google Drive cá nhân (bật quyền "Bất kỳ ai có liên kết đều xem được") rồi dán link chia sẻ vào đây:`}
                   </Text>
-                  <Button
-                    label={`1. Mở thư mục Google Drive ${DRIVE_CONFIG.folderName}`}
-                    icon={'folder-open'}
-                    variant={'soft'}
-                    size={'sm'}
-                    onPress={openDriveFolder}
-                  />
+                  {isTeacher ? (
+                    <Button
+                      label={`1. Mở thư mục Google Drive ${DRIVE_CONFIG.folderName}`}
+                      icon={'folder-open'}
+                      variant={'soft'}
+                      size={'sm'}
+                      onPress={openDriveFolder}
+                    />
+                  ) : null}
                   <TextField
                     label={'2. Dán link tệp từ Google Drive'}
                     icon={'link-outline'}
@@ -1130,7 +1430,18 @@ export default function GalleryScreen() {
             setRoleFilter('all');
           }}
         />
-      ) : null}
+      ) : (
+        <Button
+          label={'Đăng ảnh / tài liệu đầu tiên'}
+          variant={'soft'}
+          size={'sm'}
+          icon={'cloud-upload-outline'}
+          onPress={() => {
+            setComposerOptionsOpen(true);
+            listRef.current?.scrollToOffset({ offset: 0, animated: true });
+          }}
+        />
+      )}
     </View>
   );
 
@@ -1151,260 +1462,37 @@ export default function GalleryScreen() {
       </View>
     ) : undefined;
 
-  const renderMediaItem = ({ item }: { item: DriveMediaItem }) => {
-    const isPhoto = item.itemType === 'photo';
-    const isTkb = isTimetablePhotoItem(item);
-    const roleMeta = roleBadgeStyle(item.uploaderRole);
-    const catMeta = DRIVE_MEDIA_CATEGORIES[item.category] ?? DRIVE_MEDIA_CATEGORIES.other;
-    const fileVisual = getFileVisualMeta(item.fileName, item.mimeType);
-    const fileSoftKey = `${fileVisual.tone}Soft` as
-      | 'accentSoft'
-      | 'dangerSoft'
-      | 'successSoft'
-      | 'warningSoft'
-      | 'purpleSoft';
-    const deletable = canDeleteItem(item);
-    const bookmarked = isSaved('photo', getMediaSaveRefId(item));
-
-    return (
-      <Card
-        style={[
-          styles.itemCard,
-          item.pending && { borderColor: theme.accent, borderWidth: 1.2 },
-        ]}>
-        {/* Header: Avatar + Uploader + Role Badge + 1-Tap Bookmark */}
-        <View style={styles.itemHead}>
-          <Avatar name={item.uploaderName} size={38} />
-          <View style={styles.flex}>
-            <View style={styles.uploaderRow}>
-              <Text style={[styles.uploaderName, { color: theme.text }]} numberOfLines={1}>
-                {item.uploaderName}
-              </Text>
-              <View style={[styles.softPill, { backgroundColor: theme[roleMeta.soft] }]}>
-                <Ionicons name={roleMeta.icon} size={11} color={theme[roleMeta.color]} />
-                <Text
-                  style={[styles.softPillText, { color: theme[roleMeta.color] }]}
-                  numberOfLines={1}>
-                  {formatUploaderRoleLabel(item.uploaderRole, item.uploaderSubject)}
-                </Text>
-              </View>
-            </View>
-            <Text style={{ color: theme.textMuted, fontSize: 11.5, fontWeight: '500' }} numberOfLines={1}>
-              {item.pending
-                ? `Đang đồng bộ nhanh lên Google Drive ${item.folderName}...`
-                : [
-                    new Date(item.createdAt).toLocaleString('vi-VN', {
-                      day: '2-digit',
-                      month: '2-digit',
-                      year: 'numeric',
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    }),
-                    item.sizeBytes > 0 ? formatBytes(item.sizeBytes) : null,
-                    `Drive ${item.folderName}`,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-            </Text>
-          </View>
-
-          {!item.pending ? (
-            <Pressable
-              onPress={() => handleToggleSaveItem(item)}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel={
-                bookmarked ? `Bỏ lưu ${item.fileName}` : `Lưu ${item.fileName} vào Kho Đã Lưu`
-              }
-              style={({ pressed }) => [
-                styles.bookmarkBtn,
-                {
-                  backgroundColor: bookmarked ? theme.accentSoft : theme.backgroundElement,
-                },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons
-                name={bookmarked ? 'bookmark' : 'bookmark-outline'}
-                size={17}
-                color={bookmarked ? theme.accent : theme.textSecondary}
-              />
-            </Pressable>
-          ) : null}
-        </View>
-
-        {/* Clean Category + Status Pills */}
-        <View style={styles.metaBadges}>
-          <View
-            style={[
-              styles.softPill,
-              { backgroundColor: isTkb ? theme.accentSoft : theme[catMeta.soft] },
-            ]}>
-            <Ionicons
-              name={isTkb ? 'calendar-outline' : catMeta.icon}
-              size={11.5}
-              color={isTkb ? theme.accentText : theme[catMeta.color]}
-            />
-            <Text
-              style={[
-                styles.softPillText,
-                { color: isTkb ? theme.accentText : theme[catMeta.color] },
-              ]}>
-              {isTkb ? 'Thời khóa biểu' : catMeta.label}
-            </Text>
-          </View>
-
-          {item.pending ? (
-            <View style={[styles.softPill, { backgroundColor: theme.accentSoft }]}>
-              <Ionicons name="cloud-upload-outline" size={11.5} color={theme.accentText} />
-              <Text style={[styles.softPillText, { color: theme.accentText }]}>Đang tải lên...</Text>
-            </View>
-          ) : item.localOnly ? (
-            <View style={[styles.softPill, { backgroundColor: theme.warningSoft }]}>
-              <Ionicons name="phone-portrait-outline" size={11.5} color={theme.warning} />
-              <Text style={[styles.softPillText, { color: theme.warning }]}>Lưu cục bộ</Text>
-            </View>
-          ) : null}
-        </View>
-
-        {item.caption ? (
-          <Text style={[styles.caption, { color: theme.text }]}>{item.caption}</Text>
-        ) : null}
-
-        {/* Media Body */}
-        {isPhoto ? (
-          <Pressable
-            disabled={Boolean(item.pending)}
-            onPress={() => setPreviewItem(item)}
-            accessibilityRole="button"
-            accessibilityLabel={`Xem ảnh ${item.caption || item.fileName}`}
-            style={({ pressed }) => [
-              styles.photoFrame,
-              { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-              pressed && styles.pressed,
-            ]}>
-            <DriveImage
-              driveFileId={item.driveFileId}
-              primaryUri={item.imageUrl}
-              localUri={item.localPreviewUri}
-              width={800}
-              contentFit="cover"
-              style={styles.photo}
-            />
-            {item.pending ? (
-              <View style={styles.pendingBanner}>
-                <ActivityIndicator size="small" color="#FFFFFF" />
-                <Text style={styles.photoOverlayText} numberOfLines={1}>
-                  {`Đang đồng bộ "${item.fileName}"...`}
-                </Text>
-              </View>
-            ) : (
-              <View style={styles.photoOverlay}>
-                <Ionicons name="expand-outline" size={13} color="#FFFFFF" />
-                <Text style={styles.photoOverlayText} numberOfLines={1}>
-                  {item.fileName}
-                </Text>
-              </View>
-            )}
-          </Pressable>
-        ) : (
-          <View
-            style={[
-              styles.docBox,
-              { backgroundColor: theme.backgroundElement, borderColor: theme.border },
-            ]}>
-            <View style={[styles.docIcon, { backgroundColor: theme[fileSoftKey] }]}>
-              {item.pending ? (
-                <ActivityIndicator size="small" color={theme[fileVisual.tone]} />
-              ) : (
-                <Ionicons name={fileVisual.icon} size={22} color={theme[fileVisual.tone]} />
-              )}
-            </View>
-            <View style={styles.flex}>
-              <Text style={[styles.docName, { color: theme.text }]} numberOfLines={2}>
-                {item.fileName}
-              </Text>
-              <Text style={{ color: theme.textMuted, fontSize: 11.5, fontWeight: '600' }}>
-                {item.pending
-                  ? `Đang chuyển lên Google Drive ${DRIVE_CONFIG.folderName}...`
-                  : [
-                      fileVisual.badge,
-                      item.sizeBytes > 0
-                        ? formatBytes(item.sizeBytes)
-                        : 'Lưu trên Google Drive',
-                    ].join(' · ')}
-              </Text>
-            </View>
-          </View>
-        )}
-
-        {/* Footer Actions */}
-        {!item.pending ? (
-          <View style={[styles.itemFooter, { borderColor: theme.border }]}>
-            <Pressable
-              onPress={() => openLink(item.driveUrl)}
-              style={({ pressed }) => [
-                styles.footerPill,
-                { backgroundColor: theme.accentSoft },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons name="open-outline" size={14} color={theme.accentText} />
-              <Text style={[styles.footerPillText, { color: theme.accentText }]}>Mở Drive</Text>
-            </Pressable>
-
-            <Pressable
-              onPress={() => openLink(item.downloadUrl)}
-              style={({ pressed }) => [
-                styles.footerPill,
-                { backgroundColor: theme.successSoft },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons name="download-outline" size={14} color={theme.success} />
-              <Text style={[styles.footerPillText, { color: theme.success }]}>Tải về</Text>
-            </Pressable>
-
-            <Pressable
-              onPress={async () => {
-                const res = await shareOrCopyText(item.driveUrl, item.fileName);
-                showToast(
-                  res === 'copied' ? 'Đã sao chép link Google Drive!' : 'Đã mở chia sẻ link!',
-                );
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={`Sao chép link ${item.fileName}`}
-              style={({ pressed }) => [
-                styles.footerIconBtn,
-                { backgroundColor: theme.backgroundElement },
-                pressed && styles.pressed,
-              ]}>
-              <Ionicons name="copy-outline" size={15} color={theme.textSecondary} />
-            </Pressable>
-
-            {deletable ? (
-              deletingId === item.id ? (
-                <View style={[styles.deletingPill, { backgroundColor: theme.dangerSoft }]}>
-                  <ActivityIndicator size="small" color={theme.danger} />
-                  <Text style={[styles.deletingText, { color: theme.danger }]}>Đang xoá...</Text>
-                </View>
-              ) : (
-                <ConfirmActionButton
-                  onConfirm={() => void handleDeleteConfirmed(item)}
-                  confirmLabel={'Xoá sạch?'}
-                  accessibilityLabel={`Xoá ${item.fileName} khỏi thư viện và Google Drive`}
-                  confirmAccessibilityLabel={`Nhấn lại để xoá sạch ${item.fileName} khỏi thư viện và Google Drive`}
-                  disabled={Boolean(deletingId)}
-                />
-              )
-            ) : null}
-          </View>
-        ) : null}
-      </Card>
-    );
-  };
+  const renderMediaItem = useCallback(
+    ({ item }: { item: DriveMediaItem }) => (
+      <GalleryMediaCard
+        item={item}
+        deletable={canDeleteItem(item)}
+        bookmarked={isSaved('photo', getMediaSaveRefId(item))}
+        isDeletingThis={deletingId === item.id}
+        anyDeleting={Boolean(deletingId)}
+        onToggleSave={handleToggleSaveItem}
+        onPreview={setPreviewItem}
+        onOpenLink={openLink}
+        onCopyLink={handleCopyItemLink}
+        onDelete={handleDeleteItem}
+      />
+    ),
+    [
+      canDeleteItem,
+      isSaved,
+      deletingId,
+      handleToggleSaveItem,
+      openLink,
+      handleCopyItemLink,
+      handleDeleteItem,
+    ],
+  );
 
   return (
     <Screen scrollable={false} withTabBar={false}>
       {/* Virtualized Feed List — instant cached render, ZERO full-screen spinner during uploads */}
       <FlatList
+        ref={listRef}
         data={listData}
         keyExtractor={(item) => item.id}
         renderItem={renderMediaItem}

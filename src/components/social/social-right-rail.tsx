@@ -11,6 +11,7 @@ import { SectionErrorBoundary } from '@/components/ui/section-error-boundary';
 import { formatPoints } from '@/constants/entry-meta';
 import { Radius, type ThemeColor } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
+import type { LivePeriodStatus } from '@/lib/intelligence';
 import { useSaved, type SavedItemKind } from '@/store/saved-store';
 import type { RankingRow } from '@/types/models';
 
@@ -21,6 +22,11 @@ type SocialRightRailProps = {
   ranking: RankingRow[];
   canViewAll: boolean;
   currentStudentId: string | null;
+  isSubjectTeacher?: boolean;
+  livePeriod?: LivePeriodStatus;
+  todayDutyGroup?: string;
+  myPoints?: number | null;
+  mySpeeches?: number | null;
   onOpenAnalyticsTab?: () => void;
 };
 
@@ -64,6 +70,11 @@ export const SocialRightRail = memo(function SocialRightRail({
   ranking,
   canViewAll,
   currentStudentId,
+  isSubjectTeacher = false,
+  livePeriod,
+  todayDutyGroup,
+  myPoints,
+  mySpeeches,
   onOpenAnalyticsTab,
 }: SocialRightRailProps) {
   const theme = useTheme();
@@ -93,93 +104,216 @@ export const SocialRightRail = memo(function SocialRightRail({
         <ExamCountdownStrip />
       </SectionErrorBoundary>
 
-      {/* 3. Bảng vàng Top 3 lớp */}
-      <Card style={styles.widgetCard}>
-        <View style={styles.widgetHeader}>
-          <View style={styles.widgetTitleRow}>
-            <View style={[styles.widgetIconBadge, { backgroundColor: theme.goldSoft }]}>
-              <Ionicons name="trophy" size={14} color={theme.gold} />
+      {/* 3. Bảng vàng Top 3 lớp (GVCN) OR Tóm tắt cá nhân / lịch học nhanh (Học sinh & GV Bộ môn) */}
+      {canViewAll ? (
+        <Card style={styles.widgetCard}>
+          <View style={styles.widgetHeader}>
+            <View style={styles.widgetTitleRow}>
+              <View style={[styles.widgetIconBadge, { backgroundColor: theme.goldSoft }]}>
+                <Ionicons name="trophy" size={14} color={theme.gold} />
+              </View>
+              <Text style={[styles.widgetTitle, { color: theme.text }]} numberOfLines={1}>
+                {`Bảng vàng Top 3 ${shortClass}`}
+              </Text>
             </View>
-            <Text style={[styles.widgetTitle, { color: theme.text }]} numberOfLines={1}>
-              {`Bảng vàng Top 3 ${shortClass}`}
-            </Text>
-          </View>
-          <Pressable
-            onPress={handleOpenAllRanking}
-            hitSlop={6}
-            accessibilityRole="button"
-            accessibilityLabel="Xem tất cả bảng xếp hạng lớp"
-            style={({ pressed }) => [pressed && styles.pressed]}>
-            <Text style={[styles.widgetLink, { color: theme.accentText }]}>Xem tất cả →</Text>
-          </Pressable>
-        </View>
-
-        {topThree.length === 0 ? (
-          <View style={[styles.emptyBox, { backgroundColor: theme.backgroundElement }]}>
-            <Text style={[styles.emptyText, { color: theme.textMuted }]}>
-              Chưa có dữ liệu thi đua tuần này.
-            </Text>
             <Pressable
-              onPress={() => router.push('/entry-form' as never)}
+              onPress={handleOpenAllRanking}
+              hitSlop={6}
               accessibilityRole="button"
+              accessibilityLabel="Xem tất cả bảng xếp hạng lớp"
               style={({ pressed }) => [pressed && styles.pressed]}>
-              <Text style={[styles.emptyCta, { color: theme.accentText }]}>Ghi nhận điểm →</Text>
+              <Text style={[styles.widgetLink, { color: theme.accentText }]}>Xem tất cả →</Text>
             </Pressable>
           </View>
-        ) : (
-          <View style={styles.listStack}>
-            {topThree.map((row, index) => {
-              const tone = RANK_TONES[index] ?? RANK_TONES[2];
-              const canOpen = Boolean(canViewAll || row.student.id === currentStudentId);
-              const metaSub = row.student.group || row.student.position || `Lớp ${shortClass}`;
 
-              return (
-                <Pressable
-                  key={row.student.id}
-                  disabled={!canOpen}
-                  onPress={() =>
-                    router.push({
-                      pathname: '/student/[id]',
-                      params: { id: row.student.id },
-                    } as never)
-                  }
-                  accessibilityRole={canOpen ? 'button' : undefined}
-                  accessibilityLabel={
-                    canOpen ? `Hạng ${row.rank}: ${row.student.name}` : undefined
-                  }
-                  style={({ pressed }) => [
-                    styles.leaderRow,
-                    { backgroundColor: theme.backgroundElement },
-                    pressed && canOpen && styles.pressed,
-                  ]}>
-                  <View style={[styles.rankPill, { backgroundColor: theme[tone.bg] }]}>
-                    <Text style={[styles.rankText, { color: theme[tone.fg] }]}>
-                      {`#${row.rank}`}
-                    </Text>
-                  </View>
+          {topThree.length === 0 || topThree.every((r) => r.points === 0) ? (
+            <View style={[styles.emptyBox, { backgroundColor: theme.backgroundElement }]}>
+              <Text style={[styles.emptyText, { color: theme.textMuted }]}>
+                Chưa có điểm thi đua tuần này.
+              </Text>
+              <Pressable
+                onPress={() => router.push('/entry-form' as never)}
+                accessibilityRole="button"
+                style={({ pressed }) => [pressed && styles.pressed]}>
+                <Text style={[styles.emptyCta, { color: theme.accentText }]}>Ghi nhận điểm →</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View style={styles.listStack}>
+              {topThree.map((row, index) => {
+                const tone = RANK_TONES[index] ?? RANK_TONES[2];
+                const canOpen = Boolean(canViewAll || row.student.id === currentStudentId);
+                const metaSub = row.student.group || row.student.position || `Lớp ${shortClass}`;
 
-                  <Avatar name={row.student.name} size={32} />
+                return (
+                  <Pressable
+                    key={row.student.id}
+                    disabled={!canOpen}
+                    onPress={() =>
+                      router.push({
+                        pathname: '/student/[id]',
+                        params: { id: row.student.id },
+                      } as never)
+                    }
+                    accessibilityRole={canOpen ? 'button' : undefined}
+                    accessibilityLabel={
+                      canOpen ? `Hạng ${row.rank}: ${row.student.name}` : undefined
+                    }
+                    style={({ pressed }) => [
+                      styles.leaderRow,
+                      { backgroundColor: theme.backgroundElement },
+                      pressed && canOpen && styles.pressed,
+                    ]}>
+                    <View style={[styles.rankPill, { backgroundColor: theme[tone.bg] }]}>
+                      <Text style={[styles.rankText, { color: theme[tone.fg] }]}>
+                        {`#${row.rank}`}
+                      </Text>
+                    </View>
 
-                  <View style={styles.rowTextCol}>
-                    <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
-                      {row.student.name}
-                    </Text>
-                    <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
-                      {metaSub}
-                    </Text>
-                  </View>
+                    <Avatar name={row.student.name} size={32} />
 
-                  <View style={[styles.pointsBadge, { backgroundColor: theme.accentSoft }]}>
-                    <Text style={[styles.pointsText, { color: theme.accentText }]}>
-                      {`${formatPoints(row.points)}đ`}
-                    </Text>
-                  </View>
-                </Pressable>
-              );
-            })}
+                    <View style={styles.rowTextCol}>
+                      <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                        {row.student.name}
+                      </Text>
+                      <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                        {metaSub}
+                      </Text>
+                    </View>
+
+                    <View style={[styles.pointsBadge, { backgroundColor: theme.accentSoft }]}>
+                      <Text style={[styles.pointsText, { color: theme.accentText }]}>
+                        {`${formatPoints(row.points)}đ`}
+                      </Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+        </Card>
+      ) : (
+        <Card style={styles.widgetCard}>
+          <View style={styles.widgetHeader}>
+            <View style={styles.widgetTitleRow}>
+              <View style={[styles.widgetIconBadge, { backgroundColor: theme.accentSoft }]}>
+                <Ionicons name="sparkles" size={14} color={theme.accent} />
+              </View>
+              <Text style={[styles.widgetTitle, { color: theme.text }]} numberOfLines={1}>
+                {isSubjectTeacher ? `Lối tắt lớp ${shortClass}` : 'Góc cá nhân của bạn'}
+              </Text>
+            </View>
+            <Pressable
+              onPress={handleOpenAllRanking}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Xem thống kê"
+              style={({ pressed }) => [pressed && styles.pressed]}>
+              <Text style={[styles.widgetLink, { color: theme.accentText }]}>Thống kê →</Text>
+            </Pressable>
           </View>
-        )}
-      </Card>
+
+          <View style={styles.listStack}>
+            {livePeriod ? (
+              <Pressable
+                onPress={() => router.push('/schedule' as never)}
+                accessibilityRole="button"
+                accessibilityLabel="Xem Thời khóa biểu hôm nay"
+                style={({ pressed }) => [
+                  styles.savedRow,
+                  { backgroundColor: theme.backgroundElement },
+                  pressed && styles.pressed,
+                ]}>
+                <View style={[styles.savedKindIcon, { backgroundColor: theme.accentSoft }]}>
+                  <Ionicons name="calendar-outline" size={14} color={theme.accent} />
+                </View>
+                <View style={styles.rowTextCol}>
+                  <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                    {livePeriod.title}
+                  </Text>
+                  <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                    {livePeriod.badge}
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={14} color={theme.textMuted} />
+              </Pressable>
+            ) : null}
+
+            {todayDutyGroup ? (
+              <Pressable
+                onPress={() => router.push('/attendance' as never)}
+                accessibilityRole="button"
+                accessibilityLabel={`Trực nhật hôm nay: ${todayDutyGroup}`}
+                style={({ pressed }) => [
+                  styles.savedRow,
+                  { backgroundColor: theme.backgroundElement },
+                  pressed && styles.pressed,
+                ]}>
+                <View style={[styles.savedKindIcon, { backgroundColor: theme.warningSoft }]}>
+                  <Ionicons name="sparkles-outline" size={14} color={theme.warning} />
+                </View>
+                <View style={styles.rowTextCol}>
+                  <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                    {`Trực nhật: ${todayDutyGroup}`}
+                  </Text>
+                  <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                    Xem lịch trực nhật & chuyên cần
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={14} color={theme.textMuted} />
+              </Pressable>
+            ) : null}
+
+            {!isSubjectTeacher ? (
+              <Pressable
+                onPress={() => router.push('/study' as never)}
+                accessibilityRole="button"
+                accessibilityLabel="Xem điểm cá nhân và Stamp phát biểu"
+                style={({ pressed }) => [
+                  styles.savedRow,
+                  { backgroundColor: theme.backgroundElement },
+                  pressed && styles.pressed,
+                ]}>
+                <View style={[styles.savedKindIcon, { backgroundColor: theme.successSoft }]}>
+                  <Ionicons name="ribbon-outline" size={14} color={theme.success} />
+                </View>
+                <View style={styles.rowTextCol}>
+                  <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                    {`${formatPoints(myPoints ?? 0)} điểm · ${mySpeeches ?? 0} stamps`}
+                  </Text>
+                  <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                    Thành tích & phát biểu cá nhân
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={14} color={theme.textMuted} />
+              </Pressable>
+            ) : (
+              <Pressable
+                onPress={() => router.push('/study' as never)}
+                accessibilityRole="button"
+                accessibilityLabel="Ghi nhận Stamp phát biểu"
+                style={({ pressed }) => [
+                  styles.savedRow,
+                  { backgroundColor: theme.backgroundElement },
+                  pressed && styles.pressed,
+                ]}>
+                <View style={[styles.savedKindIcon, { backgroundColor: theme.successSoft }]}>
+                  <Ionicons name="book-outline" size={14} color={theme.success} />
+                </View>
+                <View style={styles.rowTextCol}>
+                  <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                    Chấm Stamp phát biểu
+                  </Text>
+                  <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                    1 phát biểu = +0,25đ môn học
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={14} color={theme.textMuted} />
+              </Pressable>
+            )}
+          </View>
+        </Card>
+      )}
 
       {/* 4. Kho Đã Lưu gần đây */}
       <Card style={styles.widgetCard}>

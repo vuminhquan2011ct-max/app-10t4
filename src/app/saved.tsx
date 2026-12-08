@@ -23,11 +23,13 @@ import {
 
 import { Card } from '@/components/ui/card';
 import { ConfirmActionButton } from '@/components/ui/confirm-action-button';
+import { DriveImage } from '@/components/ui/drive-attachment-list';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Screen } from '@/components/ui/screen';
 import { useToast } from '@/components/ui/toast';
 import { Radius, Spacing, type ThemeColor } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
+import { extractDriveFileIdFromUrl, isGoogleDriveUrl } from '@/lib/drive';
 import { shareOrCopyText } from '@/lib/export';
 import { sanitizeHttpUrl } from '@/lib/url-safety';
 import {
@@ -192,6 +194,11 @@ const SavedVaultCard = memo(function SavedVaultCard({
   const kindMeta = KIND_META[item.kind];
   const tagMeta = TAG_META[item.tag];
   const safeImage = imageFailed ? undefined : sanitizeHttpUrl(item.imageUrl);
+  const driveId =
+    extractDriveFileIdFromUrl(item.url) ||
+    extractDriveFileIdFromUrl(safeImage) ||
+    (item.kind === 'photo' ? extractDriveFileIdFromUrl(item.refId) : null);
+  const useDriveImage = Boolean(driveId || (safeImage && isGoogleDriveUrl(safeImage)));
   const snippet = item.preview || item.subtitle;
 
   return (
@@ -202,7 +209,21 @@ const SavedVaultCard = memo(function SavedVaultCard({
         accessibilityRole="button"
         accessibilityLabel={`Mở ${item.title}`}
         style={({ pressed }) => [styles.cardBodyPressable, pressed && styles.pressedSoft]}>
-        {safeImage ? (
+        {useDriveImage ? (
+          <View
+            style={[
+              styles.thumbBox,
+              { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            ]}>
+            <DriveImage
+              driveFileId={driveId}
+              primaryUri={safeImage}
+              width={240}
+              contentFit="cover"
+              style={styles.thumbImg}
+            />
+          </View>
+        ) : safeImage ? (
           <View
             style={[
               styles.thumbBox,

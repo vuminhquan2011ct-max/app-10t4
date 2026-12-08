@@ -46,8 +46,10 @@ import {
   verifyUploadMagicBytes,
 } from '../_shared/security-defense.ts';
 
-const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
-const UPSTREAM_TIMEOUT_MS = 20_000;
+const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
+const MAX_REQUEST_BODY_BYTES = 18 * 1024 * 1024;
+const UPSTREAM_UPLOAD_TIMEOUT_MS = 40_000;
+const UPSTREAM_DELETE_TIMEOUT_MS = 20_000;
 const VALID_DRIVE_FILE_ID_REGEX = /^[A-Za-z0-9_-]{15,120}$/;
 
 const BLOCKED_EXTENSIONS = new Set([
@@ -64,6 +66,11 @@ const BLOCKED_EXTENSIONS = new Set([
   'scr',
   'vbs',
   'ps1',
+  'php',
+  'phtml',
+  'hta',
+  'apk',
+  'xml',
 ]);
 
 const BLOCKED_MIME_TYPES = new Set([
@@ -79,6 +86,11 @@ const BLOCKED_MIME_TYPES = new Set([
   'application/x-sh',
   'application/x-bat',
   'application/x-powershell',
+  'application/x-httpd-php',
+  'text/x-php',
+  'application/xml',
+  'text/xml',
+  'application/vnd.android.package-archive',
 ]);
 
 const ALLOWED_TIMETABLE_IMAGE_EXTENSIONS = new Set([
@@ -496,6 +508,91 @@ async function cleanupOlderTimetableRows(
   }
 }
 
+/**
+ * Checks whether an authenticated member holds a verified Ban cán sự officer role in
+ * `private.account_credentials` or `public.class_state.students[]`.
+ * Used strictly to avoid false-positive account bans when an officer clicks delete on
+ * another member's attachment while STILL denying Drive deletion (returning non-banning 403).
+ */
+async function hasVerifiedClassOfficerPosition(
+  adminClient: ReturnType<typeof createClient>,
+  privateClient: ReturnType<typeof createClient>,
+  userId: string,
+  studentId?: string | null,
+): Promise<boolean> {
+  let resolvedStudentId = studentId?.trim() || '';
+  try {
+    const { data: cred } = await privateClient
+      .from('account_credentials')
+      .select('account_id, kind, positions, custom_permissions')
+      .eq('auth_user_id', userId)
+      .maybeSingle<{
+        account_id?: string | null;
+        kind?: string | null;
+        positions?: string[] | null;
+        custom_permissions?: string[] | null;
+      }>();
+
+    if (cred) {
+      if (cred.kind === 'subject_teacher') return true;
+      if (Array.isArray(cred.positions) && cred.positions.some((p) => typeof p === 'string' && p.trim().length > 0)) {
+        return true;
+      }
+      if (
+        Array.isArray(cred.custom_permissions) &&
+        cred.custom_permissions.some((g) => typeof g === 'string' && g.trim().length > 0)
+      ) {
+        return true;
+      }
+      if (!resolvedStudentId && cred.account_id?.trim()) {
+        resolvedStudentId = cred.account_id.trim();
+      }
+    }
+  } catch {
+    // Fall through to class_state check
+  }
+
+  if (!resolvedStudentId) return false;
+
+  try {
+    const { data: stateRow } = await adminClient
+      .from('class_state')
+      .select('data')
+      .eq('id', 'class10t4')
+      .maybeSingle<{ data?: { students?: unknown[] } | null }>();
+
+    const students = Array.isArray(stateRow?.data?.students) ? stateRow.data.students : [];
+    for (const rawStu of students) {
+      if (!rawStu || typeof rawStu !== 'object') continue;
+      const stu = rawStu as {
+        id?: unknown;
+        position?: unknown;
+        positions?: unknown;
+        customPermissions?: unknown;
+      };
+      if (stu.id !== resolvedStudentId) continue;
+      if (typeof stu.position === 'string' && stu.position.trim().length > 0) return true;
+      if (
+        Array.isArray(stu.positions) &&
+        stu.positions.some((p) => typeof p === 'string' && p.trim().length > 0)
+      ) {
+        return true;
+      }
+      if (
+        Array.isArray(stu.customPermissions) &&
+        stu.customPermissions.some((g) => typeof g === 'string' && g.trim().length > 0)
+      ) {
+        return true;
+      }
+      break;
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return false;
+}
+
 Deno.serve(async (req: Request) => {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
@@ -574,17 +671,17 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  const rl = await checkRateLimit(privateClient, `rl:drive:${ipHash}`, 45, 60_000);
-  if (!rl.allowed) {
+  const ipRl = await checkRateLimit(privateClient, `rl:drive:ip:${ipHash}`, 180, 60_000);
+  if (!ipRl.allowed) {
     return jsonCorsResponse(
       req,
       429,
       {
         ok: false,
         error: 'rate_limited',
-        message: `Thao tác Drive quá nhanh. Vui lòng thử lại sau ${rl.retryAfterSec} giây.`,
+        message: `Thao tác Drive từ mạng lớp quá nhanh. Vui lòng thử lại sau ${ipRl.retryAfterSec} giây.`,
       },
-      { 'Retry-After': String(rl.retryAfterSec) },
+      { 'Retry-After': String(ipRl.retryAfterSec) },
     );
   }
 
@@ -612,6 +709,22 @@ Deno.serve(async (req: Request) => {
 
   const callerUser = userData.user;
   const userBanKey = `user:${callerUser.id}`;
+
+  // Per-user Drive rate limit (25 req / 60s) prevents single-user abuse while allowing
+  // 40+ classmates on shared school NAT Wi-Fi to upload concurrently under the 180/min IP ceiling.
+  const userRl = await checkRateLimit(privateClient, `rl:drive:user:${callerUser.id}`, 25, 60_000);
+  if (!userRl.allowed) {
+    return jsonCorsResponse(
+      req,
+      429,
+      {
+        ok: false,
+        error: 'rate_limited',
+        message: `Bạn thao tác Drive quá nhanh. Vui lòng thử lại sau ${userRl.retryAfterSec} giây.`,
+      },
+      { 'Retry-After': String(userRl.retryAfterSec) },
+    );
+  }
 
   // 3. Enforce active bans (`user:<uid>` even for GVCN; `ip`/`device`/`fp` for non-GVCN), `profiles.status`, & Global Lockdown
   const [explicitUserBan, userBan, callerProfRes, globalLockdown] = await Promise.all([
@@ -706,8 +819,8 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // 5. Parse and validate body (36 MB cap accommodates 25 MB binary in Base64 + JSON envelope)
-  const bodyRes = await safeReadJsonBody(req, 36 * 1024 * 1024);
+  // 5. Parse and validate body (18 MB cap accommodates 12 MB binary in Base64 + JSON envelope)
+  const bodyRes = await safeReadJsonBody(req, MAX_REQUEST_BODY_BYTES);
   if (!bodyRes.ok) {
     return jsonCorsResponse(req, bodyRes.status, { ok: false, error: bodyRes.error });
   }
@@ -764,11 +877,13 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // Magic-Byte Inspection: catches executables, scripts, HTML/XSS, PHP, SVG disguised as images!
-    const magicCheck = verifyUploadMagicBytes(rawBase64);
+    // Magic-Byte Inspection (>= 2 KB prefix + positive image/PDF validation):
+    // Only ban on binary executable disguises (`MZ`/`ELF`/`Mach-O`); return clean 400
+    // without banning for text/HTML/SVG/PHP/malformed-base64/MIME mismatches.
+    const magicCheck = verifyUploadMagicBytes(rawBase64, { mimeType, fileName: safeName });
     if (!magicCheck.safe) {
-      const incidentId = generateIncidentId();
-      if (callerProfile?.role !== 'teacher') {
+      if (magicCheck.banWorthy && callerProfile?.role !== 'teacher') {
+        const incidentId = generateIncidentId();
         const q = await blockAndRevokeUser(adminClient, privateClient, {
           userId: callerUser.id,
           userJwt: token,
@@ -776,7 +891,7 @@ Deno.serve(async (req: Request) => {
           identity,
           endpoint: 'drive-proxy',
           eventType: 'malicious_file_disguise',
-          reason: `Disguised malicious upload (${magicCheck.reason ?? 'unknown'}): ${safeName}`,
+          reason: `Disguised executable upload (${magicCheck.reason ?? 'unknown'}): ${safeName}`,
           skipHeaderDeviceFpBan: true,
           ipCapTemporary: true,
           detail: { incidentId, fileName: safeName, mimeType, magicReason: magicCheck.reason },
@@ -789,13 +904,27 @@ Deno.serve(async (req: Request) => {
           permanent: q.permanent,
           bannedUntilMs: q.bannedUntilMs,
           message:
-            'Phát hiện tệp mã độc / thực thi giả mạo định dạng. Tài khoản và thiết bị đã bị khóa bảo vệ.',
+            'Phát hiện tệp thực thi nhị phân giả mạo định dạng. Tài khoản và thiết bị đã bị khóa bảo vệ.',
         });
       }
+
+      await recordSecurityEvent(privateClient, {
+        severity: 'warn',
+        eventType: 'drive_upload_magic_rejected',
+        endpoint: 'drive-proxy',
+        ipHash,
+        userId: callerUser.id,
+        detail: {
+          fileName: safeName,
+          mimeType,
+          magicReason: magicCheck.reason ?? 'unknown',
+          callerRole: callerProfile?.role ?? null,
+        },
+      });
       return jsonCorsResponse(req, 400, {
         ok: false,
         error: 'forbidden_file_signature',
-        message: `Tệp bị từ chối do chữ ký nhị phân nguy hiểm (${magicCheck.reason}).`,
+        message: `Tệp không hợp lệ hoặc không khớp định dạng khai báo (${magicCheck.reason ?? 'invalid_signature'}).`,
       });
     }
 
@@ -804,14 +933,24 @@ Deno.serve(async (req: Request) => {
       return jsonCorsResponse(req, 413, {
         ok: false,
         error: 'file_too_large',
-        message: 'Tệp vượt quá giới hạn dung lượng 25 MB.',
+        message:
+          'Tệp vượt quá giới hạn tải trực tiếp 12 MB. Với tệp lớn hơn, hãy dán liên kết Google Drive trực tiếp.',
       });
     }
 
     const category =
       typeof payload.category === 'string' ? payload.category.trim().slice(0, 40) : '';
+    const isBackupUpload = category.toLowerCase() === 'backup';
+    if (isBackupUpload && callerProfile?.role !== 'teacher') {
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'forbidden_backup_upload',
+        message: 'Chỉ Giáo viên chủ nhiệm mới có quyền tải bản sao lưu dữ liệu lớp.',
+      });
+    }
+
     const isTimetableUpload =
-      category.toLowerCase() === 'timetable' || /\[tkb\]/i.test(safeName);
+      !isBackupUpload && (category.toLowerCase() === 'timetable' || /\[tkb\]/i.test(safeName));
 
     // Strictly derive uploaderRole server-side (never trust client-spoofed role metadata).
     const effectiveUploaderRole =
@@ -1001,6 +1140,41 @@ Deno.serve(async (req: Request) => {
         });
       }
 
+      // Verified Ban cán sự officers & subject teachers may legitimately edit posts/tasks
+      // containing another member's attachment: deny Drive purge cleanly with non-banning 403.
+      const callerIsOfficerOrSubjectTeacher =
+        callerProfile?.role === 'subject_teacher' ||
+        (await hasVerifiedClassOfficerPosition(
+          adminClient,
+          privateClient,
+          callerUser.id,
+          callerProfile?.student_id,
+        ));
+      if (callerIsOfficerOrSubjectTeacher) {
+        await recordSecurityEvent(privateClient, {
+          severity: 'warn',
+          eventType: 'drive_delete_officer_not_owner',
+          endpoint: 'drive-proxy',
+          ipHash,
+          userId: callerUser.id,
+          detail: {
+            driveFileId: candidateId || null,
+            photoId: validPhotoId || null,
+            callerRole: callerProfile?.role ?? null,
+          },
+        });
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          status: 'error',
+          deleted: false,
+          driveDeleted: false,
+          dbDeleted: false,
+          error: 'delete_not_permitted',
+          message:
+            'Ban cán sự chỉ có thể xoá tệp Drive do chính mình đăng tải (tệp của thành viên khác do GVCN hoặc quản trị thư viện xử lý).',
+        });
+      }
+
       const incidentId = generateIncidentId();
       const firstOtherUid =
         matchedRows.find((r) => r.uploader_uid && r.uploader_uid !== callerUser.id)?.uploader_uid ??
@@ -1105,9 +1279,11 @@ Deno.serve(async (req: Request) => {
     };
   }
 
-  // 7. Forward to Google Apps Script with strict 20s AbortController timeout
+  // 7. Forward to Google Apps Script with action-tuned AbortController timeout (40s upload / 20s delete)
+  const upstreamTimeoutMs =
+    action === 'upload' ? UPSTREAM_UPLOAD_TIMEOUT_MS : UPSTREAM_DELETE_TIMEOUT_MS;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), upstreamTimeoutMs);
 
   try {
     const upstreamRes = await fetch(scriptUrl, {
@@ -1175,10 +1351,23 @@ Deno.serve(async (req: Request) => {
         });
       }
 
-      // Google Drive confirmed deletion (or alreadyGone): now wipe matching Supabase rows atomically!
+      // Google Drive confirmed deletion (or alreadyGone): wipe matching Supabase rows & record
+      // `drive_file_deleted` provenance audit event so follow-up `deletedDriveFileIds` sync passes SQL guard!
       const [dbRes] = await Promise.all([
         deleteClassPhotoRows(adminClient, deleteContext),
         deleteDriveFileOwners(privateClient, [deleteContext.candidateId]),
+        recordSecurityEvent(privateClient, {
+          severity: 'info',
+          eventType: 'drive_file_deleted',
+          endpoint: 'drive-proxy',
+          ipHash,
+          userId: callerUser.id,
+          detail: {
+            driveFileId: deleteContext.candidateId,
+            alreadyGone: Boolean(parsed.alreadyGone),
+            callerRole: callerProfile?.role ?? null,
+          },
+        }),
       ]);
 
       return jsonCorsResponse(req, 200, {
@@ -1263,11 +1452,12 @@ Deno.serve(async (req: Request) => {
     return jsonCorsResponse(req, status, parsed);
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError';
+    const timeoutSec = Math.round(upstreamTimeoutMs / 1000);
     return jsonCorsResponse(req, isAbort ? 504 : 502, {
       ok: false,
       error: isAbort ? 'upstream_timeout' : 'upstream_network_error',
       message: isAbort
-        ? 'Kết nối tới Google Drive quá thời gian (20 giây).'
+        ? `Kết nối tới Google Drive quá thời gian (${timeoutSec} giây).`
         : 'Không thể kết nối tới cổng Google Drive.',
     });
   } finally {

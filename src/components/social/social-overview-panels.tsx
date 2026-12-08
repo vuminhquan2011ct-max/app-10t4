@@ -182,13 +182,19 @@ export const SocialOverviewPanels = memo(function SocialOverviewPanels({
     },
     {
       key: 'points',
-      label: canViewAll ? 'Tổng điểm' : 'Điểm của bạn',
-      value: formatPoints(canViewAll ? totals.points : (myStats?.points ?? totals.points)),
-      sub: canViewAll ? `${goalPercent}% mục tiêu` : `${myStats?.total ?? 0} bài ghi nhận`,
-      icon: 'ribbon-outline',
+      label: canViewAll ? 'Tổng điểm' : isSubjectTeacher ? 'Phát biểu tuần' : 'Điểm của bạn',
+      value: isSubjectTeacher
+        ? `${studyReport.weekly.totalSpeeches} st`
+        : formatPoints(canViewAll ? totals.points : (myStats?.points ?? totals.points)),
+      sub: canViewAll
+        ? `${goalPercent}% mục tiêu`
+        : isSubjectTeacher
+          ? `HK1: ${studyReport.semester1.totalSpeeches} stamps`
+          : `${myStats?.total ?? 0} bài ghi nhận`,
+      icon: isSubjectTeacher ? 'book-outline' : 'ribbon-outline',
       color: 'success',
       soft: 'successSoft',
-      route: '/feed',
+      route: isSubjectTeacher ? '/study' : '/feed',
     },
     {
       key: 'attendance',
@@ -203,8 +209,8 @@ export const SocialOverviewPanels = memo(function SocialOverviewPanels({
     {
       key: 'health',
       label: 'Sức khỏe lớp',
-      value: `${health.score} · ${health.grade}`,
-      sub: `Chuỗi ${classStreak} ngày`,
+      value: health.isFreshStart ? 'Khởi động' : `${health.score} · ${health.grade}`,
+      sub: health.isFreshStart ? 'Tuần học mới' : `Chuỗi ${classStreak} ngày`,
       icon: 'pulse-outline',
       color: 'purple',
       soft: 'purpleSoft',
@@ -571,9 +577,20 @@ export const SocialOverviewPanels = memo(function SocialOverviewPanels({
             />
             <Card style={styles.rankCard}>
               {ranking.length === 0 ? (
-                <Text style={[styles.subText, { color: theme.textSecondary }]}>
-                  Chưa có dữ liệu xếp hạng.
-                </Text>
+                <View style={styles.emptyRankWrap}>
+                  <Ionicons name="trophy-outline" size={26} color={theme.textMuted} />
+                  <Text style={[styles.subText, { color: theme.textSecondary, textAlign: 'center' }]}>
+                    Chưa có dữ liệu xếp hạng. Ghi nhận thành tích hoặc phát biểu đầu tiên để khởi
+                    động bảng vàng!
+                  </Text>
+                  <Button
+                    label="Ghi nhận điểm ngay"
+                    size="sm"
+                    variant="soft"
+                    icon="add-circle-outline"
+                    onPress={() => router.push('/entry-form' as never)}
+                  />
+                </View>
               ) : (
                 <>
                   <Podium
@@ -904,7 +921,7 @@ export const SocialOverviewPanels = memo(function SocialOverviewPanels({
             />
           </View>
 
-          {decor.canvasItems.length > 0 ? (
+          {decor.pinBoardToHome && decor.canvasItems.length > 0 ? (
             <Pressable
               onPress={() => router.push('/creative' as never)}
               style={({ pressed }) => [styles.canvasWrap, pressed && styles.pressed]}>
@@ -925,6 +942,12 @@ export const SocialOverviewPanels = memo(function SocialOverviewPanels({
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   container: { gap: Spacing.three },
+  emptyRankWrap: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    paddingVertical: Spacing.three,
+  },
   statGrid: { gap: 10 },
   statRow: { flexDirection: 'row', gap: 10 },
   statCard: {

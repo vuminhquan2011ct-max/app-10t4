@@ -9,6 +9,7 @@ import { AuthGate } from '@/components/auth-gate';
 import { SecurityLockdownGate } from '@/components/security-lockdown-overlay';
 import { AppErrorFallback } from '@/components/ui/section-error-boundary';
 import { ToastProvider } from '@/components/ui/toast';
+import { WorkspaceLoading } from '@/components/ui/workspace-loading';
 import { AuthProvider, useAuth } from '@/store/auth-store';
 import { ThemePreferenceProvider, useThemePreference } from '@/store/theme-store';
 
@@ -49,7 +50,7 @@ function AppShell() {
           <SplashWatcher />
           <SecurityLockdownGate>
             <AuthGate>
-              <Suspense fallback={null}>
+              <Suspense fallback={<WorkspaceLoading label="Đang tải không gian lớp học..." />}>
                 <LazyAuthenticatedWorkspace />
               </Suspense>
             </AuthGate>

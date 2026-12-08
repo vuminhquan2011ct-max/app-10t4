@@ -32,14 +32,16 @@ const CONFIG = {
   FOLDER_NAME: 'K8T4_app',
   // Thư mục con riêng cho ảnh Thời khóa biểu lớp (mọi thành viên đã xác thực của lớp đều được đăng/cập nhật)
   TIMETABLE_SUBFOLDER_NAME: 'ThoiKhoaBieu_Lop',
+  // Thư mục sao lưu dữ liệu lớp (LUÔN PRIVATE, chỉ GVCN được tải lên, không chia sẻ link công khai)
+  BACKUP_SUBFOLDER_NAME: 'SaoLuu_DuLieu_Lop',
   // Tuỳ chọn: ID Google Sheet ("Excel online"). Để trống '' nếu Apps Script đã gắn trực tiếp trong Google Sheet.
   SPREADSHEET_ID: '',
   // Tên trang tính mặc định để ghi log upload (nếu chưa có sẽ tự dùng trang đầu tiên)
   LOG_SHEET_NAME: 'DanhSach_Anh_File',
-  // Bật chia sẻ "Bất kỳ ai có liên kết đều XEM được" (tuyệt đối KHÔNG cấp quyền chỉnh sửa)
+  // Bật chia sẻ "Bất kỳ ai có liên kết đều XEM được" cho tệp media công khai (tuyệt đối KHÔNG áp dụng cho root K8T4_app hay SaoLuu_DuLieu_Lop)
   SHARE_ANYONE_VIEW: true,
-  // Giới hạn dung lượng tối đa cho mỗi tệp tải lên (25 MB)
-  MAX_UPLOAD_BYTES: 25 * 1024 * 1024,
+  // Giới hạn dung lượng tối đa cho mỗi tệp tải lên trực tiếp qua proxy (12 MB)
+  MAX_UPLOAD_BYTES: 12 * 1024 * 1024,
   // Độ sâu tối đa khi kiểm tra thư mục cha trên Google Drive (chống xoá tệp ngoài K8T4_app)
   MAX_PARENT_WALK_DEPTH: 6,
   // Cửa sổ hợp lệ của chữ ký thời gian từ Supabase `drive-proxy` (±90 giây)
@@ -97,6 +99,10 @@ const BLOCKED_EXTENSIONS = {
   vbs: true,
   ps1: true,
   php: true,
+  phtml: true,
+  hta: true,
+  apk: true,
+  xml: true,
 };
 
 const BLOCKED_MIME_TYPES = {
@@ -113,6 +119,10 @@ const BLOCKED_MIME_TYPES = {
   'application/x-bat': true,
   'application/x-powershell': true,
   'application/x-httpd-php': true,
+  'text/x-php': true,
+  'application/xml': true,
+  'text/xml': true,
+  'application/vnd.android.package-archive': true,
 };
 
 const FORMULA_INJECTION_REGEX = /^[\s]*[=+\-@\t\r]/;
@@ -215,21 +225,24 @@ function verifyUploadedMagicBytes(bytes) {
   }
   if (b0 === 0x23 && b1 === 0x21) return { safe: false, reason: 'disguised_shell_script' };
 
-  const headLen = Math.min(bytes.length, 96);
-  let headStr = '';
-  for (let i = 0; i < headLen; i += 1) {
-    const ch = bytes[i] < 0 ? bytes[i] + 256 : bytes[i];
-    headStr += String.fromCharCode(ch);
-  }
-  const cleanHead = headStr.replace(/^\uFEFF/, '').trim().toLowerCase();
-  if (
-    cleanHead.indexOf('<!doctype html') === 0 ||
-    cleanHead.indexOf('<html') === 0 ||
-    cleanHead.indexOf('<script') === 0 ||
-    cleanHead.indexOf('<svg') === 0 ||
-    cleanHead.indexOf('<?php') === 0
-  ) {
-    return { safe: false, reason: 'disguised_html_svg_or_php' };
+  const isKnownSafeBinaryHeader =
+    (b0 === 0xff && b1 === 0xd8 && b2 === 0xff) || // JPEG
+    (b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47) || // PNG
+    (b0 === 0x47 && b1 === 0x49 && b2 === 0x46 && b3 === 0x38) || // GIF
+    (b0 === 0x25 && b1 === 0x50 && b2 === 0x44 && b3 === 0x46) || // PDF
+    (b0 === 0x50 && b1 === 0x4b && b2 === 0x03 && b3 === 0x04); // ZIP / Office
+
+  if (!isKnownSafeBinaryHeader) {
+    const headLen = Math.min(bytes.length, 2048);
+    let headStr = '';
+    for (let i = 0; i < headLen; i += 1) {
+      const ch = bytes[i] < 0 ? bytes[i] + 256 : bytes[i];
+      headStr += String.fromCharCode(ch);
+    }
+    const cleanHead = headStr.replace(/^\uFEFF/, '');
+    if (/(?:<!doctype\s+html|<html\b|<script\b|<svg\b|<\?php\b|<\?=\s)/i.test(cleanHead)) {
+      return { safe: false, reason: 'disguised_html_svg_or_php' };
+    }
   }
   return { safe: true };
 }
@@ -400,6 +413,20 @@ function isFileInsideTimetableSubfolder(file, rootFolderId, timetableSubName) {
   return false;
 }
 
+function lockItemPrivate(item) {
+  if (!item) return;
+  try {
+    item.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.NONE);
+  } catch (err) {
+    // Ignore if domain policy restricts sharing changes
+  }
+  try {
+    item.setShareableByEditors(false);
+  } catch (err) {
+    // Ignore if unsupported
+  }
+}
+
 function lockItemViewOnly(item) {
   if (!item) return;
   try {
@@ -418,7 +445,17 @@ function lockItemViewOnly(item) {
 
 function lockDriveFolderPermissions() {
   const rootFolder = DriveApp.getFolderById(CONFIG.FOLDER_ID);
-  lockItemViewOnly(rootFolder);
+  // Keep root `K8T4_app` strictly PRIVATE so external visitors cannot enumerate subfolders/backups.
+  lockItemPrivate(rootFolder);
+
+  // Keep `SaoLuu_DuLieu_Lop` and every backup file strictly PRIVATE (GVCN-only).
+  const backupFolder = getOrCreateSubfolder(rootFolder, CONFIG.BACKUP_SUBFOLDER_NAME);
+  lockItemPrivate(backupFolder);
+  const backupFiles = backupFolder.getFiles();
+  while (backupFiles.hasNext()) {
+    lockItemPrivate(backupFiles.next());
+  }
+
   const timetableFolder = getOrCreateSubfolder(rootFolder, CONFIG.TIMETABLE_SUBFOLDER_NAME);
   lockItemViewOnly(timetableFolder);
   const files = timetableFolder.getFiles();
@@ -428,8 +465,9 @@ function lockDriveFolderPermissions() {
   return {
     ok: true,
     rootFolder: rootFolder.getName(),
+    backupFolder: backupFolder.getName(),
     timetableFolder: timetableFolder.getName(),
-    sharing: 'ANYONE_WITH_LINK:VIEW (shareableByEditors=false)',
+    sharing: 'root+backup=PRIVATE, timetable=ANYONE_WITH_LINK:VIEW (shareableByEditors=false)',
   };
 }
 
@@ -702,7 +740,13 @@ function resolveSpreadsheet() {
 }
 
 function appendUploadRowToSheet(fileInfo, data, verifiedRole) {
+  let lock = null;
   try {
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(10000)) {
+      return;
+    }
+
     const ss = resolveSpreadsheet();
     if (!ss) return;
 
@@ -738,6 +782,14 @@ function appendUploadRowToSheet(fileInfo, data, verifiedRole) {
     ]);
   } catch (err) {
     // Upload to Drive must never fail if Spreadsheet logging is unavailable.
+  } finally {
+    if (lock) {
+      try {
+        lock.releaseLock();
+      } catch (releaseErr) {
+        // Non-fatal
+      }
+    }
   }
 }
 
@@ -761,47 +813,63 @@ function extractDriveFileIdFromUrl(rawUrl) {
 }
 
 function removeMatchingRowsFromSheets(fileId, fileUrl) {
-  const ss = resolveSpreadsheet();
-  if (!ss) return 0;
+  let lock = null;
+  try {
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(10000)) {
+      return 0;
+    }
 
-  const targetId = normalizeValidDriveFileId(fileId, fileUrl);
-  if (!targetId) return 0;
+    const ss = resolveSpreadsheet();
+    if (!ss) return 0;
 
-  const exactIdTokenRegex = new RegExp('(?:^|[^A-Za-z0-9_-])' + targetId + '(?:$|[^A-Za-z0-9_-])');
+    const targetId = normalizeValidDriveFileId(fileId, fileUrl);
+    if (!targetId) return 0;
 
-  let removedCount = 0;
-  const sheets = ss.getSheets();
+    const exactIdTokenRegex = new RegExp('(?:^|[^A-Za-z0-9_-])' + targetId + '(?:$|[^A-Za-z0-9_-])');
 
-  for (let s = 0; s < sheets.length; s += 1) {
-    const sheet = sheets[s];
-    const lastRow = sheet.getLastRow();
-    const lastCol = sheet.getLastColumn();
-    if (lastRow <= 1 || lastCol <= 0) continue;
+    let removedCount = 0;
+    const sheets = ss.getSheets();
 
-    const values = sheet.getRange(1, 1, lastRow, lastCol).getDisplayValues();
-    for (let r = values.length - 1; r >= 1; r -= 1) {
-      const row = values[r];
-      let matched = false;
-      for (let c = 0; c < row.length; c += 1) {
-        const cell = String(row[c] || '').trim();
-        if (!cell) continue;
-        if (
-          cell === targetId ||
-          extractDriveFileIdFromUrl(cell) === targetId ||
-          exactIdTokenRegex.test(cell)
-        ) {
-          matched = true;
-          break;
+    for (let s = 0; s < sheets.length; s += 1) {
+      const sheet = sheets[s];
+      const lastRow = sheet.getLastRow();
+      const lastCol = sheet.getLastColumn();
+      if (lastRow <= 1 || lastCol <= 0) continue;
+
+      const values = sheet.getRange(1, 1, lastRow, lastCol).getDisplayValues();
+      for (let r = values.length - 1; r >= 1; r -= 1) {
+        const row = values[r];
+        let matched = false;
+        for (let c = 0; c < row.length; c += 1) {
+          const cell = String(row[c] || '').trim();
+          if (!cell) continue;
+          if (
+            cell === targetId ||
+            extractDriveFileIdFromUrl(cell) === targetId ||
+            exactIdTokenRegex.test(cell)
+          ) {
+            matched = true;
+            break;
+          }
+        }
+        if (matched) {
+          sheet.deleteRow(r + 1);
+          removedCount += 1;
         }
       }
-      if (matched) {
-        sheet.deleteRow(r + 1);
-        removedCount += 1;
+    }
+
+    return removedCount;
+  } finally {
+    if (lock) {
+      try {
+        lock.releaseLock();
+      } catch (releaseErr) {
+        // Non-fatal
       }
     }
   }
-
-  return removedCount;
 }
 
 function handleDeleteFile(data, verified) {
@@ -979,7 +1047,7 @@ function handleUpload(data, verified) {
     return jsonResponse({
       status: 'error',
       error: 'File too large',
-      message: 'Tệp vượt quá giới hạn dung lượng 25 MB.',
+      message: 'Tệp vượt quá giới hạn dung lượng 12 MB.',
     });
   }
 
@@ -988,7 +1056,7 @@ function handleUpload(data, verified) {
     return jsonResponse({
       status: 'error',
       error: 'File too large',
-      message: 'Tệp vượt quá giới hạn dung lượng 25 MB.',
+      message: 'Tệp vượt quá giới hạn dung lượng 12 MB.',
     });
   }
 
@@ -1004,8 +1072,18 @@ function handleUpload(data, verified) {
   const normalizedCategory = verified.verifiedCategory;
   // Strictly use HMAC-verified role signed by Supabase `drive-proxy`
   const normalizedRole = verified.verifiedActorRole;
+  const isBackupUpload = normalizedCategory === 'backup';
   const isTimetableUpload =
-    normalizedCategory === 'timetable' || /\[tkb\]/i.test(safeFileName);
+    !isBackupUpload && (normalizedCategory === 'timetable' || /\[tkb\]/i.test(safeFileName));
+
+  if (isBackupUpload && normalizedRole !== 'teacher') {
+    return jsonResponse({
+      ok: false,
+      status: 'error',
+      error: 'Forbidden backup upload',
+      message: 'Chỉ Giáo viên chủ nhiệm mới được tải bản sao lưu lên SaoLuu_DuLieu_Lop.',
+    });
+  }
 
   if (isTimetableUpload) {
     if (!isAuthorizedTimetableRole(normalizedRole)) {
@@ -1031,14 +1109,21 @@ function handleUpload(data, verified) {
   const subName = resolveSubfolderName(normalizedRole, effectiveCategory);
   const destFolder = subName ? getOrCreateSubfolder(rootFolder, subName) : rootFolder;
 
-  if (isTimetableUpload) {
+  if (isBackupUpload) {
+    lockItemPrivate(destFolder);
+  } else if (isTimetableUpload) {
     lockItemViewOnly(destFolder);
   }
 
   const blob = Utilities.newBlob(bytes, mimeType, safeFileName);
   const file = destFolder.createFile(blob);
 
-  lockItemViewOnly(file);
+  if (isBackupUpload) {
+    // Keep class data backups strictly PRIVATE and skip public Sheet index logging.
+    lockItemPrivate(file);
+  } else {
+    lockItemViewOnly(file);
+  }
 
   if (isTimetableUpload) {
     trashOlderTimetableFiles(destFolder, file.getId());
@@ -1054,7 +1139,9 @@ function handleUpload(data, verified) {
     createdAt: file.getDateCreated().toISOString(),
   };
 
-  appendUploadRowToSheet(fileInfo, data, normalizedRole);
+  if (!isBackupUpload) {
+    appendUploadRowToSheet(fileInfo, data, normalizedRole);
+  }
 
   return jsonResponse({
     status: 'success',

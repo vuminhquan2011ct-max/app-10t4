@@ -17,24 +17,20 @@ type SocialComposerCardProps = {
   canPostAnnouncements: boolean;
   canSubmit: boolean;
   canRecordBonus: boolean;
+  isSubjectTeacher?: boolean;
 };
 
-const COMPOSER_ACTIONS: {
+type ComposerAction = {
   key: string;
   label: string;
   icon: IoniconName;
   color: ThemeColor;
   route: string;
-}[] = [
-  { key: 'post', label: 'Đăng tin', icon: 'megaphone', color: 'accent', route: '/announcements' },
-  { key: 'points', label: 'Ghi điểm', icon: 'add-circle', color: 'success', route: '/entry-form' },
-  { key: 'photos', label: 'Ảnh lớp', icon: 'images', color: 'purple', route: '/gallery' },
-  { key: 'kudos', label: 'Kudos', icon: 'heart', color: 'danger', route: '/kudos' },
-];
+};
 
 /**
  * Crisp Facebook-style social status composer card with 42px user avatar,
- * rounded prompt pill, hairline divider, and 4 balanced colorful quick-post buttons.
+ * rounded prompt pill, hairline divider, and 4 role-aware quick-post buttons.
  */
 export const SocialComposerCard = memo(function SocialComposerCard({
   displayName,
@@ -43,13 +39,42 @@ export const SocialComposerCard = memo(function SocialComposerCard({
   canPostAnnouncements,
   canSubmit,
   canRecordBonus,
+  isSubjectTeacher = false,
 }: SocialComposerCardProps) {
   const theme = useTheme();
+  const shortClass = className.trim() || '10T4';
+
   const primaryRoute = canPostAnnouncements
     ? '/announcements'
     : canSubmit || canRecordBonus
       ? '/entry-form'
       : '/kudos';
+
+  const promptCopy = canPostAnnouncements
+    ? `Bạn muốn thông báo gì tới lớp ${shortClass}?`
+    : canSubmit || canRecordBonus
+      ? `Ghi nhận hoạt động hoặc chia sẻ với lớp ${shortClass}...`
+      : `Gửi lời khen Kudos hoặc chia sẻ ảnh lớp ${shortClass}...`;
+
+  const actions: ComposerAction[] = canPostAnnouncements
+    ? [
+        { key: 'post', label: 'Đăng tin', icon: 'megaphone', color: 'accent', route: '/announcements' },
+        isSubjectTeacher
+          ? { key: 'study', label: 'Phát biểu', icon: 'book', color: 'success', route: '/study' }
+          : { key: 'points', label: 'Ghi điểm', icon: 'add-circle', color: 'success', route: '/entry-form' },
+        { key: 'photos', label: 'Ảnh lớp', icon: 'images', color: 'purple', route: '/gallery' },
+        isSubjectTeacher
+          ? { key: 'resources', label: 'Tài liệu', icon: 'folder-open', color: 'warning', route: '/resources' }
+          : { key: 'kudos', label: 'Kudos', icon: 'heart', color: 'danger', route: '/kudos' },
+      ]
+    : [
+        ...(canSubmit || canRecordBonus
+          ? [{ key: 'points', label: 'Ghi nhận', icon: 'add-circle' as IoniconName, color: 'success' as ThemeColor, route: '/entry-form' }]
+          : [{ key: 'study', label: 'Phát biểu', icon: 'book' as IoniconName, color: 'success' as ThemeColor, route: '/study' }]),
+        { key: 'kudos', label: 'Gửi Kudos', icon: 'heart', color: 'danger', route: '/kudos' },
+        { key: 'photos', label: 'Đăng ảnh', icon: 'images', color: 'purple', route: '/gallery' },
+        { key: 'resources', label: 'Tài liệu', icon: 'folder-open', color: 'accent', route: '/resources' },
+      ];
 
   return (
     <Card style={styles.card}>
@@ -65,7 +90,7 @@ export const SocialComposerCard = memo(function SocialComposerCard({
             pressed && styles.pressed,
           ]}>
           <Text style={[styles.promptText, { color: theme.textMuted }]} numberOfLines={1}>
-            {`Bạn muốn chia sẻ gì với lớp ${className.trim() || '10T4'}?`}
+            {promptCopy}
           </Text>
         </Pressable>
       </View>
@@ -73,7 +98,7 @@ export const SocialComposerCard = memo(function SocialComposerCard({
       <View style={[styles.divider, { backgroundColor: theme.border }]} />
 
       <View style={styles.actionsRow}>
-        {COMPOSER_ACTIONS.map((action) => (
+        {actions.map((action) => (
           <Pressable
             key={action.key}
             onPress={() => router.push(action.route as never)}

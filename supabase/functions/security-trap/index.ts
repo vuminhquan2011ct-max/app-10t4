@@ -135,14 +135,27 @@ Deno.serve(async (req: Request) => {
 
   /* ---------- Action 1: Authoritative 4D Status Check & Device Heartbeat ---------- */
   if (action === 'check_status') {
-    // Lightweight rate limit on status polls (60 / min per IP)
-    const rl = await checkRateLimit(privateClient, `rl:status:${identity.ipHash}`, 60, 60_000);
-    if (!rl.allowed) {
+    // School-Wi-Fi NAT-safe rate limit: 30/min per user/device + 300/min IP ceiling
+    const statusActorKey = callerUserId
+      ? `u:${callerUserId}`
+      : identity.deviceHash
+        ? `d:${identity.deviceHash}`
+        : `ip:${identity.ipHash}`;
+    const [actorRl, ipRl] = await Promise.all([
+      checkRateLimit(privateClient, `rl:status:${statusActorKey}`, 30, 60_000),
+      checkRateLimit(privateClient, `rl:status:ip:${identity.ipHash}`, 300, 60_000),
+    ]);
+    if (!actorRl.allowed || !ipRl.allowed) {
+      const retryAfterSec = Math.max(
+        actorRl.allowed ? 0 : actorRl.retryAfterSec,
+        ipRl.allowed ? 0 : ipRl.retryAfterSec,
+        1,
+      );
       return jsonCorsResponse(
         req,
         429,
         { ok: false, error: 'rate_limited' },
-        { 'Retry-After': String(rl.retryAfterSec) },
+        { 'Retry-After': String(retryAfterSec) },
       );
     }
 

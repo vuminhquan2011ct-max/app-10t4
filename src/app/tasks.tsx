@@ -29,7 +29,7 @@ import { TextField } from '@/components/ui/text-field';
 import { useToast } from '@/components/ui/toast';
 import { Radius, Shadow, Spacing, type ThemeColor } from '@/constants/theme';
 import { TASK_PRIORITIES, TASK_PRIORITY_LIST } from '@/constants/utilities-meta';
-import { useBrandGradient, useTheme } from '@/hooks/use-theme';
+import { useBrandGradient, useIsDark, useTheme } from '@/hooks/use-theme';
 import { daysSince, formatDate, relativeDay, shiftIsoDate, todayIso } from '@/lib/date';
 import { DRIVE_CONFIG, extractDriveFileIdFromUrl, getLocalPreviewUri } from '@/lib/drive';
 import { saveUploadedFilesToGallery } from '@/lib/drive-gallery';
@@ -72,8 +72,11 @@ export default function TasksScreen() {
     removeTask,
     removeTaskAttachment,
     deleteUploadedFileEverywhere,
+    pullNow,
   } = useClassStore();
   const theme = useTheme();
+  const isDark = useIsDark();
+  const onSuccessFg = isDark ? '#06281A' : '#FFFFFF';
   const gradient = useBrandGradient();
   const decor = useDecor();
   const { showToast } = useToast();
@@ -260,7 +263,7 @@ export default function TasksScreen() {
   };
 
   return (
-    <Screen withTabBar={false}>
+    <Screen withTabBar={false} onRefresh={pullNow}>
       <PageHeader
         title={'Nhiệm vụ · Phòng ban · Sự kiện'}
         subtitle={'Bài tập GV giao, Ban chuyên trách & Sự kiện lớp ' + classInfo.name}
@@ -469,11 +472,31 @@ export default function TasksScreen() {
       </ScrollView>
 
       {visible.length === 0 ? (
-        <EmptyState
-          icon={'checkmark-done-circle-outline'}
-          title={filter === 'todo' ? 'Tuyệt vời! Bạn đã hoàn thành hết!' : 'Chưa có nhiệm vụ / sự kiện nào'}
-          message={'Danh sách bài tập GV giao, phòng ban và sự kiện của lớp sẽ hiển thị tại đây.'}
-        />
+        <View style={{ alignItems: 'center', gap: Spacing.two }}>
+          <EmptyState
+            icon={tasks.length === 0 ? 'clipboard-outline' : 'checkmark-done-circle-outline'}
+            title={
+              tasks.length === 0
+                ? 'Chưa có nhiệm vụ / sự kiện nào'
+                : filter === 'todo'
+                  ? 'Tuyệt vời! Bạn đã hoàn thành hết!'
+                  : 'Chưa có nhiệm vụ phù hợp bộ lọc'
+            }
+            message={
+              tasks.length === 0
+                ? 'Danh sách bài tập GV giao, việc phòng ban và sự kiện của lớp sẽ hiển thị tại đây.'
+                : 'Thử chuyển bộ lọc để xem các nhiệm vụ khác của lớp.'
+            }
+          />
+          {canManage && !composerOpen ? (
+            <Button
+              label={'Tạo nhiệm vụ đầu tiên'}
+              size={'sm'}
+              icon={'add-circle-outline'}
+              onPress={() => setComposerOpen(true)}
+            />
+          ) : null}
+        </View>
       ) : (
         visible.map((task, idx) => {
           const done = Boolean(doneTaskIds[task.id]);
@@ -514,7 +537,7 @@ export default function TasksScreen() {
                         borderColor: done ? theme.success : theme.textMuted,
                       },
                     ]}>
-                    {done ? <Ionicons name="checkmark" size={16} color="#FFFFFF" /> : null}
+                    {done ? <Ionicons name="checkmark" size={16} color={onSuccessFg} /> : null}
                   </Pressable>
 
                   <View style={styles.flex}>

@@ -27,6 +27,7 @@ import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { ConfirmActionButton } from '@/components/ui/confirm-action-button';
 import { FadeIn } from '@/components/ui/fade-in';
 import { Screen } from '@/components/ui/screen';
 import { SectionHeader } from '@/components/ui/section-header';
@@ -673,7 +674,7 @@ export default function DecorationStudioScreen() {
                   </Text>
                   {pinned ? (
                     <View style={[styles.pinCheck, { backgroundColor: theme.accent }]}>
-                      <Ionicons name="checkmark" size={11} color="#FFFFFF" />
+                      <Ionicons name="checkmark" size={11} color={theme.accentOnFill} />
                     </View>
                   ) : null}
                 </Pressable>
@@ -753,12 +754,13 @@ export default function DecorationStudioScreen() {
             />
           </View>
 
-          <Button
-            label={'Đặt lại trang trí mặc định'}
-            variant={'ghost'}
-            size={'sm'}
+          <ConfirmActionButton
             icon={'refresh'}
-            onPress={() => {
+            label={'Đặt lại trang trí mặc định'}
+            confirmLabel={'Xác nhận đặt lại?'}
+            size={'md'}
+            accessibilityLabel={'Đặt lại trang trí mặc định'}
+            onConfirm={() => {
               decor.resetDecor();
               showToast('Đã khôi phục trang trí mặc định', 'info');
             }}

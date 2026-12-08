@@ -19,7 +19,7 @@
     X-Permitted-Cross-Domain-Policies = "none"
     X-DNS-Prefetch-Control = "off"
     X-Robots-Tag = "noindex, nofollow, noarchive, nosnippet, noai, noimageai"
-    Content-Security-Policy = "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://*.supabase.co wss://*.supabase.co https://lh3.googleusercontent.com https://drive.google.com; frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'; upgrade-insecure-requests"
+    Content-Security-Policy = "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https://lh3.googleusercontent.com https://drive.google.com https://*.googleusercontent.com https://avatars.githubusercontent.com https://*.supabase.co; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://*.supabase.co wss://*.supabase.co https://lh3.googleusercontent.com https://drive.google.com; frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'; upgrade-insecure-requests"
 
 # Content-hashed Expo JS/CSS bundles: cache immutably at browser + CDN edge for 1 year
 [[headers]]

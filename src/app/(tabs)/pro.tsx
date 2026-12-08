@@ -40,8 +40,8 @@ import { Radius, Shadow, Spacing, type ThemeColor } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { activateShieldLock } from '@/lib/client-shield';
 import { todayIso } from '@/lib/date';
-import { DRIVE_CONFIG } from '@/lib/drive';
-import { useDriveGallery } from '@/lib/drive-gallery';
+import { DRIVE_CONFIG, formatUploaderRoleLabel } from '@/lib/drive';
+import { DRIVE_MEDIA_CATEGORIES, useDriveGallery } from '@/lib/drive-gallery';
 import { reportSecurityTrapRemote } from '@/lib/server-security';
 import {
   buildClassRecordsExcelCsv,
@@ -814,14 +814,33 @@ function ProUnlockedCenter({
 
   const handleExportDriveExcel = async () => {
     if (busyExport) return;
+    const exportable = driveGallery.items.filter((i) => !i.pending);
+    if (exportable.length === 0) {
+      showToast('Chưa có ảnh hoặc tệp nào trong Kho Drive để xuất Excel', 'warning');
+      return;
+    }
     setBusyExport('drive');
     try {
-      const csv = buildDriveMediaExcelCsv(driveGallery.items);
+      const csv = buildDriveMediaExcelCsv(
+        exportable.map((i) => ({
+          id: i.id,
+          fileName: i.fileName,
+          itemType: i.itemType,
+          uploaderName: i.uploaderName,
+          uploaderRole: formatUploaderRoleLabel(i.uploaderRole, i.uploaderSubject),
+          caption: i.caption,
+          category: DRIVE_MEDIA_CATEGORIES[i.category]?.label ?? i.category,
+          fileSize: i.sizeBytes,
+          driveFileId: i.driveFileId,
+          driveUrl: i.driveUrl,
+          createdAt: i.createdAt,
+        })),
+      );
       await downloadOrShareExcelCsv(
         `pro-kho-drive-${classInfo.name}-${todayIso()}.csv`,
         csv,
       );
-      showToast(`Đã xuất Excel (.csv) ${driveGallery.items.length} tệp Kho Drive!`, 'success');
+      showToast(`Đã xuất Excel (.csv) ${exportable.length} tệp Kho Drive!`, 'success');
     } catch {
       showToast('Không thể xuất Excel Kho Drive', 'danger');
     } finally {

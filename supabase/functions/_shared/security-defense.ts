@@ -1329,14 +1329,20 @@ export function inspectRequestThreat(
 }
 
 /**
- * Inspects the leading magic bytes of a Base64 upload to catch disguised executables,
- * shell scripts, HTML/XSS payloads, PHP shells, or inline SVG scripts masquerading as images/docs.
+ * Inspects >= 2 KB of the decoded leading prefix of a Base64 upload to catch disguised
+ * binary executables (`MZ`/`ELF`/`Mach-O`, marked `banWorthy: true`), shell scripts,
+ * HTML/XSS payloads, PHP shells, or inline SVG scripts masquerading as images/docs,
+ * and applies positive magic-byte validation when `mimeType` is `image/*` or `application/pdf`.
  */
-export function verifyUploadMagicBytes(rawBase64: string): { safe: boolean; reason?: string } {
-  const cleaned = rawBase64.replace(/\s+/g, '').slice(0, 256);
+export function verifyUploadMagicBytes(
+  rawBase64: string,
+  options?: { mimeType?: string; fileName?: string } | string,
+): { safe: boolean; reason?: string; banWorthy?: boolean } {
+  // 3,072 Base64 chars decode to 2,304 bytes (>= 2 KB header scan window).
+  const cleaned = rawBase64.replace(/\s+/g, '').slice(0, 3072);
   if (!cleaned) return { safe: true };
 
-  // Pad to multiple of 4 for clean `atob` decode of header slice
+  // Trim to multiple of 4 for clean `atob` decode of header slice
   const usableLen = cleaned.length - (cleaned.length % 4);
   if (usableLen < 4) return { safe: true };
 
@@ -1344,46 +1350,93 @@ export function verifyUploadMagicBytes(rawBase64: string): { safe: boolean; reas
   try {
     decodedStr = atob(cleaned.slice(0, usableLen));
   } catch {
-    return { safe: false, reason: 'malformed_base64_payload' };
+    return { safe: false, reason: 'malformed_base64_payload', banWorthy: false };
   }
 
-  if (decodedStr.length >= 2) {
-    const b0 = decodedStr.charCodeAt(0);
-    const b1 = decodedStr.charCodeAt(1);
-    const b2 = decodedStr.length > 2 ? decodedStr.charCodeAt(2) : 0;
-    const b3 = decodedStr.length > 3 ? decodedStr.charCodeAt(3) : 0;
+  const len = decodedStr.length;
+  const b0 = len > 0 ? decodedStr.charCodeAt(0) : 0;
+  const b1 = len > 1 ? decodedStr.charCodeAt(1) : 0;
+  const b2 = len > 2 ? decodedStr.charCodeAt(2) : 0;
+  const b3 = len > 3 ? decodedStr.charCodeAt(3) : 0;
+  const b4 = len > 4 ? decodedStr.charCodeAt(4) : 0;
+  const b5 = len > 5 ? decodedStr.charCodeAt(5) : 0;
+  const b6 = len > 6 ? decodedStr.charCodeAt(6) : 0;
+  const b7 = len > 7 ? decodedStr.charCodeAt(7) : 0;
 
-    // Windows PE/EXE/DLL (`MZ`)
+  if (len >= 2) {
+    // Windows PE/EXE/DLL (`MZ`) -> ban-worthy binary executable disguise
     if (b0 === 0x4d && b1 === 0x5a) {
-      return { safe: false, reason: 'disguised_pe_executable' };
+      return { safe: false, reason: 'disguised_pe_executable', banWorthy: true };
     }
-    // Linux ELF (`\x7fELF`)
-    if (b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46) {
-      return { safe: false, reason: 'disguised_elf_binary' };
+    // Linux ELF (`\x7fELF`) -> ban-worthy binary executable disguise
+    if (len >= 4 && b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46) {
+      return { safe: false, reason: 'disguised_elf_binary', banWorthy: true };
     }
-    // Mach-O binary (`FEEDFACE`, `FEEDFACF`, `CAFEBABE` / `CEFAEDFE` / `CFFAEDFE`)
+    // Mach-O binary (`FEEDFACE`, `FEEDFACF`, `CEFAEDFE`, `CFFAEDFE`, `CAFEBABE`) -> ban-worthy
     if (
-      (b0 === 0xfe && b1 === 0xed && b2 === 0xfa && (b3 === 0xce || b3 === 0xcf)) ||
-      (b0 === 0xcf && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
-      (b0 === 0xce && b1 === 0xfa && b2 === 0xed && b3 === 0xfe)
+      len >= 4 &&
+      ((b0 === 0xfe && b1 === 0xed && b2 === 0xfa && (b3 === 0xce || b3 === 0xcf)) ||
+        (b0 === 0xcf && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
+        (b0 === 0xce && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
+        (b0 === 0xca && b1 === 0xfe && b2 === 0xba && b3 === 0xbe))
     ) {
-      return { safe: false, reason: 'disguised_macho_binary' };
+      return { safe: false, reason: 'disguised_macho_binary', banWorthy: true };
     }
-    // Unix shebang script (`#!`)
+    // Unix shebang script (`#!`) -> reject cleanly without banning
     if (b0 === 0x23 && b1 === 0x21) {
-      return { safe: false, reason: 'disguised_shell_script' };
+      return { safe: false, reason: 'disguised_shell_script', banWorthy: false };
     }
   }
 
-  const headText = decodedStr.replace(/^\uFEFF/, '').trimStart().toLowerCase();
-  if (
-    headText.startsWith('<!doctype html') ||
-    headText.startsWith('<html') ||
-    headText.startsWith('<script') ||
-    headText.startsWith('<svg') ||
-    headText.startsWith('<?php')
-  ) {
-    return { safe: false, reason: 'disguised_html_svg_or_php' };
+  const isJpeg = len >= 3 && b0 === 0xff && b1 === 0xd8 && b2 === 0xff;
+  const isPng =
+    len >= 8 &&
+    b0 === 0x89 &&
+    b1 === 0x50 &&
+    b2 === 0x4e &&
+    b3 === 0x47 &&
+    b4 === 0x0d &&
+    b5 === 0x0a &&
+    b6 === 0x1a &&
+    b7 === 0x0a;
+  const isGif = decodedStr.startsWith('GIF87a') || decodedStr.startsWith('GIF89a');
+  const isWebp = len >= 12 && decodedStr.startsWith('RIFF') && decodedStr.slice(8, 12) === 'WEBP';
+  const isBmp = len >= 2 && b0 === 0x42 && b1 === 0x4d;
+  const isIsoBmffImage = len >= 12 && decodedStr.slice(4, 8) === 'ftyp';
+  const isIco = len >= 4 && b0 === 0x00 && b1 === 0x00 && b2 === 0x01 && b3 === 0x00;
+  const isTiff =
+    len >= 4 &&
+    ((b0 === 0x49 && b1 === 0x49 && b2 === 0x2a && b3 === 0x00) ||
+      (b0 === 0x4d && b1 === 0x4d && b2 === 0x00 && b3 === 0x2a));
+  const isValidImage =
+    isJpeg || isPng || isGif || isWebp || isBmp || isIsoBmffImage || isIco || isTiff;
+  const isPdf = len >= 5 && decodedStr.slice(0, 16).includes('%PDF-');
+  const isZip =
+    len >= 4 &&
+    b0 === 0x50 &&
+    b1 === 0x4b &&
+    (b2 === 0x03 || b2 === 0x05 || b2 === 0x07) &&
+    (b3 === 0x04 || b3 === 0x06 || b3 === 0x08);
+
+  // Scan the full >= 2 KB decoded prefix for HTML/SVG/PHP/script tags even after `<?xml` or `<!--` comments
+  if (!isValidImage && !isPdf && !isZip) {
+    const cleanText = decodedStr.replace(/^\uFEFF/, '');
+    if (/(?:<!doctype\s+html|<html\b|<script\b|<svg\b|<\?php\b|<\?=\s)/i.test(cleanText)) {
+      return { safe: false, reason: 'disguised_html_svg_or_php', banWorthy: false };
+    }
+  }
+
+  // Positive magic-byte validation when caller declares `image/*` or `application/pdf`
+  const rawMime = typeof options === 'string' ? options : (options?.mimeType ?? '');
+  const declaredMime = rawMime.split(';')[0].trim().toLowerCase();
+  if (declaredMime.startsWith('image/') && declaredMime !== 'image/svg+xml') {
+    if (len >= 4 && !isValidImage) {
+      return { safe: false, reason: 'invalid_image_magic_bytes', banWorthy: false };
+    }
+  } else if (declaredMime === 'application/pdf') {
+    if (len >= 5 && !isPdf) {
+      return { safe: false, reason: 'invalid_pdf_magic_bytes', banWorthy: false };
+    }
   }
 
   return { safe: true };
@@ -1404,13 +1457,45 @@ async function hmacSha256Hex(secretKey: string, payload: string): Promise<string
   return bytesToHex(new Uint8Array(sig));
 }
 
+let nodeTestEphemeralVaultSecret: string | null = null;
+
+function isNodeTestRunner(): boolean {
+  if (typeof (globalThis as { Deno?: unknown }).Deno !== 'undefined') return false;
+  const proc = (
+    globalThis as {
+      process?: {
+        env?: Record<string, string | undefined>;
+        execArgv?: string[];
+      };
+    }
+  ).process;
+  if (!proc) return false;
+  if (proc.env?.NODE_TEST_CONTEXT) return true;
+  if (
+    Array.isArray(proc.execArgv) &&
+    proc.execArgv.some((arg) => arg === '--test' || arg.startsWith('--test-'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function resolveVaultSigningSecret(): string {
-  return (
-    readEnvVar('PRO_VAULT_SIGNING_SECRET')?.trim() ||
-    readEnvVar('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
-    readEnvVar('PRO_VAULT_PASSWORD_HASH')?.trim() ||
-    'class10t4-fortress-ephemeral-signing-key'
-  );
+  const configured = readEnvVar('PRO_VAULT_SIGNING_SECRET')?.trim() ?? '';
+  if (configured.length >= 16) {
+    return configured;
+  }
+  // Fail closed in Deno / production: NEVER fall back to SUPABASE_SERVICE_ROLE_KEY,
+  // PRO_VAULT_PASSWORD_HASH, or any hardcoded literal string.
+  if (isNodeTestRunner()) {
+    if (!nodeTestEphemeralVaultSecret) {
+      const rand = new Uint8Array(32);
+      globalThis.crypto.getRandomValues(rand);
+      nodeTestEphemeralVaultSecret = bytesToHex(rand);
+    }
+    return nodeTestEphemeralVaultSecret;
+  }
+  throw new Error('PRO_VAULT_SIGNING_SECRET_NOT_CONFIGURED');
 }
 
 /** Issues a server-signed short-lived HMAC token bound to device & optional user ID. */
@@ -1447,8 +1532,14 @@ export async function verifyProVaultToken(
   if (expected?.deviceHash && devSlice !== expected.deviceHash.slice(0, 24)) return false;
   if (expected?.userId && uid !== expected.userId) return false;
 
+  let secret = '';
+  try {
+    secret = resolveVaultSigningSecret();
+  } catch {
+    return false;
+  }
   const payload = parts.slice(0, 5).join('.');
-  const expectedSig = await hmacSha256Hex(resolveVaultSigningSecret(), payload);
+  const expectedSig = await hmacSha256Hex(secret, payload);
   return timingSafeEqualHex(sigHex, expectedSig);
 }
 

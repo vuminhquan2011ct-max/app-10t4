@@ -48,6 +48,7 @@ import {
   type OfficerRoleKey,
 } from '@/lib/officer-roles';
 import { getRealtimeClientId, subscribeLiveBroadcast } from '@/lib/realtime-bus';
+import { isSupabaseConfigured } from '@/lib/supabase';
 import {
   EMPTY_ATTENDANCE_STATS,
   buildAttendanceStatsMap,
@@ -135,7 +136,6 @@ import {
 } from './persist';
 import {
   buildStudent,
-  mergeStudent,
   sanitizeDriveAttachments,
   sanitizeResourceUrl,
 } from './reducers';
@@ -147,14 +147,13 @@ import {
   clapKudosRemote,
   deleteFeedbackRemote,
   deleteStudentPrivateRemote,
+  fetchFeedbackRemote,
   likeAnnouncementRemote,
   mergeClassStates,
-  removeRegisteredMemberFromCloud,
   replyFeedbackRemote,
   sendFeedbackRemote,
   sendKudosRemote,
   submitEntryRemote,
-  upsertRegisteredMemberToCloud,
   upsertStudentNoteRemote,
   upsertStudentPrivateRemote,
   votePollRemote,
@@ -1071,10 +1070,13 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     });
 
     let removeStorageListener: (() => void) | null = null;
+    // Skip redundant `storage` full-state parse+merge when `BroadcastChannel` is active
+    // (`useRemoteSync` already relays leader-to-follower snapshots over `TAB_SYNC_TOPIC`).
     if (
       Platform.OS === 'web' &&
       typeof window !== 'undefined' &&
-      typeof window.addEventListener === 'function'
+      typeof window.addEventListener === 'function' &&
+      typeof BroadcastChannel === 'undefined'
     ) {
       const onStorage = (ev: StorageEvent) => {
         if (ev.key === STORAGE_KEY && ev.newValue) {
@@ -1192,7 +1194,14 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     [mutate, applyAccountsResetIfNeeded],
   );
 
-  const { syncStatus, lastSyncedAt, hasPendingPush, pullNow, flushNow } = useRemoteSync({
+  const {
+    syncStatus,
+    syncError,
+    lastSyncedAt,
+    hasPendingPush,
+    pullNow: pullClassStateNow,
+    flushNow,
+  } = useRemoteSync({
     state,
     commit,
     ready,
@@ -1201,6 +1210,39 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     allowAllRolesPush: true,
     onAccountsReset: handleAccountsReset,
   });
+
+  // Load private feedback strictly from `public.class_feedback` (RLS-isolated per author / GVCN).
+  const canSyncFeedbackTable = isSupabaseConfigured && auth.hasSupabaseAuth;
+
+  const refreshFeedbackFromCloud = useCallback(async () => {
+    if (!canSyncFeedbackTable) return;
+    try {
+      const remoteItems = await fetchFeedbackRemote();
+      if (remoteItems !== null) {
+        actions.setFeedbackList(remoteItems);
+      }
+    } catch (err) {
+      reportNonFatal('class-store', err, 'fetch-feedback-remote');
+    }
+  }, [canSyncFeedbackTable, actions]);
+
+  const pullNow = useCallback(async () => {
+    await Promise.all([pullClassStateNow(), refreshFeedbackFromCloud()]);
+  }, [pullClassStateNow, refreshFeedbackFromCloud]);
+
+  useEffect(() => {
+    if (!ready || !canSyncFeedbackTable) return;
+    let cancelled = false;
+    void fetchFeedbackRemote()
+      .then((remoteItems) => {
+        if (cancelled || remoteItems === null) return;
+        actions.setFeedbackList(remoteItems);
+      })
+      .catch((err) => reportNonFatal('class-store', err, 'fetch-feedback-remote'));
+    return () => {
+      cancelled = true;
+    };
+  }, [ready, canSyncFeedbackTable, auth.supabaseUserId, auth.userId, isTeacher, actions]);
 
   const flushCloud = useCallback(
     (reason: string) => {
@@ -1415,7 +1457,6 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         ...(nextCustomPerms !== undefined ? { customPermissions: nextCustomPerms } : {}),
       };
       const existingStu = stateRef.current.students.find((s) => s.id === id);
-      const mergedStu = existingStu ? mergeStudent(existingStu, cleanPatch) : null;
 
       actions.updateStudent(id, cleanPatch);
       if (isTeacher && (nextPositions !== undefined || nextCustomPerms !== undefined)) {
@@ -1427,15 +1468,10 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
       }
       await auth.refreshStudentAccountCount();
 
-      const latestStu = stateRef.current.students.find((s) => s.id === id) ?? mergedStu;
-      if (isCloudSync && latestStu) {
-        void upsertRegisteredMemberToCloud({ kind: 'student', student: latestStu }).catch((err) =>
-          reportNonFatal('class-store', err, 'upsert-student-cloud'),
-        );
-      }
+      // Single CAS flush (avoids duplicate back-to-back full JSONB writes & broadcasts).
       flushCloud('update-student');
     },
-    [actions, auth, flushCloud, isCloudSync, isTeacher],
+    [actions, auth, flushCloud, isTeacher],
   );
 
   const assignStudentPositions = useCallback(
@@ -1957,12 +1993,19 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
       const replacedOldProof =
         safePatch.proofUrl !== undefined && Boolean(oldDriveId) && oldDriveId !== newDriveId;
 
+      const canPurgeDrive =
+        isTeacher ||
+        memberRole === 'editor' ||
+        (effectiveStudentId !== null &&
+          (existing?.studentId === effectiveStudentId ||
+            existing?.recordedByStudentId === effectiveStudentId));
+
       actions.updateEntry(id, safePatch);
-      if (replacedOldProof && oldDriveId) {
+      if (replacedOldProof && oldDriveId && canPurgeDrive) {
         actions.purgeDriveFileReferences(oldDriveId);
       }
       flushCloud('update-entry');
-      if (replacedOldProof && oldDriveId) {
+      if (replacedOldProof && oldDriveId && canPurgeDrive) {
         void deleteDriveFileEverywhere({
           driveFileId: oldDriveId,
           fileUrl: existing?.proofUrl ?? null,
@@ -1970,7 +2013,16 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         }).catch((err) => reportNonFatal('class-store', err, 'delete-replaced-proof'));
       }
     },
-    [actions, canEditClass, canModifyEntry, flushCloud, hasFullCoordination, isTeacher],
+    [
+      actions,
+      canEditClass,
+      canModifyEntry,
+      effectiveStudentId,
+      flushCloud,
+      hasFullCoordination,
+      isTeacher,
+      memberRole,
+    ],
   );
 
   const removeEntry = useCallback(
@@ -1978,12 +2030,18 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
       const target = stateRef.current.entries.find((e) => e.id === id);
       if (!canModifyEntry(target)) return;
       const driveFileId = extractDriveFileIdFromUrl(target?.proofUrl);
+      const canPurgeDrive =
+        isTeacher ||
+        memberRole === 'editor' ||
+        (effectiveStudentId !== null &&
+          (target?.studentId === effectiveStudentId ||
+            target?.recordedByStudentId === effectiveStudentId));
       actions.removeEntry(id);
-      if (driveFileId) {
+      if (driveFileId && canPurgeDrive) {
         actions.purgeDriveFileReferences(driveFileId);
       }
       flushCloud('remove-entry');
-      if (driveFileId) {
+      if (driveFileId && canPurgeDrive) {
         void deleteDriveFileEverywhere({
           driveFileId,
           fileUrl: target?.proofUrl ?? null,
@@ -1991,7 +2049,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         }).catch((err) => reportNonFatal('class-store', err, 'delete-entry-proof'));
       }
     },
-    [actions, canModifyEntry, flushCloud],
+    [actions, canModifyEntry, effectiveStudentId, flushCloud, isTeacher, memberRole],
   );
 
   const deleteStudyStamp = useCallback(
@@ -2009,12 +2067,18 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
       const target = stateRef.current.entries.find((e) => e.id === entryId);
       if (!canModifyEntry(target)) return;
       const driveFileId = extractDriveFileIdFromUrl(target?.proofUrl);
-      actions.clearEntryProof(entryId, driveFileId);
-      if (driveFileId) {
+      const canPurgeDrive =
+        isTeacher ||
+        memberRole === 'editor' ||
+        (effectiveStudentId !== null &&
+          (target?.studentId === effectiveStudentId ||
+            target?.recordedByStudentId === effectiveStudentId));
+      actions.clearEntryProof(entryId, canPurgeDrive ? driveFileId : null);
+      if (driveFileId && canPurgeDrive) {
         actions.purgeDriveFileReferences(driveFileId);
       }
       flushCloud('clear-entry-proof');
-      if (driveFileId) {
+      if (driveFileId && canPurgeDrive) {
         await deleteDriveFileEverywhere({
           driveFileId,
           fileUrl: target?.proofUrl ?? null,
@@ -2022,7 +2086,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         }).catch((err) => reportNonFatal('class-store', err, 'clear-entry-proof-drive'));
       }
     },
-    [actions, canModifyEntry, flushCloud],
+    [actions, canModifyEntry, effectiveStudentId, flushCloud, isTeacher, memberRole],
   );
 
   const isAnnouncementAuthor = useCallback(
@@ -2095,18 +2159,32 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
           Boolean(item.driveFileId),
         );
 
+      const canPurgeDrive = isTeacher || memberRole === 'editor' || isAnnouncementAuthor(target);
+
       actions.removeAnnouncement(id);
-      for (const item of driveTargets) {
-        actions.purgeDriveFileReferences(item.driveFileId);
+      if (canPurgeDrive) {
+        for (const item of driveTargets) {
+          actions.purgeDriveFileReferences(item.driveFileId);
+        }
       }
       flushCloud('remove-announcement');
-      for (const item of driveTargets) {
-        void deleteDriveFileEverywhere(item).catch((err) =>
-          reportNonFatal('class-store', err, 'delete-announcement-drive'),
-        );
+      if (canPurgeDrive) {
+        for (const item of driveTargets) {
+          void deleteDriveFileEverywhere(item).catch((err) =>
+            reportNonFatal('class-store', err, 'delete-announcement-drive'),
+          );
+        }
       }
     },
-    [actions, canSeeAnnouncement, flushCloud, isAnnouncementAuthor, isTeacher, officerPermissions],
+    [
+      actions,
+      canSeeAnnouncement,
+      flushCloud,
+      isAnnouncementAuthor,
+      isTeacher,
+      memberRole,
+      officerPermissions,
+    ],
   );
 
   const removeAnnouncementAttachment = useCallback(
@@ -2128,13 +2206,19 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         (existingAtt ? resolveDriveIdFromAttachmentLike(existingAtt) : null);
       const fileUrl = attachment.url ?? existingAtt?.url ?? null;
       const fileName = attachment.name ?? existingAtt?.name ?? null;
+      const canPurgeDrive =
+        isTeacher || memberRole === 'editor' || isAnnouncementAuthor(existingAnn);
 
-      actions.removeAnnouncementAttachment(announcementId, attachment.id, driveFileId);
-      if (driveFileId) {
+      actions.removeAnnouncementAttachment(
+        announcementId,
+        attachment.id,
+        canPurgeDrive ? driveFileId : null,
+      );
+      if (driveFileId && canPurgeDrive) {
         actions.purgeDriveFileReferences(driveFileId);
       }
       flushCloud('remove-announcement-attachment');
-      if (driveFileId) {
+      if (driveFileId && canPurgeDrive) {
         await deleteDriveFileEverywhere({
           driveFileId,
           fileUrl,
@@ -2142,7 +2226,15 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         }).catch((err) => reportNonFatal('class-store', err, 'delete-announcement-att-drive'));
       }
     },
-    [actions, canSeeAnnouncement, flushCloud, isAnnouncementAuthor, isTeacher, officerPermissions],
+    [
+      actions,
+      canSeeAnnouncement,
+      flushCloud,
+      isAnnouncementAuthor,
+      isTeacher,
+      memberRole,
+      officerPermissions,
+    ],
   );
 
   const removeTask = useCallback(
@@ -2159,19 +2251,27 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         .filter((item): item is { driveFileId: string; fileUrl: string; fileName: string } =>
           Boolean(item.driveFileId),
         );
+      const canPurgeDrive =
+        isTeacher ||
+        memberRole === 'editor' ||
+        Boolean(target && (target.author === actorLabel || target.authorName === actorLabel));
 
       actions.removeTask(taskId);
-      for (const item of driveTargets) {
-        actions.purgeDriveFileReferences(item.driveFileId);
+      if (canPurgeDrive) {
+        for (const item of driveTargets) {
+          actions.purgeDriveFileReferences(item.driveFileId);
+        }
       }
       flushCloud('remove-task');
-      for (const item of driveTargets) {
-        void deleteDriveFileEverywhere(item).catch((err) =>
-          reportNonFatal('class-store', err, 'delete-task-drive'),
-        );
+      if (canPurgeDrive) {
+        for (const item of driveTargets) {
+          void deleteDriveFileEverywhere(item).catch((err) =>
+            reportNonFatal('class-store', err, 'delete-task-drive'),
+          );
+        }
       }
     },
-    [actions, canEditClass, flushCloud, isTeacher, officerPermissions],
+    [actions, actorLabel, canEditClass, flushCloud, isTeacher, memberRole, officerPermissions],
   );
 
   const removeTaskAttachment = useCallback(
@@ -2187,13 +2287,20 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         (existingAtt ? resolveDriveIdFromAttachmentLike(existingAtt) : null);
       const fileUrl = attachment.url ?? existingAtt?.url ?? null;
       const fileName = attachment.name ?? existingAtt?.name ?? null;
+      const canPurgeDrive =
+        isTeacher ||
+        memberRole === 'editor' ||
+        Boolean(
+          existingTask &&
+            (existingTask.author === actorLabel || existingTask.authorName === actorLabel),
+        );
 
-      actions.removeTaskAttachment(taskId, attachment.id, driveFileId);
-      if (driveFileId) {
+      actions.removeTaskAttachment(taskId, attachment.id, canPurgeDrive ? driveFileId : null);
+      if (driveFileId && canPurgeDrive) {
         actions.purgeDriveFileReferences(driveFileId);
       }
       flushCloud('remove-task-attachment');
-      if (driveFileId) {
+      if (driveFileId && canPurgeDrive) {
         await deleteDriveFileEverywhere({
           driveFileId,
           fileUrl,
@@ -2201,7 +2308,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         }).catch((err) => reportNonFatal('class-store', err, 'delete-task-att-drive'));
       }
     },
-    [actions, canEditClass, flushCloud, isTeacher, officerPermissions],
+    [actions, actorLabel, canEditClass, flushCloud, isTeacher, memberRole, officerPermissions],
   );
 
   const togglePinResource = useCallback(
@@ -2223,12 +2330,16 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         (effectiveStudentId !== null && target?.ownerStudentId === effectiveStudentId);
       if (!canRemove) return;
       const driveFileId = extractDriveFileIdFromUrl(target?.url);
+      const canPurgeDrive =
+        isTeacher ||
+        memberRole === 'editor' ||
+        (effectiveStudentId !== null && target?.ownerStudentId === effectiveStudentId);
       actions.removeResource(id);
-      if (driveFileId) {
+      if (driveFileId && canPurgeDrive) {
         actions.purgeDriveFileReferences(driveFileId);
       }
       flushCloud('remove-resource');
-      if (driveFileId) {
+      if (driveFileId && canPurgeDrive) {
         void deleteDriveFileEverywhere({
           driveFileId,
           fileUrl: target?.url ?? null,
@@ -2236,7 +2347,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         }).catch((err) => reportNonFatal('class-store', err, 'delete-resource-drive'));
       }
     },
-    [actions, canEditClass, effectiveStudentId, flushCloud, isTeacher, officerPermissions],
+    [actions, canEditClass, effectiveStudentId, flushCloud, isTeacher, memberRole, officerPermissions],
   );
 
   const addPoll = useCallback(
@@ -2398,13 +2509,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     async (target: DeleteDriveMediaTarget): Promise<DeleteDriveMediaResult> => {
       const driveFileId =
         target.driveFileId?.trim() || extractDriveFileIdFromUrl(target.fileUrl) || null;
-      const actorRole =
-        target.actorRole ??
-        (isTeacher
-          ? 'teacher'
-          : officerPermissions.isOfficer || memberRole === 'editor'
-            ? 'editor'
-            : memberRole);
+      const actorRole = target.actorRole ?? (isTeacher ? 'teacher' : memberRole);
       const res = await deleteDriveFileEverywhere({ ...target, driveFileId, actorRole });
       if (res.ok && driveFileId) {
         actions.purgeDriveFileReferences(driveFileId);
@@ -2412,7 +2517,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
       }
       return res;
     },
-    [actions, flushCloud, isTeacher, memberRole, officerPermissions.isOfficer],
+    [actions, flushCloud, isTeacher, memberRole],
   );
 
   const removeStudent = useCallback(
@@ -2443,11 +2548,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
       removeStudentAccount(id)
         .then(() => auth.refreshStudentAccountCount())
         .catch((err) => reportNonFatal('class-store', err, 'remove-student-account'));
-      if (isCloudSync) {
-        void removeRegisteredMemberFromCloud('student', id).catch((err) =>
-          reportNonFatal('class-store', err, 'remove-student-cloud'),
-        );
-      }
+      // Single CAS flush (carries student removal + `deletedStudentIds` tombstone atomically).
       flushCloud('remove-student');
       for (const item of studentProofTargets) {
         void deleteDriveFileEverywhere(item).catch((err) =>
@@ -2460,7 +2561,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         );
       }
     },
-    [actions, auth, flushCloud, isCloudOAuth, isCloudSync, isTeacher, mutate],
+    [actions, auth, flushCloud, isCloudOAuth, isTeacher, mutate],
   );
 
   const clearAll = useCallback(() => {
@@ -2677,7 +2778,15 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
     [actions, voterKey, flushCloud, isCloudOAuth],
   );
 
-  const feedbackAuthorKey = auth.userId ?? voterKey;
+  const feedbackAuthorKey = auth.supabaseUserId ?? auth.userId ?? voterKey;
+
+  const isOwnFeedback = useCallback(
+    (item: FeedbackItem) =>
+      item.authorId === feedbackAuthorKey ||
+      (auth.userId !== null && item.authorId === auth.userId) ||
+      (auth.supabaseUserId !== null && item.authorId === auth.supabaseUserId),
+    [feedbackAuthorKey, auth.userId, auth.supabaseUserId],
+  );
 
   const sendFeedback = useCallback(
     async (input: { category: FeedbackCategory; content: string; anonymous: boolean }) => {
@@ -2686,48 +2795,60 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         authorId: feedbackAuthorKey,
         authorName: actorLabel,
       });
-      flushCloud('send-feedback');
-      if (isCloudOAuth) {
+      if (canSyncFeedbackTable) {
         await sendFeedbackRemote({
           id: item.id,
+          authorId: auth.supabaseUserId ?? auth.userId,
           authorName: actorLabel,
           anonymous: input.anonymous,
           category: input.category,
           content: input.content,
-        });
+        }).catch((err) => reportNonFatal('class-store', err, 'send-feedback-remote'));
       }
     },
-    [actions, feedbackAuthorKey, actorLabel, flushCloud, isCloudOAuth],
+    [actions, feedbackAuthorKey, actorLabel, canSyncFeedbackTable, auth.supabaseUserId, auth.userId],
   );
 
   const replyFeedback = useCallback(
     async (id: string, reply: string | null, resolved: boolean) => {
       if (!isTeacher) return;
       actions.replyFeedbackLocal(id, reply, resolved);
-      flushCloud('reply-feedback');
-      if (isCloudOAuth && isTeacher) {
-        await replyFeedbackRemote(id, reply, resolved);
+      if (canSyncFeedbackTable && isTeacher) {
+        await replyFeedbackRemote(id, reply, resolved).catch((err) =>
+          reportNonFatal('class-store', err, 'reply-feedback-remote'),
+        );
       }
     },
-    [actions, flushCloud, isCloudOAuth, isTeacher],
+    [actions, canSyncFeedbackTable, isTeacher],
   );
 
   const removeFeedback = useCallback(
     async (id: string) => {
       const target = stateRef.current.feedback.find((f) => f.id === id);
-      if (!isTeacher && target?.authorId !== feedbackAuthorKey) return;
+      if (!isTeacher && (!target || !isOwnFeedback(target))) return;
       actions.removeFeedbackLocal(id);
-      flushCloud('remove-feedback');
-      if (isCloudOAuth && isTeacher) {
-        await deleteFeedbackRemote(id);
+      if (canSyncFeedbackTable && isTeacher) {
+        await deleteFeedbackRemote(id).catch((err) =>
+          reportNonFatal('class-store', err, 'delete-feedback-remote'),
+        );
       }
     },
-    [actions, feedbackAuthorKey, flushCloud, isCloudOAuth, isTeacher],
+    [actions, isOwnFeedback, canSyncFeedbackTable, isTeacher],
   );
 
   const sendKudos = useCallback(
     async (input: KudosInput) => {
-      const enforcedTo = canViewAll ? input.toStudentId : (effectiveStudentId ?? input.toStudentId);
+      const deletedStu = stateRef.current.deletedStudentIds ?? {};
+      const validClassmateRecipient =
+        Boolean(input.toStudentId) &&
+        stateRef.current.students.some((s) => {
+          if (s.id !== input.toStudentId) return false;
+          const delAt = deletedStu[s.id];
+          return !delAt || delAt.localeCompare(s.updatedAt) <= 0;
+        });
+      const enforcedTo = validClassmateRecipient
+        ? input.toStudentId
+        : (effectiveStudentId ?? input.toStudentId);
       const created = actions.addKudosLocal({
         ...input,
         toStudentId: enforcedTo,
@@ -2741,7 +2862,7 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
         );
       }
     },
-    [actions, canViewAll, effectiveStudentId, actorLabel, flushCloud, isCloudOAuth, canEditClass],
+    [actions, effectiveStudentId, actorLabel, flushCloud, isCloudOAuth, canEditClass],
   );
 
   const clapKudos = useCallback(
@@ -3067,8 +3188,8 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
 
   const visibleFeedback = useMemo(() => {
     if (canViewAll) return state.feedback;
-    return state.feedback.filter((f) => f.authorId === feedbackAuthorKey);
-  }, [canViewAll, state.feedback, feedbackAuthorKey]);
+    return state.feedback.filter(isOwnFeedback);
+  }, [canViewAll, state.feedback, isOwnFeedback]);
 
   const visibleActivityLog = useMemo(() => {
     if (canViewAll) return state.activityLog;
@@ -3315,11 +3436,11 @@ export function ClassStoreProvider({ children }: { children: ReactNode }) {
       syncStatus,
       lastSyncedAt,
       hasPendingPush,
-      syncError: syncStatus === 'offline' ? 'Mất kết nối máy chủ đồng bộ' : null,
+      syncError,
       pullNow,
       refreshFromCloud: pullNow,
     }),
-    [syncStatus, lastSyncedAt, hasPendingPush, pullNow],
+    [syncStatus, syncError, lastSyncedAt, hasPendingPush, pullNow],
   );
 
   const value = useMemo<ClassStore>(

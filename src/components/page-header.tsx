@@ -25,10 +25,18 @@ export function PageHeader({
 }: PageHeaderProps) {
   const theme = useTheme();
 
+  const handleBack = () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/' as never);
+    }
+  };
+
   return (
     <View style={styles.row}>
       <Pressable
-        onPress={() => router.back()}
+        onPress={handleBack}
         hitSlop={10}
         accessibilityRole="button"
         accessibilityLabel="Quay lại"

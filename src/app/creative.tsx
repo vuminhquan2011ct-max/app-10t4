@@ -27,6 +27,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Chip } from '@/components/ui/chip';
+import { ConfirmActionButton } from '@/components/ui/confirm-action-button';
 import { FadeIn } from '@/components/ui/fade-in';
 import { Screen } from '@/components/ui/screen';
 import { TextField } from '@/components/ui/text-field';
@@ -44,6 +45,7 @@ import { MISSION_BY_STICKER, STUDENT_MISSIONS } from '@/constants/rewards-meta';
 import { ACCENT_PRESET_LIST, Radius, Shadow, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { shareOrCopyText } from '@/lib/export';
+import { stripVietnamese } from '@/lib/intelligence';
 import { useClassStore } from '@/store/class-store';
 import { useDecor } from '@/store/decor-store';
 
@@ -62,7 +64,7 @@ function isCreativeTab(val?: string): val is CreativeTab {
 
 export default function CreativeStudioScreen() {
   const { tab: paramTab } = useLocalSearchParams<{ tab?: string }>();
-  const { classInfo, students } = useClassStore();
+  const { classInfo, students, classRosterPublic } = useClassStore();
   const decor = useDecor();
   const theme = useTheme();
   const { showToast } = useToast();
@@ -92,7 +94,12 @@ export default function CreativeStudioScreen() {
   const [cardBadge, setCardBadge] = useState(CARD_TEMPLATES[0].defaultBadge);
   const [cardTitle, setCardTitle] = useState(CARD_TEMPLATES[0].defaultTitle);
   const [cardMessage, setCardMessage] = useState(CARD_TEMPLATES[0].defaultMessage);
-  const [cardRecipientId, setCardRecipientId] = useState<string>(students[0]?.id ?? '');
+  const cardRecipientPool = useMemo(
+    () => (classRosterPublic.length > 0 ? classRosterPublic : students),
+    [classRosterPublic, students],
+  );
+  const [cardRecipientId, setCardRecipientId] = useState<string>(cardRecipientPool[0]?.id ?? '');
+  const [cardRecipientQuery, setCardRecipientQuery] = useState('');
   const [cardStickers, setCardStickers] = useState<[string, string, string]>(
     CARD_TEMPLATES[0].defaultStickers,
   );
@@ -102,9 +109,17 @@ export default function CreativeStudioScreen() {
     [decor.canvasItems, selectedId],
   );
 
+  const filteredCardRecipients = useMemo(() => {
+    const q = stripVietnamese(cardRecipientQuery.trim());
+    if (!q) return cardRecipientPool;
+    return cardRecipientPool.filter((s) =>
+      stripVietnamese(`${s.name} ${s.group ?? ''}`).includes(q),
+    );
+  }, [cardRecipientPool, cardRecipientQuery]);
+
   const cardRecipient = useMemo(
-    () => students.find((s) => s.id === cardRecipientId) ?? students[0] ?? null,
-    [students, cardRecipientId],
+    () => cardRecipientPool.find((s) => s.id === cardRecipientId) ?? cardRecipientPool[0] ?? null,
+    [cardRecipientPool, cardRecipientId],
   );
 
   const rarePlusStats = useMemo(() => {
@@ -554,15 +569,16 @@ export default function CreativeStudioScreen() {
                 </Pressable>
 
                 {decor.canvasItems.length > 0 ? (
-                  <Pressable
-                    onPress={() => {
+                  <ConfirmActionButton
+                    size={'md'}
+                    confirmLabel={'Xoá hết?'}
+                    accessibilityLabel={'Làm trống bảng sticker'}
+                    onConfirm={() => {
                       decor.clearCanvasBoard();
                       setSelectedId(null);
                       showToast('Đã làm trống bảng', 'warning');
                     }}
-                    style={[styles.clearBtn, { backgroundColor: theme.dangerSoft }]}>
-                    <Ionicons name="trash-outline" size={16} color={theme.danger} />
-                  </Pressable>
+                  />
                 ) : null}
               </View>
             </Card>
@@ -707,13 +723,21 @@ export default function CreativeStudioScreen() {
           <FadeIn index={3}>
             <Card style={styles.card}>
               <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
-                Chọn nhân vật trên thiệp
+                {`Chọn nhân vật trên thiệp (${filteredCardRecipients.length}/${cardRecipientPool.length})`}
               </Text>
+              {cardRecipientPool.length > 8 ? (
+                <TextField
+                  icon={'search'}
+                  placeholder={'Tìm tên thành viên lớp...'}
+                  value={cardRecipientQuery}
+                  onChangeText={setCardRecipientQuery}
+                />
+              ) : null}
               <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
                 contentContainerStyle={styles.chipsRow}>
-                {students.slice(0, 18).map((s) => (
+                {filteredCardRecipients.map((s) => (
                   <Chip
                     key={s.id}
                     label={s.name}

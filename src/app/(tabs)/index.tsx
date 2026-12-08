@@ -1,6 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { router } from 'expo-router';
-import { useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import {
   Platform,
   Pressable,
@@ -29,19 +29,28 @@ import { SocialRightRail } from '@/components/social/social-right-rail';
 import { SocialStoriesRail } from '@/components/social/social-stories-rail';
 import { SocialTopBar } from '@/components/social/social-top-bar';
 import { SocialUtilitiesGrid } from '@/components/social/social-utilities-grid';
+import { StickerBadge } from '@/components/stickers/sticker-art';
+import { StickerCanvas } from '@/components/stickers/sticker-canvas';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { DESKTOP_RIGHT_RAIL_BREAKPOINT, Screen } from '@/components/ui/screen';
 import { SectionErrorBoundary } from '@/components/ui/section-error-boundary';
 import { useToast } from '@/components/ui/toast';
-import { MASCOTS } from '@/constants/decor-meta';
+import { MASCOTS, STICKER_MAP } from '@/constants/decor-meta';
 import { Radius, Shadow, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
-import { computeClassHealth, getLivePeriodStatus } from '@/lib/intelligence';
+import { currentSchoolWeekday, relativeDay } from '@/lib/date';
+import {
+  computeClassHealth,
+  getLivePeriodStatus,
+  type ClassHealthReport,
+  type LivePeriodStatus,
+} from '@/lib/intelligence';
 import { useAuth } from '@/store/auth-store';
 import { useClassStore } from '@/store/class-store';
 import { useDecor } from '@/store/decor-store';
 import { useSaved } from '@/store/saved-store';
+import type { Announcement, ClassTask } from '@/types/models';
 
 type HomeViewTab = 'feed' | 'timetable' | 'analytics' | 'utilities';
 
@@ -67,6 +76,206 @@ const FEED_FILTERS: {
 ];
 
 const INITIAL_FEED_COUNT = 12;
+
+/** Isolated decor-subscribed header so coin/mission ticks never re-render the main Home feed. */
+const HomeTopBarWithDecor = memo(function HomeTopBarWithDecor({
+  className,
+  displayName,
+  avatarUrl,
+  unreadCount,
+  savedCount,
+}: {
+  className: string;
+  displayName: string;
+  avatarUrl: string | null;
+  unreadCount: number;
+  savedCount: number;
+}) {
+  const { avatarFrame } = useDecor();
+  return (
+    <SocialTopBar
+      className={className}
+      displayName={displayName}
+      avatarUrl={avatarUrl}
+      avatarFrame={avatarFrame}
+      unreadCount={unreadCount}
+      savedCount={savedCount}
+    />
+  );
+});
+
+/** Renders user's Studio mood pill & pinned hero stickers directly on Home. */
+const HomePersonalDecorBar = memo(function HomePersonalDecorBar() {
+  const theme = useTheme();
+  const { loaded, moodEmoji, moodText, heroStickerIds } = useDecor();
+
+  if (!loaded) return null;
+  const cleanMood = moodText.trim();
+  const pinnedStickers = heroStickerIds
+    .map((id) => STICKER_MAP[id])
+    .filter((s): s is NonNullable<typeof s> => Boolean(s))
+    .slice(0, 4);
+
+  if (!cleanMood && pinnedStickers.length === 0) return null;
+
+  return (
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      contentContainerStyle={styles.decorStripRow}>
+      {cleanMood ? (
+        <Pressable
+          onPress={() => router.push('/studio' as never)}
+          accessibilityRole="button"
+          accessibilityLabel={`Trạng thái cá nhân: ${cleanMood}`}
+          style={({ pressed }) => [
+            styles.moodPill,
+            { backgroundColor: theme.card, borderColor: theme.border },
+            pressed && styles.pressed,
+          ]}>
+          <Text style={styles.moodEmoji}>{moodEmoji || '✨'}</Text>
+          <Text style={[styles.moodText, { color: theme.text }]} numberOfLines={1}>
+            {cleanMood}
+          </Text>
+          <Ionicons name="color-wand-outline" size={12} color={theme.accent} />
+        </Pressable>
+      ) : null}
+
+      {pinnedStickers.map((stk) => (
+        <Pressable
+          key={stk.id}
+          onPress={() => router.push('/studio' as never)}
+          accessibilityRole="button"
+          accessibilityLabel={`Sticker đã ghim: ${stk.label}`}
+          style={({ pressed }) => [
+            styles.heroStickerPill,
+            { backgroundColor: theme.accentSoft, borderColor: `${theme.accent}35` },
+            pressed && styles.pressed,
+          ]}>
+          <StickerBadge id={stk.id} size={20} showRibbon={false} />
+          <Text style={[styles.heroStickerLabel, { color: theme.accentText }]} numberOfLines={1}>
+            {stk.label}
+          </Text>
+        </Pressable>
+      ))}
+    </ScrollView>
+  );
+});
+
+/** Isolated stories rail wrapper reading decor coins/missions without forcing Dashboard re-renders. */
+const HomeStoriesRailWithDecor = memo(function HomeStoriesRailWithDecor({
+  livePeriod,
+  announcements,
+  tasks,
+  doneTaskIds,
+  weeklySpeeches,
+  attendanceBadge,
+  health,
+  seatBadge,
+  savedCount,
+}: {
+  livePeriod: LivePeriodStatus;
+  announcements: Announcement[];
+  tasks: ClassTask[];
+  doneTaskIds: Record<string, boolean>;
+  weeklySpeeches: number;
+  attendanceBadge: string;
+  health: ClassHealthReport;
+  seatBadge: string;
+  savedCount: number;
+}) {
+  const { coins, claimableMissionCount, canClaimLoginReward } = useDecor();
+  return (
+    <SocialStoriesRail
+      livePeriod={livePeriod}
+      announcements={announcements}
+      tasks={tasks}
+      doneTaskIds={doneTaskIds}
+      weeklySpeeches={weeklySpeeches}
+      attendanceBadge={attendanceBadge}
+      health={health}
+      seatBadge={seatBadge}
+      coins={coins}
+      claimableMissionCount={claimableMissionCount}
+      canClaimLoginReward={canClaimLoginReward}
+      savedCount={savedCount}
+    />
+  );
+});
+
+/** Isolated guided tour prompt card. */
+const HomeTourCard = memo(function HomeTourCard() {
+  const theme = useTheme();
+  const { loaded, tourCompleted, tourDismissed, mascotId, startTour, dismissTourPrompt } =
+    useDecor();
+  if (!loaded || tourCompleted || tourDismissed) return null;
+  const activeMascot = MASCOTS[mascotId] ?? MASCOTS.foxy;
+
+  return (
+    <Card style={styles.tourCard}>
+      <View style={styles.tourRow}>
+        <MascotAvatar mascotId={mascotId} size={46} mood="waving" />
+        <View style={styles.flex}>
+          <Text style={[styles.tourEyebrow, { color: theme.accentText }]}>
+            {`${activeMascot.name.toUpperCase()} · HƯỚNG DẪN NHANH`}
+          </Text>
+          <Text style={[styles.tourTitle, { color: theme.text }]}>
+            Khám phá ứng dụng 10T4 trong 30 giây
+          </Text>
+        </View>
+      </View>
+      <View style={styles.tourBtns}>
+        <Button
+          label="Bắt đầu Tour 7 bước"
+          size="sm"
+          icon="compass-outline"
+          style={styles.flex}
+          onPress={() => startTour()}
+        />
+        <Button label="Để sau" size="sm" variant="ghost" onPress={dismissTourPrompt} />
+      </View>
+    </Card>
+  );
+});
+
+/** Shows pinned Creative Sticker Canvas on Home Feed when `pinBoardToHome` is enabled. */
+const HomePinnedStickerBoard = memo(function HomePinnedStickerBoard() {
+  const theme = useTheme();
+  const { loaded, pinBoardToHome, canvasItems, canvasBackdrop } = useDecor();
+  if (!loaded || !pinBoardToHome || canvasItems.length === 0) return null;
+
+  return (
+    <Card style={styles.pinnedBoardCard}>
+      <View style={styles.pinnedBoardHead}>
+        <View style={styles.pinnedBoardTitleRow}>
+          <Ionicons name="sparkles" size={14} color={theme.purple} />
+          <Text style={[styles.pinnedBoardTitle, { color: theme.text }]}>
+            Bảng Sticker đã ghim
+          </Text>
+        </View>
+        <Pressable
+          onPress={() => router.push('/creative' as never)}
+          hitSlop={6}
+          accessibilityRole="button"
+          accessibilityLabel="Mở Góc Sticker sáng tạo">
+          <Text style={[styles.livePeriodLink, { color: theme.accentText }]}>Chỉnh sửa →</Text>
+        </Pressable>
+      </View>
+      <Pressable
+        onPress={() => router.push('/creative' as never)}
+        accessibilityRole="button"
+        accessibilityLabel="Xem bảng sticker cá nhân"
+        style={({ pressed }) => [styles.pinnedBoardCanvasWrap, pressed && styles.pressed]}>
+        <StickerCanvas
+          backdrop={canvasBackdrop}
+          items={canvasItems}
+          height={148}
+          interactive={false}
+        />
+      </Pressable>
+    </Card>
+  );
+});
 
 export default function DashboardScreen() {
   const auth = useAuth();
@@ -104,13 +313,19 @@ export default function DashboardScreen() {
     categoryStats,
     weeklyActivity,
     upcomingBirthdays,
+    attendance,
     announcements,
     unreadAnnouncementsCount,
+    fundTransactions,
+    fundPaid,
+    fundSummary,
     polls,
     tasks,
     doneTaskIds,
+    dutyRoster,
     todayDutyGroup,
     kudos,
+    resources,
     schedule,
     seating,
     voterKey,
@@ -128,10 +343,8 @@ export default function DashboardScreen() {
 
   const theme = useTheme();
   const { showToast } = useToast();
-  const decor = useDecor();
   const { count: savedCount, isSaved } = useSaved();
   const { width } = useWindowDimensions();
-  const activeMascot = MASCOTS[decor.mascotId] ?? MASCOTS.foxy;
 
   const [homeTab, setHomeTab] = useState<HomeViewTab>('feed');
   const [feedFilter, setFeedFilter] = useState<SocialFeedFilter>('all');
@@ -143,9 +356,86 @@ export default function DashboardScreen() {
     Platform.OS === 'web' && width >= DESKTOP_RIGHT_RAIL_BREAKPOINT;
   const isCompactTabs = width < 480;
 
-  const health = useMemo(() => computeClassHealth(store), [store]);
+  const health = useMemo(
+    () =>
+      computeClassHealth({
+        classInfo,
+        students,
+        entries,
+        ranking,
+        totals,
+        classStreak,
+        groupStats,
+        upcomingBirthdays,
+        attendance,
+        announcements,
+        fundTransactions,
+        fundPaid,
+        fundSummary,
+        schedule,
+        dutyRoster,
+        todayDutyGroup,
+        polls,
+        tasks,
+        doneTaskIds,
+        kudos,
+        resources,
+        voterKey,
+        statsOfStudent,
+        attendanceStatsOfStudent,
+        seatOfStudent,
+        kudosOfStudent,
+        getStudyParticipationReport,
+      }),
+    [
+      classInfo,
+      students,
+      entries,
+      ranking,
+      totals,
+      classStreak,
+      groupStats,
+      upcomingBirthdays,
+      attendance,
+      announcements,
+      fundTransactions,
+      fundPaid,
+      fundSummary,
+      schedule,
+      dutyRoster,
+      todayDutyGroup,
+      polls,
+      tasks,
+      doneTaskIds,
+      kudos,
+      resources,
+      voterKey,
+      statsOfStudent,
+      attendanceStatsOfStudent,
+      seatOfStudent,
+      kudosOfStudent,
+      getStudyParticipationReport,
+    ],
+  );
   const livePeriod = useMemo(() => getLivePeriodStatus(schedule), [schedule]);
   const studyReport = getStudyParticipationReport();
+
+  const todayLessonsCount = useMemo(() => {
+    const weekday = currentSchoolWeekday();
+    return schedule.filter((s) => s.day === weekday).length;
+  }, [schedule]);
+
+  const nextUpcomingTask = useMemo(() => {
+    const incomplete = tasks.filter((t) => !doneTaskIds[t.id]);
+    if (incomplete.length === 0) return null;
+    return [...incomplete].sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999'))[0];
+  }, [tasks, doneTaskIds]);
+
+  const isClassBlankSlate =
+    announcements.length === 0 &&
+    entries.length === 0 &&
+    polls.length === 0 &&
+    kudos.length === 0;
 
   const displayName =
     auth.profile?.displayName?.trim() ||
@@ -173,6 +463,7 @@ export default function DashboardScreen() {
     return map;
   }, [classRosterPublic, students]);
 
+  const savedFilterLookup = feedFilter === 'saved' ? isSaved : undefined;
   const feedItems = useMemo(
     () =>
       buildUnifiedSocialFeed({
@@ -181,9 +472,9 @@ export default function DashboardScreen() {
         kudos,
         entries,
         filter: feedFilter,
-        isSaved,
+        isSaved: savedFilterLookup,
       }),
-    [announcements, polls, kudos, entries, feedFilter, isSaved],
+    [announcements, polls, kudos, entries, feedFilter, savedFilterLookup],
   );
 
   const visibleFeedItems = useMemo(
@@ -266,6 +557,11 @@ export default function DashboardScreen() {
           ranking={ranking}
           canViewAll={canViewAll}
           currentStudentId={currentStudent?.id ?? null}
+          isSubjectTeacher={isSubjectTeacher}
+          livePeriod={livePeriod}
+          todayDutyGroup={todayDutyGroup}
+          myPoints={myStats?.points ?? null}
+          mySpeeches={myStats?.studySpeeches ?? null}
           onOpenAnalyticsTab={handleOpenAnalyticsTab}
         />
       ) : undefined,
@@ -275,15 +571,16 @@ export default function DashboardScreen() {
       ranking,
       canViewAll,
       currentStudent?.id,
+      isSubjectTeacher,
+      livePeriod,
+      todayDutyGroup,
+      myStats?.points,
+      myStats?.studySpeeches,
       handleOpenAnalyticsTab,
     ],
   );
 
   const primaryCreateRoute = canPostAnnouncements ? '/announcements' : '/entry-form';
-
-  const quickTimetableHint = livePeriod.slot
-    ? `Tiết ${livePeriod.slot.period} · ${livePeriod.slot.subject}`
-    : 'TKB lớp · Lịch thi sắp tới';
 
   const renderHomeTabs = () => {
     const tabButtons = HOME_TABS.map((tab) => {
@@ -354,17 +651,19 @@ export default function DashboardScreen() {
   return (
     <Screen onRefresh={handleRefresh} rightRail={desktopRightRail}>
       {/* 1. Crisp Social Header Bar (with built-in search trigger) */}
-      <SocialTopBar
+      <HomeTopBarWithDecor
         className={classInfo.name}
         displayName={displayName}
         avatarUrl={auth.profile?.avatarUrl ?? null}
-        avatarFrame={decor.avatarFrame}
         unreadCount={unreadAnnouncementsCount + (isTeacher ? auth.pendingMembersCount : 0)}
         savedCount={savedCount}
       />
 
+      {/* 1B. Personal Studio Mood & Pinned Hero Stickers */}
+      <HomePersonalDecorBar />
+
       {/* 2. Vibrant Facebook / Instagram Visual Story Cards */}
-      <SocialStoriesRail
+      <HomeStoriesRailWithDecor
         livePeriod={livePeriod}
         announcements={announcements}
         tasks={tasks}
@@ -373,9 +672,6 @@ export default function DashboardScreen() {
         attendanceBadge={attendanceBadge}
         health={health}
         seatBadge={seatBadge}
-        coins={decor.coins}
-        claimableMissionCount={decor.claimableMissionCount}
-        canClaimLoginReward={decor.canClaimLoginReward}
         savedCount={savedCount}
       />
 
@@ -387,6 +683,7 @@ export default function DashboardScreen() {
         canPostAnnouncements={canPostAnnouncements}
         canSubmit={canSubmit}
         canRecordBonus={canRecordBonus}
+        isSubjectTeacher={isSubjectTeacher}
       />
 
       {/* 4. 4-Tab Social View Switcher (Bảng tin · Thời khóa biểu · Thống kê · Tiện ích) */}
@@ -395,31 +692,107 @@ export default function DashboardScreen() {
       {/* 5A. Tab 1 — Instant Above-the-Fold Pure Social Feed (`Bảng tin`) */}
       {homeTab === 'feed' ? (
         <View style={styles.feedStack}>
-          {/* Mobile / Tablet 40px Quick Timetable & Exam Pill Strip (Desktop uses Right Sticky Rail) */}
-          {!hasDesktopRightRail ? (
-            <Pressable
-              onPress={() => setHomeTab('timetable')}
-              accessibilityRole="button"
-              accessibilityLabel="Mở tab Thời khóa biểu và Lịch thi sắp tới"
-              style={({ pressed }) => [
-                styles.quickTkbStrip,
-                Shadow.card,
-                { backgroundColor: theme.card, borderColor: theme.border },
-                pressed && styles.pressed,
-              ]}>
-              <View style={[styles.quickTkbIcon, { backgroundColor: theme.accentSoft }]}>
-                <Ionicons name="calendar-outline" size={14} color={theme.accent} />
-              </View>
-              <Text style={[styles.quickTkbText, { color: theme.text }]} numberOfLines={1}>
-                {quickTimetableHint}
-              </Text>
-              <View style={[styles.quickTkbPill, { backgroundColor: theme.accentSoft }]}>
-                <Text style={[styles.quickTkbPillText, { color: theme.accentText }]}>
-                  Xem TKB →
+          {/* Smart Morning Agenda Card — "Hôm nay của 10T4" */}
+          <Card style={styles.agendaCard}>
+            <View style={styles.agendaHeader}>
+              <View style={styles.agendaTitleRow}>
+                <View style={[styles.agendaDot, { backgroundColor: livePeriod.state === 'live' ? theme.success : theme.accent }]} />
+                <Text style={[styles.agendaTitle, { color: theme.text }]}>
+                  {`Hôm nay của ${classInfo.name.trim() || '10T4'}`}
                 </Text>
               </View>
-            </Pressable>
-          ) : null}
+              <Pressable
+                onPress={() => setHomeTab('timetable')}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="Mở tab Thời khóa biểu">
+                <Text style={[styles.livePeriodLink, { color: theme.accentText }]}>Xem TKB →</Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.agendaGrid}>
+              <Pressable
+                onPress={() => router.push('/schedule' as never)}
+                accessibilityRole="button"
+                accessibilityLabel={`Lịch học hôm nay: ${livePeriod.title}`}
+                style={({ pressed }) => [
+                  styles.agendaItem,
+                  { backgroundColor: theme.backgroundElement },
+                  pressed && styles.pressed,
+                ]}>
+                <View style={[styles.agendaItemIcon, { backgroundColor: theme.accentSoft }]}>
+                  <Ionicons name="book-outline" size={14} color={theme.accent} />
+                </View>
+                <View style={styles.flex}>
+                  <Text style={[styles.agendaItemLabel, { color: theme.textMuted }]} numberOfLines={1}>
+                    {todayLessonsCount > 0 ? `${livePeriod.badge} · ${todayLessonsCount} tiết` : livePeriod.badge}
+                  </Text>
+                  <Text style={[styles.agendaItemValue, { color: theme.text }]} numberOfLines={1}>
+                    {livePeriod.title}
+                  </Text>
+                </View>
+              </Pressable>
+
+              <Pressable
+                onPress={() => router.push('/attendance' as never)}
+                accessibilityRole="button"
+                accessibilityLabel={`Trực nhật hôm nay: ${todayDutyGroup}`}
+                style={({ pressed }) => [
+                  styles.agendaItem,
+                  { backgroundColor: theme.backgroundElement },
+                  pressed && styles.pressed,
+                ]}>
+                <View style={[styles.agendaItemIcon, { backgroundColor: theme.warningSoft }]}>
+                  <Ionicons name="sparkles-outline" size={14} color={theme.warning} />
+                </View>
+                <View style={styles.flex}>
+                  <Text style={[styles.agendaItemLabel, { color: theme.textMuted }]} numberOfLines={1}>
+                    Trực nhật hôm nay
+                  </Text>
+                  <Text style={[styles.agendaItemValue, { color: theme.text }]} numberOfLines={1}>
+                    {todayDutyGroup}
+                  </Text>
+                </View>
+              </Pressable>
+
+              <Pressable
+                onPress={() => router.push('/tasks' as never)}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  nextUpcomingTask
+                    ? `Deadline gần nhất: ${nextUpcomingTask.title}`
+                    : 'Mở bảng Nhiệm vụ và Deadline'
+                }
+                style={({ pressed }) => [
+                  styles.agendaItem,
+                  { backgroundColor: theme.backgroundElement },
+                  pressed && styles.pressed,
+                ]}>
+                <View
+                  style={[
+                    styles.agendaItemIcon,
+                    { backgroundColor: nextUpcomingTask ? theme.dangerSoft : theme.successSoft },
+                  ]}>
+                  <Ionicons
+                    name={nextUpcomingTask ? 'alarm-outline' : 'checkmark-circle-outline'}
+                    size={14}
+                    color={nextUpcomingTask ? theme.danger : theme.success}
+                  />
+                </View>
+                <View style={styles.flex}>
+                  <Text style={[styles.agendaItemLabel, { color: theme.textMuted }]} numberOfLines={1}>
+                    {nextUpcomingTask ? `Deadline · ${relativeDay(nextUpcomingTask.dueDate)}` : 'Nhiệm vụ'}
+                  </Text>
+                  <Text style={[styles.agendaItemValue, { color: theme.text }]} numberOfLines={1}>
+                    {nextUpcomingTask ? nextUpcomingTask.title : 'Chưa có hạn gấp'}
+                  </Text>
+                </View>
+              </Pressable>
+            </View>
+          </Card>
+
+          {/* Pinned Creative Sticker Canvas on Home when enabled */}
+          <HomePinnedStickerBoard />
 
           {/* Priority Alert Strips */}
           {isTeacher && auth.pendingMembersCount > 0 ? (
@@ -471,36 +844,7 @@ export default function DashboardScreen() {
           ) : null}
 
           {/* First-Time Mascot Guided Tour Card */}
-          {decor.loaded && !decor.tourCompleted && !decor.tourDismissed ? (
-            <Card style={styles.tourCard}>
-              <View style={styles.tourRow}>
-                <MascotAvatar mascotId={decor.mascotId} size={46} mood="waving" />
-                <View style={styles.flex}>
-                  <Text style={[styles.tourEyebrow, { color: theme.accentText }]}>
-                    {`${activeMascot.name.toUpperCase()} · HƯỚNG DẪN NHANH`}
-                  </Text>
-                  <Text style={[styles.tourTitle, { color: theme.text }]}>
-                    Khám phá ứng dụng 10T4 trong 30 giây
-                  </Text>
-                </View>
-              </View>
-              <View style={styles.tourBtns}>
-                <Button
-                  label="Bắt đầu Tour 7 bước"
-                  size="sm"
-                  icon="compass-outline"
-                  style={styles.flex}
-                  onPress={() => decor.startTour()}
-                />
-                <Button
-                  label="Để sau"
-                  size="sm"
-                  variant="ghost"
-                  onPress={decor.dismissTourPrompt}
-                />
-              </View>
-            </Card>
-          ) : null}
+          <HomeTourCard />
 
           {/* Enhanced Horizontal Feed Filter Strip */}
           <ScrollView
@@ -603,72 +947,188 @@ export default function DashboardScreen() {
 
           {/* Unified Chronological Social Stream */}
           {visibleFeedItems.length === 0 ? (
-            <Card style={styles.emptyCard}>
-              <View style={[styles.emptyIcon, { backgroundColor: theme.backgroundElement }]}>
-                <Ionicons
-                  name={
-                    feedFilter === 'saved'
-                      ? 'bookmark-outline'
-                      : feedFilter === 'pinned'
-                        ? 'pin-outline'
-                        : 'chatbubbles-outline'
-                  }
-                  size={26}
-                  color={theme.textMuted}
-                />
-              </View>
-              <Text style={[styles.emptyTitle, { color: theme.text }]}>
-                {feedFilter === 'saved'
-                  ? 'Chưa có bài viết bảng tin nào được lưu'
-                  : feedFilter === 'pinned'
-                    ? 'Chưa có thông báo nào được ghim'
+            feedFilter === 'all' && isClassBlankSlate ? (
+              <Card style={styles.starterCard}>
+                <View style={styles.starterHeader}>
+                  <View style={[styles.starterIconBox, { backgroundColor: theme.accentSoft }]}>
+                    <Ionicons name="rocket-outline" size={22} color={theme.accent} />
+                  </View>
+                  <View style={styles.flex}>
+                    <Text style={[styles.starterEyebrow, { color: theme.accentText }]}>
+                      {`KHỞI ĐỘNG KHÔNG GIAN LỚP ${classInfo.name.toUpperCase()}`}
+                    </Text>
+                    <Text style={[styles.starterTitle, { color: theme.text }]}>
+                      Chào mừng đến bảng tin mới tinh của lớp!
+                    </Text>
+                  </View>
+                </View>
+                <Text style={[styles.starterSub, { color: theme.textSecondary }]}>
+                  {canPostAnnouncements
+                    ? 'Chỉ cần 1 chạm để bắt đầu nhịp hoạt động cho cả lớp — thẻ này sẽ tự ẩn khi có bài viết đầu tiên:'
+                    : 'Cùng bạn bè làm sôi động không gian lớp học ngay hôm nay:'}
+                </Text>
+
+                <View style={styles.starterList}>
+                  {(canPostAnnouncements
+                    ? [
+                        {
+                          key: 'ann',
+                          step: '1',
+                          title: 'Đăng thông báo chào mừng đầu tuần',
+                          sub: 'Ghim dặn dò, lịch kiểm tra hoặc ảnh lên bảng tin',
+                          icon: 'megaphone-outline' as const,
+                          color: 'accent' as const,
+                          soft: 'accentSoft' as const,
+                          route: '/announcements',
+                        },
+                        {
+                          key: 'att',
+                          step: '2',
+                          title: 'Điểm danh & kiểm tra lịch trực nhật',
+                          sub: 'Bấm 1 chạm để chấm chuyên cần cho cả lớp',
+                          icon: 'checkbox-outline' as const,
+                          color: 'success' as const,
+                          soft: 'successSoft' as const,
+                          route: '/attendance',
+                        },
+                        {
+                          key: 'poll',
+                          step: '3',
+                          title: 'Mở cuộc bình chọn đầu tiên',
+                          sub: 'Khảo sát ý kiến lớp nhanh, ẩn danh & minh bạch',
+                          icon: 'bar-chart-outline' as const,
+                          color: 'purple' as const,
+                          soft: 'purpleSoft' as const,
+                          route: '/polls',
+                        },
+                      ]
+                    : [
+                        {
+                          key: 'kudos',
+                          step: '1',
+                          title: 'Gửi thiệp Kudos đầu tiên cho bạn cùng lớp',
+                          sub: 'Lan tỏa lời cảm ơn và năng lượng tích cực',
+                          icon: 'heart-outline' as const,
+                          color: 'danger' as const,
+                          soft: 'dangerSoft' as const,
+                          route: '/kudos',
+                        },
+                        {
+                          key: 'gallery',
+                          step: '2',
+                          title: 'Tải ảnh kỷ niệm hoặc tài liệu lên Drive lớp',
+                          sub: 'Lưu trữ chung trong thư mục K8T4_app',
+                          icon: 'images-outline' as const,
+                          color: 'purple' as const,
+                          soft: 'purpleSoft' as const,
+                          route: '/gallery',
+                        },
+                        {
+                          key: 'studio',
+                          step: '3',
+                          title: 'Trang trí trạng thái & khung Avatar của riêng bạn',
+                          sub: 'Chọn màu chủ đề, tâm trạng và sticker yêu thích',
+                          icon: 'color-wand-outline' as const,
+                          color: 'accent' as const,
+                          soft: 'accentSoft' as const,
+                          route: '/studio',
+                        },
+                      ]
+                  ).map((step) => (
+                    <Pressable
+                      key={step.key}
+                      onPress={() => router.push(step.route as never)}
+                      accessibilityRole="button"
+                      accessibilityLabel={step.title}
+                      style={({ pressed }) => [
+                        styles.starterStep,
+                        { backgroundColor: theme.backgroundElement },
+                        pressed && styles.pressed,
+                      ]}>
+                      <View style={[styles.starterStepBadge, { backgroundColor: theme[step.soft] }]}>
+                        <Ionicons name={step.icon} size={16} color={theme[step.color]} />
+                      </View>
+                      <View style={styles.flex}>
+                        <Text style={[styles.starterStepTitle, { color: theme.text }]}>
+                          {step.title}
+                        </Text>
+                        <Text style={[styles.starterStepSub, { color: theme.textMuted }]}>
+                          {step.sub}
+                        </Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={16} color={theme.textMuted} />
+                    </Pressable>
+                  ))}
+                </View>
+              </Card>
+            ) : (
+              <Card style={styles.emptyCard}>
+                <View style={[styles.emptyIcon, { backgroundColor: theme.backgroundElement }]}>
+                  <Ionicons
+                    name={
+                      feedFilter === 'saved'
+                        ? 'bookmark-outline'
+                        : feedFilter === 'pinned'
+                          ? 'pin-outline'
+                          : 'chatbubbles-outline'
+                    }
+                    size={26}
+                    color={theme.textMuted}
+                  />
+                </View>
+                <Text style={[styles.emptyTitle, { color: theme.text }]}>
+                  {feedFilter === 'saved'
+                    ? 'Chưa có bài viết bảng tin nào được lưu'
+                    : feedFilter === 'pinned'
+                      ? 'Chưa có thông báo nào được ghim'
+                      : feedFilter === 'all'
+                        ? `Bảng tin lớp ${classInfo.name} đang yên tĩnh`
+                        : 'Chưa có bài viết thuộc mục này'}
+                </Text>
+                <Text style={[styles.emptySub, { color: theme.textSecondary }]}>
+                  {feedFilter === 'saved'
+                    ? 'Nhấn nút Lưu ở cuối mỗi bài viết để lưu nhanh vào Kho Lưu Trữ cá nhân.'
                     : feedFilter === 'all'
-                      ? `Bảng tin lớp ${classInfo.name} đang yên tĩnh`
-                      : 'Chưa có bài viết thuộc mục này'}
-              </Text>
-              <Text style={[styles.emptySub, { color: theme.textSecondary }]}>
-                {feedFilter === 'saved'
-                  ? 'Nhấn nút Lưu ở cuối mỗi bài viết để lưu nhanh vào Kho Lưu Trữ cá nhân.'
-                  : feedFilter === 'all'
-                    ? 'Hãy mở màn bằng một thông báo mới, lời khen Kudos hoặc ghi nhận điểm thi đua.'
-                    : 'Thử chuyển về Tất cả hoặc đăng nội dung mới cho cả lớp nhé.'}
-              </Text>
-              <View style={styles.emptyBtns}>
-                {feedFilter === 'saved' ? (
-                  <Button
-                    label="Mở toàn bộ Kho Lưu Trữ →"
-                    size="sm"
-                    icon="bookmark-outline"
-                    onPress={() => router.push('/saved' as never)}
-                  />
-                ) : null}
-                {feedFilter !== 'all' ? (
-                  <Button
-                    label="Xem tất cả"
-                    size="sm"
-                    variant="soft"
-                    onPress={() => handleSelectFilter('all')}
-                  />
-                ) : null}
-                {feedFilter !== 'saved' ? (
-                  <>
+                      ? 'Hãy mở màn bằng một thông báo mới, lời khen Kudos hoặc ghi nhận điểm thi đua.'
+                      : 'Thử chuyển về Tất cả hoặc đăng nội dung mới cho cả lớp nhé.'}
+                </Text>
+                <View style={styles.emptyBtns}>
+                  {feedFilter === 'saved' ? (
                     <Button
-                      label={canPostAnnouncements ? 'Đăng thông báo' : 'Ghi điểm ngay'}
+                      label="Mở toàn bộ Kho Lưu Trữ →"
                       size="sm"
-                      icon={canPostAnnouncements ? 'megaphone-outline' : 'add-circle-outline'}
-                      onPress={() => router.push(primaryCreateRoute as never)}
+                      icon="bookmark-outline"
+                      onPress={() => router.push('/saved' as never)}
                     />
+                  ) : null}
+                  {feedFilter !== 'all' ? (
                     <Button
-                      label="Gửi Kudos"
+                      label="Xem tất cả"
                       size="sm"
                       variant="soft"
-                      icon="heart-outline"
-                      onPress={() => router.push('/kudos' as never)}
+                      onPress={() => handleSelectFilter('all')}
                     />
-                  </>
-                ) : null}
-              </View>
-            </Card>
+                  ) : null}
+                  {feedFilter !== 'saved' ? (
+                    <>
+                      <Button
+                        label={canPostAnnouncements ? 'Đăng thông báo' : 'Ghi nhận hoạt động'}
+                        size="sm"
+                        icon={canPostAnnouncements ? 'megaphone-outline' : 'add-circle-outline'}
+                        onPress={() => router.push(primaryCreateRoute as never)}
+                      />
+                      <Button
+                        label="Gửi Kudos"
+                        size="sm"
+                        variant="soft"
+                        icon="heart-outline"
+                        onPress={() => router.push('/kudos' as never)}
+                      />
+                    </>
+                  ) : null}
+                </View>
+              </Card>
+            )
           ) : (
             <>
               {visibleFeedItems.map((item) => (
@@ -679,6 +1139,7 @@ export default function DashboardScreen() {
                   voterKey={voterKey}
                   canViewAll={canViewAll}
                   currentStudentId={currentStudent?.id ?? null}
+                  bookmarked={isSaved(item.kind, item.data.id)}
                   getStudent={getStudent}
                   studentNameById={studentNameById}
                   onLikeAnnouncement={handleLikeAnnouncement}
@@ -1133,5 +1594,180 @@ const styles = StyleSheet.create({
   },
   pressed: {
     opacity: 0.8,
+  },
+  decorStripRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 1,
+  },
+  moodPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: Radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    maxWidth: 260,
+  },
+  moodEmoji: {
+    fontSize: 13.5,
+  },
+  moodText: {
+    fontSize: 12,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  heroStickerPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: Radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  heroStickerLabel: {
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  agendaCard: {
+    padding: 13,
+    gap: 10,
+  },
+  agendaHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  agendaTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  agendaDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  agendaTitle: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+  },
+  agendaGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  agendaItem: {
+    flex: 1,
+    minWidth: 155,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    borderRadius: Radius.md,
+  },
+  agendaItemIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  agendaItemLabel: {
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  agendaItemValue: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    marginTop: 1,
+  },
+  pinnedBoardCard: {
+    padding: 13,
+    gap: 9,
+  },
+  pinnedBoardHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  pinnedBoardTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  pinnedBoardTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  pinnedBoardCanvasWrap: {
+    borderRadius: Radius.md,
+    overflow: 'hidden',
+  },
+  starterCard: {
+    padding: 16,
+    gap: 11,
+  },
+  starterHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+  },
+  starterIconBox: {
+    width: 44,
+    height: 44,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  starterEyebrow: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  starterTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+    marginTop: 2,
+  },
+  starterSub: {
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  starterList: {
+    gap: 8,
+  },
+  starterStep: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 11,
+    borderRadius: Radius.md,
+  },
+  starterStepBadge: {
+    width: 34,
+    height: 34,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  starterStepTitle: {
+    fontSize: 13.5,
+    fontWeight: '800',
+  },
+  starterStepSub: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    marginTop: 1,
   },
 });

@@ -23,6 +23,7 @@ import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { ConfirmActionButton } from '@/components/ui/confirm-action-button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { FadeIn } from '@/components/ui/fade-in';
 import { Screen } from '@/components/ui/screen';
@@ -88,6 +89,7 @@ export default function SeatingScreen() {
     setSeatingSize,
     autoArrangeSeats,
     clearSeating,
+    pullNow,
   } = useClassStore();
   const theme = useTheme();
   const { showToast } = useToast();
@@ -259,7 +261,7 @@ export default function SeatingScreen() {
   const canWarnQuickStudent = quickStudent ? canRecordViolationForStudent(quickStudent) : false;
 
   return (
-    <Screen withTabBar={false}>
+    <Screen withTabBar={false} onRefresh={pullNow}>
       <PageHeader
         title={'Sơ đồ chỗ ngồi'}
         subtitle={
@@ -392,12 +394,12 @@ export default function SeatingScreen() {
                   showToast('Đã ghép đôi bạn học giỏi hỗ trợ nhau! 🌟');
                 }}
               />
-              <Button
+              <ConfirmActionButton
                 label={'Xoá sơ đồ'}
-                size={'sm'}
-                variant={'danger'}
-                icon={'trash-outline'}
-                onPress={() => {
+                confirmLabel={'Xoá trắng?'}
+                size={'md'}
+                accessibilityLabel={'Xoá trắng sơ đồ chỗ ngồi'}
+                onConfirm={() => {
                   clearSeating();
                   setSelectedSeat(null);
                   showToast('Đã xoá trắng sơ đồ ghế', 'warning');
@@ -652,11 +654,21 @@ export default function SeatingScreen() {
 
       {/* Classroom Desk Grid */}
       {students.length === 0 ? (
-        <EmptyState
-          icon={'grid-outline'}
-          title={'Chưa có học sinh trong lớp'}
-          message={'Hãy thêm danh sách học sinh trước để xếp sơ đồ chỗ ngồi.'}
-        />
+        <View style={{ alignItems: 'center', gap: Spacing.two }}>
+          <EmptyState
+            icon={'grid-outline'}
+            title={'Chưa có học sinh trong lớp'}
+            message={'Hãy thêm danh sách học sinh trước để xếp sơ đồ chỗ ngồi.'}
+          />
+          {canEditClass ? (
+            <Button
+              label={'Thêm học sinh ngay'}
+              size={'sm'}
+              icon={'person-add-outline'}
+              onPress={() => router.push('/student-form' as never)}
+            />
+          ) : null}
+        </View>
       ) : (
         <FadeIn index={3}>
           <View style={styles.gridWrap}>

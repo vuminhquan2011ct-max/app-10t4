@@ -35,7 +35,25 @@ export const CategoryBars = memo(function CategoryBars({
   const active = stats.filter((s) => s.count > 0);
   const maxPts = Math.max(1, ...active.map((s) => s.points));
 
-  if (active.length === 0) return null;
+  if (active.length === 0) {
+    return (
+      <Card style={styles.card}>
+        <Text style={[styles.title, { color: theme.text }]}>{title}</Text>
+        <View style={[styles.emptyBox, { backgroundColor: theme.backgroundElement }]}>
+          <View style={[styles.emptyIcon, { backgroundColor: theme.accentSoft }]}>
+            <Ionicons name="bar-chart-outline" size={20} color={theme.accent} />
+          </View>
+          <Text style={[styles.emptyTitle, { color: theme.text }]}>
+            Chưa có thống kê theo lĩnh vực
+          </Text>
+          <Text style={[styles.emptySub, { color: theme.textMuted }]}>
+            Khi lớp có thành tích, phát biểu hoặc hoạt động được duyệt, biểu đồ phân bổ sẽ hiện tại
+            đây.
+          </Text>
+        </View>
+      </Card>
+    );
+  }
 
   return (
     <Card style={styles.card}>
@@ -89,4 +107,22 @@ const styles = StyleSheet.create({
   value: { fontSize: 11, fontWeight: '600' },
   track: { height: 7, borderRadius: 4, overflow: 'hidden' },
   fill: { height: 7, borderRadius: 4 },
+  emptyBox: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: Spacing.four,
+    paddingHorizontal: Spacing.three,
+    borderRadius: Radius.md,
+  },
+  emptyIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: Radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 2,
+  },
+  emptyTitle: { fontSize: 13.5, fontWeight: '800', textAlign: 'center' },
+  emptySub: { fontSize: 12, lineHeight: 17, textAlign: 'center', maxWidth: 280 },
 });

@@ -11,6 +11,7 @@ import { Pressable, StyleSheet, Text, useColorScheme, View } from 'react-native'
 
 import { Colors, Radius, Shadow, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
+import { reportNonFatal } from '@/lib/logger';
 
 type SectionFallbackProps = {
   title?: string;
@@ -105,8 +106,13 @@ export class SectionErrorBoundary extends Component<
     return { hasError: true };
   }
 
-  componentDidCatch(_error: Error, _info: ErrorInfo) {
+  componentDidCatch(error: Error, info: ErrorInfo) {
     // Error captured by boundary fallback UI without crashing parent routes.
+    reportNonFatal(
+      'ui-boundary',
+      error,
+      this.props.title ?? info.componentStack?.trim().slice(0, 120) ?? 'section',
+    );
   }
 
   private handleReset = () => {

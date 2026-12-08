@@ -211,6 +211,7 @@ type SocialFeedPostProps = {
   voterKey: string;
   canViewAll: boolean;
   currentStudentId: string | null;
+  bookmarked?: boolean;
   getStudent: (id: string) => Student | undefined;
   studentNameById: Record<string, string>;
   onLikeAnnouncement: (id: string) => void;
@@ -284,6 +285,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
   voterKey,
   canViewAll,
   currentStudentId,
+  bookmarked,
   getStudent,
   studentNameById,
   onLikeAnnouncement,
@@ -318,7 +320,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
     const ackList = ann.acknowledgedBy ?? [];
     const isAcked = Boolean(voterKey && ackList.includes(voterKey));
     const replyCount = ann.replies?.length ?? 0;
-    const saved = isSaved('announcement', ann.id);
+    const saved = bookmarked ?? isSaved('announcement', ann.id);
 
     const allAttachments = ann.attachments ?? [];
     const photoAttachments = allAttachments.filter((a) => a.kind === 'photo');
@@ -630,7 +632,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
     const recipientName = recipient?.name ?? studentNameById[k.toStudentId] ?? 'Bạn cùng lớp';
     const senderName = k.anonymous ? 'Bạn ẩn danh' : k.fromName || 'Thành viên 10T4';
     const canOpenRecipient = Boolean(canViewAll || k.toStudentId === currentStudentId);
-    const saved = isSaved('kudos', k.id);
+    const saved = bookmarked ?? isSaved('kudos', k.id);
 
     const handleToggleSaveKudos = () => {
       const nextSaved = toggleSaved({
@@ -801,7 +803,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
     const votes = poll.votes ?? {};
     const totalVotes = Object.keys(votes).length;
     const myVote = voterKey ? votes[voterKey] : undefined;
-    const saved = isSaved('poll', poll.id);
+    const saved = bookmarked ?? isSaved('poll', poll.id);
 
     const handleToggleSavePoll = () => {
       const nextSaved = toggleSaved({
@@ -986,7 +988,7 @@ export const SocialFeedPost = memo(function SocialFeedPost({
   const kindMeta = ENTRY_KINDS[entry.kind] ?? ENTRY_KINDS.achievement;
   const isNegative = entry.points < 0;
   const canOpenStudent = Boolean(canViewAll || entry.studentId === currentStudentId);
-  const saved = isSaved('entry', entry.id);
+  const saved = bookmarked ?? isSaved('entry', entry.id);
 
   const handleToggleSaveEntry = () => {
     const nextSaved = toggleSaved({

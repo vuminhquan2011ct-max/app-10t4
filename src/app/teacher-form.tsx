@@ -537,7 +537,7 @@ export default function TeacherFormScreen() {
                     placeholder={
                       isEditing
                         ? 'Để trống nếu giữ nguyên mật khẩu hiện tại...'
-                        : 'Nhập mật khẩu riêng (tối thiểu 4 ký tự)...'
+                        : `Nhập mật khẩu riêng (tối thiểu ${MIN_TEACHER_PASSWORD_LENGTH} ký tự)...`
                     }
                     placeholderTextColor={theme.textMuted}
                     secureTextEntry={!showPassword}
@@ -545,7 +545,11 @@ export default function TeacherFormScreen() {
                     autoCorrect={false}
                     style={[styles.rawInput, { color: theme.text }]}
                   />
-                  <Pressable onPress={() => setShowPassword((v) => !v)} hitSlop={10}>
+                  <Pressable
+                    onPress={() => setShowPassword((v) => !v)}
+                    hitSlop={10}
+                    accessibilityRole="button"
+                    accessibilityLabel={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}>
                     <Ionicons
                       name={showPassword ? 'eye-off-outline' : 'eye-outline'}
                       size={19}

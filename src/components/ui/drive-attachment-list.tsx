@@ -10,6 +10,7 @@ import {
   View,
   type ImageStyle,
   type StyleProp,
+  type ViewStyle,
 } from 'react-native';
 
 import { Radius, Spacing } from '@/constants/theme';
@@ -23,6 +24,7 @@ import {
   getFileVisualMeta,
   getLocalPreviewUri,
 } from '@/lib/drive';
+import { sanitizeHttpUrl } from '@/lib/url-safety';
 import type { DriveAttachment } from '@/types/models';
 
 export type DriveAttachmentItem = DriveAttachment & {
@@ -43,8 +45,9 @@ type DriveImageProps = {
 
 /**
  * Reusable cached Drive image (`expo-image`) with instant local preview cache,
- * fast `lh3.googleusercontent.com` CDN primary URL, and automatic fallback to
- * `drive.google.com/thumbnail` on error.
+ * fast `lh3.googleusercontent.com` CDN primary URL, automatic fallback to
+ * `drive.google.com/thumbnail` on error, and a clean tap-to-retry placeholder
+ * if every CDN source fails.
  */
 export const DriveImage = memo(function DriveImage({
   driveFileId,
@@ -54,6 +57,7 @@ export const DriveImage = memo(function DriveImage({
   contentFit = 'cover',
   style,
 }: DriveImageProps) {
+  const theme = useTheme();
   const cleanFileId =
     driveFileId?.trim() || (primaryUri ? extractDriveFileId(primaryUri) : null) || '';
   const cachedLocal = localUri || (cleanFileId ? getLocalPreviewUri(cleanFileId) : null);
@@ -73,12 +77,61 @@ export const DriveImage = memo(function DriveImage({
   }
 
   const sourceKey = `${cleanFileId}|${primaryUri ?? ''}|${localUri ?? ''}|${width}`;
-  const [attempt, setAttempt] = useState({ key: sourceKey, index: 0 });
-  const activeIdx = attempt.key === sourceKey ? attempt.index : 0;
-  const resolvedUri =
+  const [attempt, setAttempt] = useState({
+    key: sourceKey,
+    index: 0,
+    failed: false,
+    retry: 0,
+  });
+  const isCurrentKey = attempt.key === sourceKey;
+  const activeIdx = isCurrentKey ? attempt.index : 0;
+  const allFailed = isCurrentKey && attempt.failed;
+  const retryCount = isCurrentKey ? attempt.retry : 0;
+  const baseUri =
     candidates.length > 0 ? candidates[Math.min(activeIdx, candidates.length - 1)] : '';
+  const resolvedUri =
+    baseUri && retryCount > 0 && /^https?:\/\//i.test(baseUri)
+      ? `${baseUri}${baseUri.includes('?') ? '&' : '?'}r=${retryCount}`
+      : baseUri;
 
   if (!resolvedUri) return null;
+
+  if (allFailed) {
+    return (
+      <View
+        style={[
+          styles.imageFallbackBox,
+          { backgroundColor: theme.backgroundElement },
+          style as StyleProp<ViewStyle>,
+        ]}>
+        <Ionicons name="image-outline" size={24} color={theme.textMuted} />
+        <Text style={[styles.imageFallbackTitle, { color: theme.textSecondary }]} numberOfLines={1}>
+          Không tải được ảnh
+        </Text>
+        <Pressable
+          onPress={(e) => {
+            e.stopPropagation?.();
+            setAttempt((prev) => ({
+              key: sourceKey,
+              index: 0,
+              failed: false,
+              retry: (prev.key === sourceKey ? prev.retry : 0) + 1,
+            }));
+          }}
+          hitSlop={6}
+          accessibilityRole="button"
+          accessibilityLabel="Thử tải lại ảnh"
+          style={({ pressed }) => [
+            styles.imageRetryPill,
+            { backgroundColor: theme.card, borderColor: theme.border },
+            pressed && styles.pressed,
+          ]}>
+          <Ionicons name="refresh-outline" size={12.5} color={theme.accentText} />
+          <Text style={[styles.imageRetryText, { color: theme.accentText }]}>Thử lại</Text>
+        </Pressable>
+      </View>
+    );
+  }
 
   return (
     <Image
@@ -88,13 +141,14 @@ export const DriveImage = memo(function DriveImage({
       transition={120}
       onError={() => {
         setAttempt((prev) => {
-          const current = prev.key === sourceKey ? prev.index : 0;
+          const same = prev.key === sourceKey;
+          const current = same ? prev.index : 0;
+          const retry = same ? prev.retry : 0;
           const maxIdx = Math.max(0, candidates.length - 1);
-          return current < maxIdx
-            ? { key: sourceKey, index: current + 1 }
-            : prev.key === sourceKey
-              ? prev
-              : { key: sourceKey, index: maxIdx };
+          if (current < maxIdx) {
+            return { key: sourceKey, index: current + 1, failed: false, retry };
+          }
+          return { key: sourceKey, index: maxIdx, failed: true, retry };
         });
       }}
       style={style}
@@ -186,7 +240,8 @@ export function DriveAttachmentList({
                 <Pressable
                   disabled={Boolean(photo.pending) || isDeleting || !photo.url}
                   onPress={() => {
-                    if (photo.url) Linking.openURL(photo.url).catch(() => {});
+                    const safeUrl = sanitizeHttpUrl(photo.url);
+                    if (safeUrl) Linking.openURL(safeUrl).catch(() => {});
                   }}
                   style={StyleSheet.absoluteFill}>
                   <DriveImage
@@ -271,7 +326,8 @@ export function DriveAttachmentList({
             <Pressable
               disabled={Boolean(file.pending) || isDeleting || !file.url}
               onPress={() => {
-                if (file.url) Linking.openURL(file.url).catch(() => {});
+                const safeUrl = sanitizeHttpUrl(file.url);
+                if (safeUrl) Linking.openURL(safeUrl).catch(() => {});
               }}
               style={styles.fileTexts}>
               <Text style={[styles.fileName, { color: theme.text }]} numberOfLines={1}>
@@ -300,7 +356,8 @@ export function DriveAttachmentList({
                     disabled={isDeleting}
                     onPress={(e) => {
                       e.stopPropagation?.();
-                      Linking.openURL(file.url).catch(() => {});
+                      const safeUrl = sanitizeHttpUrl(file.url);
+                      if (safeUrl) Linking.openURL(safeUrl).catch(() => {});
                     }}
                     accessibilityRole="button"
                     accessibilityLabel={`Mở ${file.name}`}
@@ -491,5 +548,28 @@ const styles = StyleSheet.create({
     borderRadius: Radius.pill,
   },
   openPillText: { fontSize: 12, fontWeight: '800' },
+  imageFallbackBox: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    padding: Spacing.two,
+  },
+  imageFallbackTitle: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  imageRetryPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: Radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  imageRetryText: {
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
   pressed: { opacity: 0.8 },
 });

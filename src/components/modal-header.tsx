@@ -28,10 +28,22 @@ export function ModalHeader({
   const theme = useTheme();
   const insets = useSafeAreaInsets();
 
+  const handleClose = () => {
+    if (onClose) {
+      onClose();
+      return;
+    }
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/' as never);
+    }
+  };
+
   return (
     <View style={[styles.wrap, { paddingTop: insets.top + Spacing.two, borderColor: theme.border }]}>
       <Pressable
-        onPress={onClose ?? (() => router.back())}
+        onPress={handleClose}
         hitSlop={10}
         accessibilityRole="button"
         accessibilityLabel="Đóng"

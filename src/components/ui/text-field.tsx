@@ -68,7 +68,14 @@ export function TextField({
           <Pressable
             onPress={() => onChangeText?.('')}
             hitSlop={8}
-            accessibilityLabel={'Xoá nội dung tìm kiếm'}>
+            accessibilityRole="button"
+            accessibilityLabel={
+              icon === 'search'
+                ? 'Xoá nội dung tìm kiếm'
+                : label
+                  ? `Xoá ${label}`
+                  : 'Xoá nội dung'
+            }>
             <Ionicons name="close-circle" size={18} color={theme.textMuted} />
           </Pressable>
         ) : null}

@@ -27,6 +27,7 @@ import {
   formatFallbackUploaderName,
   getLocalPreviewUri,
   parseUploaderMetadata,
+  revokeAllLocalPreviewUris,
   revokeLocalPreviewUri,
   type DeleteDriveFileParams,
   type DeleteDriveFileResult,
@@ -744,8 +745,9 @@ export async function fetchDriveMediaItems(options?: {
       return { items: cached, source: 'cache' };
     }
 
-    // Fast 1-row + count check on background polls / focus wakes to skip 200-row download when unchanged.
-    if (conditional && lastCloudGalleryMarker !== null && cached.length > 0) {
+    // Fast 1-row + count check on background polls / focus wakes to skip 200-row download when unchanged
+    // (works even when the gallery is empty, e.g. `0::`).
+    if (conditional && lastCloudGalleryMarker !== null) {
       const remoteMarker = await fetchClassPhotosMarker({ probeAcquired: true });
       if (remoteMarker !== null && remoteMarker === lastCloudGalleryMarker) {
         return { items: cached, source: 'cloud' };
@@ -962,7 +964,7 @@ export async function saveUploadedFilesToGallery(
     return { items: localItems, savedToCloud: false };
   }
 
-  const buildExtendedRows = () =>
+  const buildExtendedRows = (clampVideoToDocument = false) =>
     files.map((file) => {
       const category: DriveMediaCategory =
         meta.category ??
@@ -977,7 +979,7 @@ export async function saveUploadedFilesToGallery(
         drive_file_id: file.id,
         image_url: thumb,
         file_name: file.name,
-        item_type: file.kind,
+        item_type: clampVideoToDocument && file.kind === 'video' ? 'document' : file.kind,
         drive_url: file.url,
         file_size: file.sizeBytes,
         mime_type: file.mimeType || '',
@@ -1047,10 +1049,19 @@ export async function saveUploadedFilesToGallery(
   } else {
     const res = await supabase
       .from('class_photos')
-      .insert(buildExtendedRows())
+      .insert(buildExtendedRows(false))
       .select(EXTENDED_SELECT_COLUMNS);
     insertedRows = (res.data as RawSupabaseRow[] | null) ?? null;
     insertError = res.error;
+
+    if (insertError && isCheckConstraintError(insertError.message, insertError.code)) {
+      const retry = await supabase
+        .from('class_photos')
+        .insert(buildExtendedRows(true))
+        .select(EXTENDED_SELECT_COLUMNS);
+      insertedRows = (retry.data as RawSupabaseRow[] | null) ?? null;
+      insertError = retry.error;
+    }
 
     if (!insertError) {
       void persistSchemaMode('extended');
@@ -1482,7 +1493,7 @@ export interface UseDriveGalleryResult {
   loading: boolean;
   refreshing: boolean;
   error: string;
-  refresh: (opts?: { silent?: boolean }) => Promise<void>;
+  refresh: (opts?: { silent?: boolean; conditional?: boolean }) => Promise<void>;
   prependOptimistic: (pendingItems: DriveMediaItem[]) => void;
   linkOptimisticDriveId: (tempId: string, driveFileId: string) => void;
   resolveOptimistic: (tempId: string, savedItem: DriveMediaItem) => void;
@@ -1527,6 +1538,8 @@ let sharedUnsubBroadcast: (() => void) | null = null;
 let sharedUnsubLeader: (() => void) | null = null;
 let sharedUnsubTabSync: (() => void) | null = null;
 let sharedRealtimeChannel: ReturnType<typeof supabase.channel> | null = null;
+let sharedRealtimeReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let sharedRealtimeReconnectAttempt = 0;
 let sharedPollTimer: ReturnType<typeof setTimeout> | null = null;
 let sharedHiddenDormancyTimer: ReturnType<typeof setTimeout> | null = null;
 let sharedCleanupForeground: (() => void) | null = null;
@@ -1582,7 +1595,37 @@ function clearSharedHiddenDormancy(): void {
   }
 }
 
+function clearSharedRealtimeReconnect(): void {
+  if (sharedRealtimeReconnectTimer) {
+    clearTimeout(sharedRealtimeReconnectTimer);
+    sharedRealtimeReconnectTimer = null;
+  }
+}
+
+function scheduleSharedRealtimeReconnect(): void {
+  if (
+    sharedRealtimeReconnectTimer ||
+    !isSupabaseConfigured ||
+    consumerPollRequests.size === 0 ||
+    !sharedIsLeader ||
+    !isGalleryForeground()
+  ) {
+    return;
+  }
+  const delayMs = computeJitteredBackoffMs(sharedRealtimeReconnectAttempt, {
+    baseMs: 2_000,
+    maxMs: 60_000,
+  });
+  sharedRealtimeReconnectAttempt = Math.min(sharedRealtimeReconnectAttempt + 1, 8);
+  sharedRealtimeReconnectTimer = setTimeout(() => {
+    sharedRealtimeReconnectTimer = null;
+    if (consumerPollRequests.size === 0 || !sharedIsLeader || !isGalleryForeground()) return;
+    attachSharedGalleryRealtimeIfLeader();
+  }, delayMs);
+}
+
 function detachSharedGalleryRealtime(): void {
+  clearSharedRealtimeReconnect();
   const ch = sharedRealtimeChannel;
   sharedRealtimeChannel = null;
   sharedRealtimeSubscribed = false;
@@ -1590,6 +1633,52 @@ function detachSharedGalleryRealtime(): void {
     supabase.removeChannel(ch).catch((err) => {
       reportNonFatal('drive-gallery', err, 'removeChannel');
     });
+  }
+}
+
+/**
+ * Reset all session-scoped Drive gallery caches, uploaded-ID ownership flags,
+ * persisted AsyncStorage caches, and Web `blob:` preview URLs on logout or
+ * account reset (prevents shared-device next-user IDOR self-bans & blob leaks).
+ */
+export async function resetDriveGallerySessionState(): Promise<void> {
+  galleryCacheWriter.cancel();
+  sessionUploadedDriveIds.clear();
+  recentlyDeletedDriveIds.clear();
+  recentlyDeletedRowIds.clear();
+  memoryItemsCache = null;
+  memoryMetaMap = null;
+  cachedSchemaMode = null;
+  lastCloudGalleryMarker = null;
+  inFlightGalleryFetch = null;
+  sharedErrorAttempt = 0;
+  sharedLastFetchAt = 0;
+  revokeAllLocalPreviewUris();
+
+  for (const listener of galleryListeners) {
+    try {
+      listener([]);
+    } catch {
+      // Never let one subscriber break others
+    }
+  }
+
+  setGallerySnapshot(() => ({
+    baseItems: [],
+    optimisticItems: [],
+    loading: false,
+    refreshing: false,
+    error: '',
+  }));
+
+  try {
+    await Promise.all([
+      AsyncStorage.removeItem(CACHE_KEY).catch(() => {}),
+      AsyncStorage.removeItem(META_MAP_KEY).catch(() => {}),
+      AsyncStorage.removeItem(SCHEMA_MODE_KEY).catch(() => {}),
+    ]);
+  } catch {
+    // Ignore storage cleanup errors
   }
 }
 
@@ -1740,10 +1829,17 @@ function attachSharedGalleryRealtimeIfLeader(): void {
       if (sharedRealtimeChannel !== ch) return;
       if (status === 'SUBSCRIBED') {
         sharedRealtimeSubscribed = true;
+        sharedRealtimeReconnectAttempt = 0;
+        clearSharedRealtimeReconnect();
         syncSharedPollTimer();
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
         sharedRealtimeSubscribed = false;
+        sharedRealtimeChannel = null;
+        supabase.removeChannel(ch).catch((err) => {
+          reportNonFatal('drive-gallery', err, 'removeChannel-reconnect');
+        });
         syncSharedPollTimer();
+        scheduleSharedRealtimeReconnect();
       }
     });
 
@@ -1859,6 +1955,7 @@ function startSharedGalleryRuntime(): void {
 
   const handleHidden = () => {
     clearSharedPollTimer();
+    clearSharedRealtimeReconnect();
     clearSharedHiddenDormancy();
     if (sharedRealtimeChannel) {
       sharedHiddenDormancyTimer = setTimeout(() => {
@@ -2052,16 +2149,19 @@ export function useDriveGallery(options: UseDriveGalleryOptions = {}): UseDriveG
     return typeof limit === 'number' && limit > 0 ? combined.slice(0, limit) : combined;
   }, [snapshot.optimisticItems, snapshot.baseItems, limit]);
 
-  return {
-    items,
-    loading: snapshot.loading,
-    refreshing: snapshot.refreshing,
-    error: snapshot.error,
-    refresh: refreshSharedGallery,
-    prependOptimistic: prependOptimisticShared,
-    linkOptimisticDriveId: linkOptimisticDriveIdShared,
-    resolveOptimistic: resolveOptimisticShared,
-    failOptimistic: failOptimisticShared,
-    removeItem: removeItemShared,
-  };
+  return useMemo(
+    () => ({
+      items,
+      loading: snapshot.loading,
+      refreshing: snapshot.refreshing,
+      error: snapshot.error,
+      refresh: refreshSharedGallery,
+      prependOptimistic: prependOptimisticShared,
+      linkOptimisticDriveId: linkOptimisticDriveIdShared,
+      resolveOptimistic: resolveOptimisticShared,
+      failOptimistic: failOptimisticShared,
+      removeItem: removeItemShared,
+    }),
+    [items, snapshot.loading, snapshot.refreshing, snapshot.error],
+  );
 }

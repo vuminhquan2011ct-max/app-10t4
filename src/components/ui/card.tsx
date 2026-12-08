@@ -110,6 +110,7 @@ export const Card = memo(function Card({ children, onPress, style }: CardProps) 
   return (
     <Pressable
       onPress={onPress}
+      accessibilityRole="button"
       style={({ pressed }) => [base, pressed && styles.pressed]}>
       {content}
     </Pressable>

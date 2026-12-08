@@ -17,20 +17,40 @@ import {
   type ShieldLockState,
 } from '@/lib/client-shield';
 import { getDeviceIdentity } from '@/lib/device-identity';
-import { setRealtimeCloudEnabled, subscribeLiveBroadcast } from '@/lib/realtime-bus';
+import {
+  broadcastLocalTabMessage,
+  isRealtimeTabLeader,
+  setRealtimeCloudEnabled,
+  subscribeLiveBroadcast,
+  subscribeLocalTabMessage,
+  subscribeTabLeadership,
+} from '@/lib/realtime-bus';
 import {
   checkSecurityStatusRemote,
   isServerSecurityEnabled,
   reportSecurityTrapRemote,
 } from '@/lib/server-security';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import { hasStoredSupabaseSession, isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { useAuth } from '@/store/auth-store';
 
 const LOCKDOWN_GRADIENT = ['#070305', '#1F070E', '#0F0409'] as const;
 const SERVER_HEARTBEAT_MS = 90_000;
+const SERVER_HEARTBEAT_JITTER_MS = 30_000;
 const FOCUS_RECHECK_COOLDOWN_MS = 15_000;
 const BROADCAST_RECHECK_COOLDOWN_MS = 10_000;
 const MANUAL_RECHECK_COOLDOWN_MS = 5_000;
+const SECURITY_STATUS_TAB_TOPIC = 'security-status-sync';
+
+type SecurityStatusTabMessage =
+  | {
+      locked: true;
+      category: ShieldLockCategory;
+      reason: string;
+      permanent: boolean;
+      bannedUntilMs: number | null;
+      signals?: string[];
+    }
+  | { locked: false };
 
 function formatCountdown(ms: number): string {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
@@ -126,27 +146,47 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
         if (getShieldLockState()?.locked) {
           clearShieldLock();
         }
+        broadcastLocalTabMessage(SECURITY_STATUS_TAB_TOPIC, {
+          locked: false,
+        } satisfies SecurityStatusTabMessage);
         return;
       }
 
       if (res.banned || res.globalLockdown) {
+        const lockCategory: ShieldLockCategory =
+          res.category ?? (res.globalLockdown ? 'global_lockdown' : 'device_quarantine');
+        const lockReason =
+          res.reason ||
+          (res.globalLockdown
+            ? 'GVCN đang bật Phong tỏa Khẩn cấp toàn hệ thống Lớp 10T4.'
+            : 'Thiết bị hoặc tài khoản này đang bị khóa bởi Pháo đài Bảo mật 10T4.');
+        const permanent = Boolean(res.permanent);
+        const bannedUntilMs = permanent ? null : (res.bannedUntilMs ?? null);
+        const signals = [res.globalLockdown ? 'global_lockdown_active' : 'server_4d_ban_active'];
         activateShieldLock({
-          category: res.category ?? (res.globalLockdown ? 'global_lockdown' : 'device_quarantine'),
-          reason:
-            res.reason ||
-            (res.globalLockdown
-              ? 'GVCN đang bật Phong tỏa Khẩn cấp toàn hệ thống Lớp 10T4.'
-              : 'Thiết bị hoặc tài khoản này đang bị khóa bởi Pháo đài Bảo mật 10T4.'),
-          permanent: Boolean(res.permanent),
-          bannedUntilMs: res.permanent ? null : res.bannedUntilMs ?? null,
-          signals: [res.globalLockdown ? 'global_lockdown_active' : 'server_4d_ban_active'],
+          category: lockCategory,
+          reason: lockReason,
+          permanent,
+          bannedUntilMs,
+          signals,
         });
+        broadcastLocalTabMessage(SECURITY_STATUS_TAB_TOPIC, {
+          locked: true,
+          category: lockCategory,
+          reason: lockReason,
+          permanent,
+          bannedUntilMs,
+          signals,
+        } satisfies SecurityStatusTabMessage);
         return;
       }
 
       // Server explicitly confirmed clean (e.g., GVCN clicked Unban or turned off Panic Mode)
       if (opts?.allowUnlock && getShieldLockState()?.locked) {
         clearShieldLock();
+        broadcastLocalTabMessage(SECURITY_STATUS_TAB_TOPIC, {
+          locked: false,
+        } satisfies SecurityStatusTabMessage);
       }
     },
     [auth.loginId],
@@ -266,28 +306,89 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
     });
   }, [auth.loading, isVerifiedTeacherAccount]);
 
-  // Authoritative Server Heartbeat (boot + foreground wake + 90s interval + instant Realtime push)
+  const isCurrentlyLocked = Boolean(lockState?.locked);
+
+  // Authoritative Server Heartbeat:
+  // - Gated behind an authenticated session, stored session, or active lock (0 Edge calls for anonymous cold loads).
+  // - Runs ONLY on the elected Web leader tab (`isRealtimeTabLeader()`), with 90s..120s jitter,
+  //   and relays confirmed lock/unlock updates to follower tabs over `BroadcastChannel`.
   useEffect(() => {
     if (auth.loading || !isSupabaseConfigured) return;
 
-    // Initial boot check (only auto-unlock on clean response if currently in global_lockdown)
-    void syncServerSecurityStatus({
-      force: true,
-      allowUnlock: getShieldLockState()?.category === 'global_lockdown',
+    const shouldRunHeartbeat =
+      auth.canEnterApp || isCurrentlyLocked || hasStoredSupabaseSession();
+    if (!shouldRunHeartbeat) return;
+
+    let disposed = false;
+    let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+    let isLeader = isRealtimeTabLeader();
+
+    const clearHeartbeatTimer = () => {
+      if (heartbeatTimer) {
+        clearTimeout(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+
+    const scheduleNextHeartbeat = () => {
+      clearHeartbeatTimer();
+      if (disposed || !isLeader) return;
+      const jitterMs = Math.floor(Math.random() * SERVER_HEARTBEAT_JITTER_MS);
+      heartbeatTimer = setTimeout(() => {
+        heartbeatTimer = null;
+        if (disposed || !isLeader) return;
+        const hidden =
+          Platform.OS === 'web' &&
+          typeof document !== 'undefined' &&
+          document.visibilityState === 'hidden';
+        if (!hidden) {
+          void syncServerSecurityStatus({ force: true });
+        }
+        scheduleNextHeartbeat();
+      }, SERVER_HEARTBEAT_MS + jitterMs);
+    };
+
+    // Subscribe to leader-relayed lockdown/unlock status updates on follower tabs (0 extra HTTP calls).
+    const unsubTabStatus = subscribeLocalTabMessage(SECURITY_STATUS_TAB_TOPIC, (raw) => {
+      if (!raw || typeof raw !== 'object') return;
+      const msg = raw as Partial<SecurityStatusTabMessage>;
+      if (msg.locked === true && msg.category && typeof msg.reason === 'string') {
+        activateShieldLock({
+          category: msg.category,
+          reason: msg.reason,
+          permanent: Boolean(msg.permanent),
+          bannedUntilMs: msg.permanent ? null : (msg.bannedUntilMs ?? null),
+          signals: Array.isArray(msg.signals) ? msg.signals : ['tab_relayed_lock'],
+        });
+      } else if (msg.locked === false && getShieldLockState()?.locked) {
+        clearShieldLock();
+      }
     });
 
-    const intervalId = setInterval(() => {
-      if (Platform.OS === 'web' && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        return;
+    const unsubLeadership = subscribeTabLeadership((nextLeader) => {
+      isLeader = nextLeader;
+      if (nextLeader) {
+        scheduleNextHeartbeat();
+      } else {
+        clearHeartbeatTimer();
       }
-      void syncServerSecurityStatus({ force: true });
-    }, SERVER_HEARTBEAT_MS);
+    });
+
+    // Initial check on leader tab only (auto-unlock on clean response if currently in global_lockdown).
+    if (isLeader) {
+      void syncServerSecurityStatus({
+        force: true,
+        allowUnlock: getShieldLockState()?.category === 'global_lockdown',
+      });
+      scheduleNextHeartbeat();
+    }
 
     // Instant Realtime Kill-Switch Push: when GVCN clicks "Khóa máy" or "Nút Đỏ Phong Tỏa",
     // verify against authoritative server with strict 10s broadcast throttle (prevents
     // broadcast-flood amplification DoS against `security-trap`!).
     const unsubLive = subscribeLiveBroadcast((ev) => {
       if (ev.type === 'security-lockdown') {
+        if (!isLeader) return;
         const now = Date.now();
         if (now - lastBroadcastCheckRef.current < BROADCAST_RECHECK_COOLDOWN_MS) {
           return;
@@ -300,7 +401,7 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
     let cleanupFocus: (() => void) | null = null;
     if (Platform.OS === 'web' && typeof document !== 'undefined') {
       const onVis = () => {
-        if (document.visibilityState === 'visible') {
+        if (document.visibilityState === 'visible' && isLeader) {
           void syncServerSecurityStatus();
         }
       };
@@ -308,7 +409,7 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
       cleanupFocus = () => document.removeEventListener('visibilitychange', onVis);
     } else {
       const sub = AppState.addEventListener('change', (state) => {
-        if (state === 'active') {
+        if (state === 'active' && isLeader) {
           void syncServerSecurityStatus();
         }
       });
@@ -316,11 +417,14 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
     }
 
     return () => {
-      clearInterval(intervalId);
+      disposed = true;
+      clearHeartbeatTimer();
+      unsubTabStatus();
+      unsubLeadership();
       unsubLive();
       cleanupFocus?.();
     };
-  }, [auth.loading, syncServerSecurityStatus]);
+  }, [auth.loading, auth.canEnterApp, isCurrentlyLocked, syncServerSecurityStatus]);
 
   // Live countdown ticker while locked
   useEffect(() => {

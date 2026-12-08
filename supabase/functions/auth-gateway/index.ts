@@ -46,18 +46,32 @@ import {
 } from '../_shared/security-defense.ts';
 
 const LOGIN_MAX_ATTEMPTS = 5;
-const LOGIN_IP_AUTOBAN_THRESHOLD = 10;
+const LOGIN_IP_AUTOBAN_THRESHOLD = 45;
 const LOGIN_BACKOFF_MS = [15_000, 30_000, 60_000, 300_000] as const;
 
-const INVITE_PROBE_AUTOBAN_THRESHOLD = 5;
+const AUTH_RL_IP_LIMIT = 150;
+const AUTH_RL_IP_AUTOBAN = 300;
+const AUTH_RL_DEVICE_LIMIT = 25;
+const AUTH_RL_DEVICE_AUTOBAN = 60;
+
+const INVITE_PROBE_DEVICE_AUTOBAN_THRESHOLD = 5;
+const INVITE_PROBE_IP_AUTOBAN_THRESHOLD = 15;
 const REGISTER_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-const REGISTER_MAX_PER_WINDOW = 5;
+const REGISTER_IP_MAX_PER_WINDOW = 60;
+const REGISTER_DEVICE_MAX_PER_WINDOW = 3;
 
 const MIN_REGISTER_PASSWORD_LENGTH = 8;
 const AUTH_AUTO_IP_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes temporary IP cooldown
 const AUTH_BRUTEFORCE_IP_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes temporary IP cooldown
 const LOGIN_ID_REGEX = /^[A-Z0-9_-]{1,24}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+function extractBearerToken(req: Request): string | null {
+  const header = req.headers.get('authorization')?.trim() ?? '';
+  if (!header.toLowerCase().startsWith('bearer ')) return null;
+  const token = header.slice(7).trim();
+  return token.length > 0 ? token : null;
+}
 
 type CredentialRow = {
   account_id: string;
@@ -334,45 +348,85 @@ async function recordFailedInviteProbe(
   identity: ClientIdentity,
   endpointAction: string,
 ): Promise<{ banned: boolean; bannedUntilMs: number | null; permanent?: boolean }> {
-  const inviteLockKey = `invite_ip:${identity.ipHash}`;
+  const inviteIpLockKey = `invite_ip:${identity.ipHash}`;
+  const inviteDevLockKey = identity.deviceHash
+    ? `invite_dev:${identity.ipHash}:${identity.deviceHash}`
+    : null;
   const nowMs = Date.now();
-  const prev = await readDbLockout(privateClient, inviteLockKey);
-  const nextAttempts = prev.failedAttempts + 1;
+  const [prevIp, prevDev] = await Promise.all([
+    readDbLockout(privateClient, inviteIpLockKey),
+    inviteDevLockKey ? readDbLockout(privateClient, inviteDevLockKey) : Promise.resolve(null),
+  ]);
+  const nextIpAttempts = prevIp.failedAttempts + 1;
+  const nextDevAttempts = (prevDev?.failedAttempts ?? 0) + 1;
 
   await recordSecurityEvent(privateClient, {
     severity: 'warn',
     eventType: 'teacher_invite_probe_failed',
     endpoint: 'auth-gateway',
     ipHash: identity.ipHash,
-    detail: { action: endpointAction, attempts: nextAttempts },
+    detail: {
+      action: endpointAction,
+      ipAttempts: nextIpAttempts,
+      deviceAttempts: inviteDevLockKey ? nextDevAttempts : null,
+    },
   });
 
-  if (nextAttempts >= INVITE_PROBE_AUTOBAN_THRESHOLD) {
+  const exceededDeviceThreshold =
+    Boolean(inviteDevLockKey) && nextDevAttempts >= INVITE_PROBE_DEVICE_AUTOBAN_THRESHOLD;
+  const exceededIpThreshold = nextIpAttempts >= INVITE_PROBE_IP_AUTOBAN_THRESHOLD;
+
+  if (exceededDeviceThreshold || exceededIpThreshold) {
     const q = await quarantineAttacker(adminClient, privateClient, {
       identity,
       endpoint: 'auth-gateway',
       eventType: 'teacher_invite_ip_autobanned',
-      reason: `teacher_invite_bruteforce (${nextAttempts} failed probes)`,
+      reason: `teacher_invite_bruteforce (ip=${nextIpAttempts}, dev=${nextDevAttempts})`,
       durationMs: AUTH_BRUTEFORCE_IP_COOLDOWN_MS,
       skipHeaderDeviceFpBan: true,
       ipCapTemporary: true,
-      detail: { action: endpointAction, attempts: nextAttempts },
+      detail: {
+        action: endpointAction,
+        ipAttempts: nextIpAttempts,
+        deviceAttempts: inviteDevLockKey ? nextDevAttempts : null,
+      },
     });
-    await writeDbLockout(privateClient, inviteLockKey, {
-      failedAttempts: nextAttempts,
-      lockoutCount: prev.lockoutCount + 1,
-      lockedUntilMs: q.bannedUntilMs ?? nowMs + AUTH_BRUTEFORCE_IP_COOLDOWN_MS,
-      updatedAtMs: nowMs,
-    });
+    const untilMs = q.bannedUntilMs ?? nowMs + AUTH_BRUTEFORCE_IP_COOLDOWN_MS;
+    await Promise.all([
+      writeDbLockout(privateClient, inviteIpLockKey, {
+        failedAttempts: nextIpAttempts,
+        lockoutCount: prevIp.lockoutCount + 1,
+        lockedUntilMs: untilMs,
+        updatedAtMs: nowMs,
+      }),
+      inviteDevLockKey
+        ? writeDbLockout(privateClient, inviteDevLockKey, {
+            failedAttempts: nextDevAttempts,
+            lockoutCount: (prevDev?.lockoutCount ?? 0) + 1,
+            lockedUntilMs: untilMs,
+            updatedAtMs: nowMs,
+          })
+        : Promise.resolve(),
+    ]);
     return { banned: true, bannedUntilMs: q.bannedUntilMs, permanent: q.permanent };
   }
 
-  await writeDbLockout(privateClient, inviteLockKey, {
-    failedAttempts: nextAttempts,
-    lockoutCount: prev.lockoutCount,
-    lockedUntilMs: 0,
-    updatedAtMs: nowMs,
-  });
+  await Promise.all([
+    writeDbLockout(privateClient, inviteIpLockKey, {
+      failedAttempts: nextIpAttempts,
+      lockoutCount: prevIp.lockoutCount,
+      lockedUntilMs: 0,
+      updatedAtMs: nowMs,
+    }),
+    inviteDevLockKey
+      ? writeDbLockout(privateClient, inviteDevLockKey, {
+          failedAttempts: nextDevAttempts,
+          lockoutCount: prevDev?.lockoutCount ?? 0,
+          lockedUntilMs: 0,
+          updatedAtMs: nowMs,
+        })
+      : Promise.resolve(),
+  ]);
 
   return { banned: false, bannedUntilMs: null };
 }
@@ -482,20 +536,27 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // 1b. Burst rate-limit guard against automated bots & credential stuffers (30 req / 60s per IP)
-  const rl = await checkRateLimit(privateClient, `rl:auth:${ipHash}`, 30, 60_000);
-  if (!rl.allowed) {
-    if (rl.count >= 60) {
+  // 1b. School-Wi-Fi NAT-safe burst rate-limit guard:
+  //     150 req / 60s per shared IP + 25 req / 60s per `(ipHash + deviceHash)`.
+  const deviceScopeKey = identity.deviceHash ? `${ipHash}:${identity.deviceHash}` : null;
+  const [ipRl, devRl] = await Promise.all([
+    checkRateLimit(privateClient, `rl:auth:ip:${ipHash}`, AUTH_RL_IP_LIMIT, 60_000),
+    deviceScopeKey
+      ? checkRateLimit(privateClient, `rl:auth:dev:${deviceScopeKey}`, AUTH_RL_DEVICE_LIMIT, 60_000)
+      : Promise.resolve(null),
+  ]);
+  if (!ipRl.allowed || (devRl && !devRl.allowed)) {
+    if (ipRl.count >= AUTH_RL_IP_AUTOBAN || (devRl && devRl.count >= AUTH_RL_DEVICE_AUTOBAN)) {
       const incidentId = generateIncidentId();
       const q = await quarantineAttacker(adminClient, privateClient, {
         identity,
         endpoint: 'auth-gateway',
         eventType: 'auth_burst_flood_autoban',
-        reason: 'Automated burst flood on auth-gateway (>= 60 req/min)',
+        reason: `Automated burst flood on auth-gateway (ip=${ipRl.count}, dev=${devRl?.count ?? 0})`,
         durationMs: AUTH_AUTO_IP_COOLDOWN_MS,
         skipHeaderDeviceFpBan: true,
         ipCapTemporary: true,
-        detail: { incidentId, count: rl.count },
+        detail: { incidentId, ipCount: ipRl.count, deviceCount: devRl?.count ?? null },
       });
       await applyTarpitDelay(2_000);
       return jsonCorsResponse(req, 403, {
@@ -508,15 +569,20 @@ Deno.serve(async (req: Request) => {
         message: 'Phát hiện gửi yêu cầu tự động quá nhanh. Địa chỉ mạng đang tạm bị khóa bảo vệ.',
       });
     }
+    const retryAfterSec = Math.max(
+      ipRl.allowed ? 0 : ipRl.retryAfterSec,
+      devRl && !devRl.allowed ? devRl.retryAfterSec : 0,
+      1,
+    );
     return jsonCorsResponse(
       req,
       429,
       {
         ok: false,
         error: 'rate_limited',
-        message: `Thao tác quá nhanh. Vui lòng thử lại sau ${rl.retryAfterSec} giây.`,
+        message: `Thao tác quá nhanh. Vui lòng thử lại sau ${retryAfterSec} giây.`,
       },
-      { 'Retry-After': String(rl.retryAfterSec) },
+      { 'Retry-After': String(retryAfterSec) },
     );
   }
 
@@ -553,7 +619,7 @@ Deno.serve(async (req: Request) => {
 
   const action = typeof body.action === 'string' ? body.action.trim() : '';
 
-  /* ---------- Action 1: verify_teacher_invite ---------- */
+  /* ---------- Action 1: verify_teacher_invite (read-only validation; NEVER consumes unauthenticated) ---------- */
   if (action === 'verify_teacher_invite') {
     if (globalLockdown.active) {
       return jsonCorsResponse(req, 403, {
@@ -563,10 +629,11 @@ Deno.serve(async (req: Request) => {
         message: globalLockdown.reason || 'Hệ thống đang trong chế độ Phong tỏa Khẩn cấp.',
       });
     }
-    // Action 1: verify_teacher_invite supports optional `consume: true` for atomic 1-use enforcement
+    // Security hardening (H1): unauthenticated `verify_teacher_invite` is strictly read-only
+    // so external attackers can never exhaust invite codes via `consume: true`.
+    // Invite consumption happens atomically inside `register` or authenticated `upgrade_oauth_teacher`.
     const code = typeof body.code === 'string' ? body.code : '';
-    const shouldConsume = body.consume === true;
-    const res = await checkTeacherInvite(privateClient, code, shouldConsume);
+    const res = await checkTeacherInvite(privateClient, code, false);
     if (!res.ok) {
       const probe = await recordFailedInviteProbe(
         adminClient,
@@ -586,7 +653,12 @@ Deno.serve(async (req: Request) => {
       }
       return jsonCorsResponse(req, 200, { ok: false, reason: res.reason });
     }
-    await clearDbLockout(privateClient, `invite_ip:${ipHash}`);
+    await Promise.all([
+      clearDbLockout(privateClient, `invite_ip:${ipHash}`),
+      deviceScopeKey
+        ? clearDbLockout(privateClient, `invite_dev:${deviceScopeKey}`)
+        : Promise.resolve(),
+    ]);
     return jsonCorsResponse(req, 200, { ok: true, role: res.role });
   }
 
@@ -616,7 +688,7 @@ Deno.serve(async (req: Request) => {
 
     const activeLockUntil = Math.max(
       lockState.lockedUntilMs > nowMs ? lockState.lockedUntilMs : 0,
-      ipLoginState.lockedUntilMs > nowMs ? ipLoginState.lockedUntilMs : 0,
+      !ipOnlyBan.banned && ipLoginState.lockedUntilMs > nowMs ? ipLoginState.lockedUntilMs : 0,
     );
 
     if (activeLockUntil > nowMs) {
@@ -658,6 +730,34 @@ Deno.serve(async (req: Request) => {
       : (await derivePbkdf2Sha256Hex(password, 'c10t4-dummy-timing-salt', 100_000),
         { ok: false, needsRehash: false });
 
+    // Security hardening (M6): when the caller IP is actively banned, eliminate the
+    // valid-credential oracle (`401` vs `403`) by returning a UNIFORM `403 banned`
+    // response for EVERY failed login OR non-GVCN account (preserving emergency GVCN
+    // recovery ONLY when `account.kind === 'teacher'` AND `verify.ok === true`).
+    if (ipOnlyBan.banned && (!account || !verify.ok || account.kind !== 'teacher')) {
+      await recordSecurityEvent(privateClient, {
+        severity: 'warn',
+        eventType: 'auth_gateway_banned_attempt',
+        endpoint: 'auth-gateway',
+        ipHash,
+        detail: {
+          action: 'login_by_id',
+          banKey: ipOnlyBan.banKey,
+          permanent: ipOnlyBan.permanent,
+          bannedUntilMs: ipOnlyBan.bannedUntilMs,
+        },
+      });
+      await applyTarpitDelay(1_600);
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'banned',
+        category: 'intrusion_ban',
+        permanent: ipOnlyBan.permanent,
+        bannedUntilMs: ipOnlyBan.bannedUntilMs,
+        message: 'Địa chỉ mạng đang tạm bị khóa do vi phạm bảo mật.',
+      });
+    }
+
     if (!account || !verify.ok) {
       const baseAttempts =
         lockState.lockedUntilMs > 0 && lockState.lockedUntilMs <= nowMs
@@ -675,7 +775,7 @@ Deno.serve(async (req: Request) => {
         detail: { attempts: nextAttempts, ipTotalFailures: nextIpTotal },
       });
 
-      // Temporary spoof-safe IP cooldown on >= 10 cumulative login failures (never bans headers / never permanent)
+      // Temporary spoof-safe IP cooldown on >= 45 cumulative IP login failures (school-NAT safe; never permanent)
       if (nextIpTotal >= LOGIN_IP_AUTOBAN_THRESHOLD) {
         const incidentId = generateIncidentId();
         const q = await quarantineAttacker(adminClient, privateClient, {
@@ -751,20 +851,6 @@ Deno.serve(async (req: Request) => {
         error: 'invalid_credentials',
         attemptsRemaining: Math.max(0, LOGIN_MAX_ATTEMPTS - nextAttempts),
         message: 'Mã ID / Email hoặc mật khẩu chưa chính xác.',
-      });
-    }
-
-    // Shared classroom Wi-Fi safeguard: if the IP was banned, only verified GVCN `teacher`
-    // logins (from an unbanned device) can bypass for emergency admin recovery.
-    if (ipOnlyBan.banned && account.kind !== 'teacher') {
-      await applyTarpitDelay(1_600);
-      return jsonCorsResponse(req, 403, {
-        ok: false,
-        error: 'banned',
-        category: 'intrusion_ban',
-        permanent: ipOnlyBan.permanent,
-        bannedUntilMs: ipOnlyBan.bannedUntilMs,
-        message: 'Địa chỉ mạng đang tạm bị khóa do vi phạm bảo mật.',
       });
     }
 
@@ -908,25 +994,54 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // Persistent DB sliding-window rate-limit (>= 5 registrations / 15min per IP -> 4D quarantine!)
-    const regLockKey = `reg_ip:${ipHash}`;
+    // Persistent DB sliding-window rate-limit (school-NAT safe):
+    // 3 registrations / 15min per `(ipHash + deviceHash)` -> 429 rate_limited;
+    // 60 registrations / 15min per IP -> temporary IP cooldown.
+    const regIpLockKey = `reg_ip:${ipHash}`;
+    const regDevLockKey = deviceScopeKey ? `reg_dev:${deviceScopeKey}` : null;
     const nowMs = Date.now();
-    const regState = await readDbLockout(privateClient, regLockKey);
-    const inCurrentWindow =
-      regState.updatedAtMs > 0 && nowMs - regState.updatedAtMs < REGISTER_WINDOW_MS;
-    const windowCount = inCurrentWindow ? regState.failedAttempts : 0;
+    const [regIpState, regDevState] = await Promise.all([
+      readDbLockout(privateClient, regIpLockKey),
+      regDevLockKey ? readDbLockout(privateClient, regDevLockKey) : Promise.resolve(null),
+    ]);
+    const ipInCurrentWindow =
+      regIpState.updatedAtMs > 0 && nowMs - regIpState.updatedAtMs < REGISTER_WINDOW_MS;
+    const ipWindowCount = ipInCurrentWindow ? regIpState.failedAttempts : 0;
 
-    if (windowCount >= REGISTER_MAX_PER_WINDOW) {
+    const devInCurrentWindow =
+      Boolean(regDevState) &&
+      (regDevState?.updatedAtMs ?? 0) > 0 &&
+      nowMs - (regDevState?.updatedAtMs ?? 0) < REGISTER_WINDOW_MS;
+    const devWindowCount = devInCurrentWindow ? (regDevState?.failedAttempts ?? 0) : 0;
+
+    if (regDevLockKey && devWindowCount >= REGISTER_DEVICE_MAX_PER_WINDOW) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((REGISTER_WINDOW_MS - (nowMs - (regDevState?.updatedAtMs ?? nowMs))) / 1000),
+      );
+      return jsonCorsResponse(
+        req,
+        429,
+        {
+          ok: false,
+          error: 'rate_limited',
+          message: `Thiết bị này vừa đăng ký tối đa ${REGISTER_DEVICE_MAX_PER_WINDOW} tài khoản trong 15 phút. Vui lòng thử lại sau ${retryAfterSec} giây.`,
+        },
+        { 'Retry-After': String(retryAfterSec) },
+      );
+    }
+
+    if (ipWindowCount >= REGISTER_IP_MAX_PER_WINDOW) {
       const incidentId = generateIncidentId();
       const q = await quarantineAttacker(adminClient, privateClient, {
         identity,
         endpoint: 'auth-gateway',
         eventType: 'register_ip_autobanned',
-        reason: `register_flood (${windowCount} registrations in 15min)`,
+        reason: `register_flood (${ipWindowCount} registrations in 15min)`,
         durationMs: AUTH_AUTO_IP_COOLDOWN_MS,
         skipHeaderDeviceFpBan: true,
         ipCapTemporary: true,
-        detail: { incidentId, windowCount },
+        detail: { incidentId, ipWindowCount },
       });
       return jsonCorsResponse(req, 403, {
         ok: false,
@@ -1125,14 +1240,22 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // Track IP registration count in 15-min sliding window + audit log
+    // Track IP + per-device registration count in 15-min sliding window + audit log
     await Promise.all([
-      writeDbLockout(privateClient, regLockKey, {
-        failedAttempts: windowCount + 1,
-        lockoutCount: regState.lockoutCount,
+      writeDbLockout(privateClient, regIpLockKey, {
+        failedAttempts: ipWindowCount + 1,
+        lockoutCount: regIpState.lockoutCount,
         lockedUntilMs: 0,
-        updatedAtMs: inCurrentWindow ? regState.updatedAtMs : nowMs,
+        updatedAtMs: ipInCurrentWindow ? regIpState.updatedAtMs : nowMs,
       }),
+      regDevLockKey
+        ? writeDbLockout(privateClient, regDevLockKey, {
+            failedAttempts: devWindowCount + 1,
+            lockoutCount: regDevState?.lockoutCount ?? 0,
+            lockedUntilMs: 0,
+            updatedAtMs: devInCurrentWindow ? (regDevState?.updatedAtMs ?? nowMs) : nowMs,
+          })
+        : Promise.resolve(),
       recordSecurityEvent(privateClient, {
         severity: 'info',
         eventType: 'account_registered',
@@ -1203,9 +1326,340 @@ Deno.serve(async (req: Request) => {
     }
   }
 
+  /* ---------- Action 4: upgrade_oauth_teacher (authenticated JWT + atomic invite consume -> DB role upgrade) ---------- */
+  if (action === 'upgrade_oauth_teacher') {
+    const token = extractBearerToken(req);
+    if (!token || token === anonKey) {
+      return jsonCorsResponse(req, 401, {
+        ok: false,
+        error: 'unauthorized',
+        message: 'Yêu cầu phiên đăng nhập Supabase hợp lệ trước khi nâng quyền giáo viên.',
+      });
+    }
+
+    const { data: userData, error: userErr } = await anonClient.auth.getUser(token);
+    if (userErr || !userData?.user) {
+      return jsonCorsResponse(req, 401, {
+        ok: false,
+        error: 'invalid_token',
+        message: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn.',
+      });
+    }
+
+    const callerUser = userData.user;
+    const [userBan, existingProfRes] = await Promise.all([
+      checkActiveBan(privateClient, [`user:${callerUser.id}`]),
+      adminClient
+        .from('profiles')
+        .select('role, status, display_name, email')
+        .eq('id', callerUser.id)
+        .maybeSingle<{
+          role?: string | null;
+          status?: string | null;
+          display_name?: string | null;
+          email?: string | null;
+        }>(),
+    ]);
+
+    if (
+      userBan.banned ||
+      existingProfRes.data?.status === 'blocked' ||
+      existingProfRes.data?.status === 'rejected'
+    ) {
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'account_blocked',
+        message: 'Tài khoản này đang bị khóa do vi phạm bảo mật.',
+      });
+    }
+
+    const alreadyTeacher =
+      existingProfRes.data?.role === 'teacher' && existingProfRes.data?.status === 'approved';
+    if (globalLockdown.active && !alreadyTeacher) {
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'global_lockdown',
+        category: 'global_lockdown',
+        message: globalLockdown.reason || 'Hệ thống đang trong chế độ Phong tỏa Khẩn cấp.',
+      });
+    }
+
+    const rawCode =
+      typeof body.teacherInviteCode === 'string' && body.teacherInviteCode.trim()
+        ? body.teacherInviteCode
+        : typeof body.code === 'string' && body.code.trim()
+          ? body.code
+          : typeof body.accessCode === 'string'
+            ? body.accessCode
+            : '';
+
+    const rawRequestedRole =
+      typeof body.role === 'string'
+        ? body.role.trim()
+        : typeof body.targetRole === 'string'
+          ? body.targetRole.trim()
+          : typeof body.kind === 'string'
+            ? body.kind.trim()
+            : '';
+
+    if (
+      rawRequestedRole &&
+      rawRequestedRole !== 'teacher' &&
+      rawRequestedRole !== 'subject_teacher'
+    ) {
+      return jsonCorsResponse(req, 400, {
+        ok: false,
+        error: 'invalid_role',
+        message: 'Vai trò nâng cấp phải là teacher hoặc subject_teacher.',
+      });
+    }
+
+    // Preview invite BEFORE consuming so role mismatch never wastes a valid invite code
+    const invitePreview = await checkTeacherInvite(privateClient, rawCode, false);
+    if (!invitePreview.ok || !invitePreview.role) {
+      const probe = await recordFailedInviteProbe(
+        adminClient,
+        privateClient,
+        identity,
+        'upgrade_oauth_teacher',
+      );
+      if (probe.banned) {
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          error: 'banned',
+          category: 'device_quarantine',
+          permanent: probe.permanent,
+          bannedUntilMs: probe.bannedUntilMs,
+          message: 'Phát hiện dò mã mời giáo viên. Thiết bị truy cập đã bị khóa bảo vệ.',
+        });
+      }
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'invalid_teacher_invite',
+        message: invitePreview.reason || 'Mã mời giáo viên không hợp lệ.',
+      });
+    }
+
+    if (rawRequestedRole === 'teacher' && invitePreview.role !== 'teacher') {
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'invite_role_mismatch',
+        message: 'Mã mời này chỉ dành cho Giáo viên bộ môn, không thể nâng quyền GVCN.',
+      });
+    }
+
+    // Atomically consume the invite code now that caller JWT & role compatibility are verified
+    const inviteConsumed = await checkTeacherInvite(privateClient, rawCode, true);
+    if (!inviteConsumed.ok || !inviteConsumed.role) {
+      return jsonCorsResponse(req, 409, {
+        ok: false,
+        error: 'invalid_teacher_invite',
+        message: inviteConsumed.reason || 'Mã mời giáo viên vừa hết lượt sử dụng.',
+      });
+    }
+
+    const assignedKind: 'teacher' | 'subject_teacher' =
+      rawRequestedRole === 'subject_teacher' ? 'subject_teacher' : inviteConsumed.role;
+
+    const rawName =
+      typeof body.fullName === 'string' && body.fullName.trim()
+        ? body.fullName.trim()
+        : typeof body.name === 'string' && body.name.trim()
+          ? body.name.trim()
+          : typeof body.displayName === 'string' && body.displayName.trim()
+            ? body.displayName.trim()
+            : existingProfRes.data?.display_name?.trim() ||
+              (typeof callerUser.user_metadata?.full_name === 'string'
+                ? callerUser.user_metadata.full_name.trim()
+                : '') ||
+              (typeof callerUser.user_metadata?.name === 'string'
+                ? callerUser.user_metadata.name.trim()
+                : '') ||
+              'Giáo viên';
+    const cleanName = rawName.slice(0, 100);
+
+    const rawSubject =
+      typeof body.subject === 'string'
+        ? body.subject.trim()
+        : typeof body.subjectName === 'string'
+          ? body.subjectName.trim()
+          : '';
+    const cleanSubject =
+      assignedKind === 'subject_teacher' && rawSubject ? rawSubject.slice(0, 60) : null;
+
+    const cleanEmail = callerUser.email ? normalizeEmail(callerUser.email) : null;
+    const nowIso = new Date().toISOString();
+
+    // 1. Update `public.profiles` server-side so RLS (`app_is_teacher()`, `app_is_member()`)
+    //    and reload hydration stay permanently authoritative.
+    const profileUpsert = await adminClient.from('profiles').upsert(
+      {
+        id: callerUser.id,
+        email: cleanEmail,
+        display_name: cleanName,
+        role: assignedKind,
+        status: 'approved',
+        student_id: null,
+        can_view_private: assignedKind === 'teacher',
+        updated_at: nowIso,
+      },
+      { onConflict: 'id' },
+    );
+
+    if (profileUpsert.error && assignedKind === 'subject_teacher') {
+      const fallbackUpsert = await adminClient.from('profiles').upsert(
+        {
+          id: callerUser.id,
+          email: cleanEmail,
+          display_name: cleanName,
+          role: 'editor',
+          status: 'approved',
+          student_id: null,
+          can_view_private: false,
+          updated_at: nowIso,
+        },
+        { onConflict: 'id' },
+      );
+      if (fallbackUpsert.error) {
+        return jsonCorsResponse(req, 500, {
+          ok: false,
+          error: 'profile_upgrade_failed',
+          message: fallbackUpsert.error.message || 'Không thể cập nhật quyền hồ sơ giáo viên.',
+        });
+      }
+    } else if (profileUpsert.error) {
+      return jsonCorsResponse(req, 500, {
+        ok: false,
+        error: 'profile_upgrade_failed',
+        message: profileUpsert.error.message || 'Không thể cập nhật quyền hồ sơ giáo viên.',
+      });
+    }
+
+    // 2. Sync Supabase Auth `app_metadata`
+    await adminClient.auth.admin
+      .updateUserById(callerUser.id, {
+        app_metadata: {
+          ...(callerUser.app_metadata && typeof callerUser.app_metadata === 'object'
+            ? callerUser.app_metadata
+            : {}),
+          role: assignedKind,
+          preapproved: 'true',
+        },
+      })
+      .catch(() => {});
+
+    // 3. Upsert matching record in `private.account_credentials`
+    const { data: existingCred } = await privateClient
+      .from('account_credentials')
+      .select(
+        'account_id, kind, login_id, login_id_key, email, email_key, auth_user_id, password_hash, display_name, subject_name, positions, custom_permissions',
+      )
+      .eq('auth_user_id', callerUser.id)
+      .maybeSingle<CredentialRow>();
+
+    let credRow: CredentialRow;
+    if (existingCred) {
+      await privateClient
+        .from('account_credentials')
+        .update({
+          kind: assignedKind,
+          display_name: cleanName,
+          subject_name: cleanSubject,
+          updated_at: nowIso,
+        })
+        .eq('account_id', existingCred.account_id);
+      credRow = {
+        ...existingCred,
+        kind: assignedKind,
+        display_name: cleanName,
+        subject_name: cleanSubject,
+      };
+    } else {
+      const requestedLogin =
+        typeof body.loginId === 'string' ? normalizeLoginId(body.loginId) : '';
+      let finalLoginId =
+        requestedLogin && LOGIN_ID_REGEX.test(requestedLogin)
+          ? requestedLogin
+          : `GV_${callerUser.id.replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+
+      const { data: takenLogin } = await privateClient
+        .from('account_credentials')
+        .select('account_id')
+        .eq('login_id_key', finalLoginId)
+        .maybeSingle<{ account_id: string }>();
+      if (takenLogin) {
+        finalLoginId = `GV_${crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+      }
+
+      let emailForCred: string | null = cleanEmail;
+      if (emailForCred) {
+        const { data: takenEmail } = await privateClient
+          .from('account_credentials')
+          .select('account_id')
+          .eq('email_key', emailForCred)
+          .maybeSingle<{ account_id: string }>();
+        if (takenEmail) {
+          emailForCred = null;
+        }
+      }
+
+      credRow = {
+        account_id: `tch_${crypto.randomUUID().slice(0, 12)}`,
+        kind: assignedKind,
+        login_id: finalLoginId,
+        login_id_key: finalLoginId,
+        email: emailForCred,
+        email_key: emailForCred,
+        auth_user_id: callerUser.id,
+        password_hash: '',
+        display_name: cleanName,
+        subject_name: cleanSubject,
+        positions: [],
+        custom_permissions: [],
+      };
+
+      await privateClient.from('account_credentials').insert({
+        ...credRow,
+        created_at: nowIso,
+        updated_at: nowIso,
+      });
+    }
+
+    await Promise.all([
+      clearDbLockout(privateClient, `invite_ip:${ipHash}`),
+      deviceScopeKey
+        ? clearDbLockout(privateClient, `invite_dev:${deviceScopeKey}`)
+        : Promise.resolve(),
+      upsertSecurityDevice(privateClient, {
+        identity,
+        userId: callerUser.id,
+        loginId: credRow.login_id,
+        displayName: cleanName,
+      }),
+      recordSecurityEvent(privateClient, {
+        severity: 'info',
+        eventType: 'oauth_teacher_upgraded',
+        endpoint: 'auth-gateway',
+        ipHash,
+        userId: callerUser.id,
+        loginId: credRow.login_id,
+        detail: { role: assignedKind, subject: cleanSubject },
+      }),
+    ]);
+
+    return jsonCorsResponse(req, 200, {
+      ok: true,
+      role: assignedKind,
+      accountId: credRow.account_id,
+      authUserId: callerUser.id,
+      profile: buildPublicProfile(credRow, callerUser.id),
+    });
+  }
+
   return jsonCorsResponse(req, 400, {
     ok: false,
     error: 'unknown_action',
-    message: 'Action phải là verify_teacher_invite, login_by_id hoặc register.',
+    message:
+      'Action phải là verify_teacher_invite, login_by_id, register hoặc upgrade_oauth_teacher.',
   });
 });

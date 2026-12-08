@@ -252,7 +252,7 @@ export const AppTabBar = memo(function AppTabBar({
               router.push((canPostAnnouncements ? '/announcements' : '/entry-form') as never)
             }
             accessibilityRole="button"
-            accessibilityLabel="Tạo bài viết mới"
+            accessibilityLabel={canPostAnnouncements ? 'Tạo bài viết mới' : 'Ghi nhận hoạt động mới'}
             style={({ pressed }) => [
               styles.sidebarCta,
               { backgroundColor: theme.accent },
@@ -260,7 +260,7 @@ export const AppTabBar = memo(function AppTabBar({
             ]}>
             <Ionicons name="add" size={18} color={theme.accentOnFill} />
             <Text style={[styles.sidebarCtaText, { color: theme.accentOnFill }]}>
-              Tạo bài viết
+              {canPostAnnouncements ? 'Tạo bài viết' : 'Ghi nhận hoạt động'}
             </Text>
           </Pressable>
         </View>

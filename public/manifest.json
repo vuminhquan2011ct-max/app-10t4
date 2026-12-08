@@ -1,0 +1,33 @@
+{
+  "name": "Lớp 10T4 · THPT FPT",
+  "short_name": "Lớp 10T4",
+  "description": "Không gian học tập, thi đua, thời khóa biểu, bảng tin, kho tài liệu và quỹ lớp dành riêng cho tập thể lớp 10T4 · THPT FPT.",
+  "lang": "vi",
+  "dir": "ltr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#060B1A",
+  "background_color": "#060B1A",
+  "categories": ["education", "social", "productivity"],
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/favicon.ico",
+      "sizes": "48x48 32x32 16x16",
+      "type": "image/x-icon"
+    }
+  ]
+}

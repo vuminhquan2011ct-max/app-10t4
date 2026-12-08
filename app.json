@@ -24,7 +24,10 @@
     "web": {
       "output": "single",
       "bundler": "metro",
-      "favicon": "./assets/images/favicon.png"
+      "favicon": "./assets/images/favicon.png",
+      "lang": "vi",
+      "themeColor": "#060B1A",
+      "description": "Không gian quản lý học tập, thi đua, thời khóa biểu, bảng tin, kho tài liệu và quỹ lớp dành riêng cho tập thể Lớp 10T4 · THPT FPT."
     },
     "plugins": [
       "expo-router",

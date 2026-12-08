@@ -18,7 +18,7 @@ import { useToast } from '@/components/ui/toast';
 import { GROUP_PRESETS } from '@/constants/entry-meta';
 import { Radius, Shadow, Spacing } from '@/constants/theme';
 import { ATTENDANCE_STATUSES, ATTENDANCE_STATUS_LIST } from '@/constants/utilities-meta';
-import { useBrandGradient, useTheme } from '@/hooks/use-theme';
+import { useBrandGradient, useIsDark, useTheme } from '@/hooks/use-theme';
 import {
   currentSchoolWeekday,
   formatDateLong,
@@ -66,8 +66,11 @@ export default function AttendanceScreen() {
     markAllPresent,
     assignDutyForDate,
     markDutyCompletion,
+    pullNow,
   } = useClassStore();
   const theme = useTheme();
+  const isDark = useIsDark();
+  const onSuccessFg = isDark ? '#06281A' : '#FFFFFF';
   const gradient = useBrandGradient();
   const { showToast } = useToast();
 
@@ -281,7 +284,7 @@ export default function AttendanceScreen() {
   };
 
   return (
-    <Screen withTabBar={false}>
+    <Screen withTabBar={false} onRefresh={pullNow}>
       <PageHeader
         title={canViewAll || canManageDuty ? 'Điểm danh & Chuyên cần' : 'Chuyên cần của tôi'}
         subtitle={
@@ -781,12 +784,12 @@ export default function AttendanceScreen() {
                           <Ionicons
                             name="checkmark-circle"
                             size={15}
-                            color={status === 'completed' ? '#FFFFFF' : theme.success}
+                            color={status === 'completed' ? onSuccessFg : theme.success}
                           />
                           <Text
                             style={[
                               styles.statusText,
-                              { color: status === 'completed' ? '#FFFFFF' : theme.success },
+                              { color: status === 'completed' ? onSuccessFg : theme.success },
                             ]}>
                             Hoàn thành (+5đ)
                           </Text>
