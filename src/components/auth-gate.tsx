@@ -26,9 +26,17 @@ import {
   TextInput,
   useWindowDimensions,
   View,
+  type ViewStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import {
+  AuthAmbientBackdrop,
+  AuthCuteDesktopStage,
+  AuthCuteLoadingBadge,
+  AuthCuteMobileHeader,
+  type AuthMascotMood,
+} from '@/components/auth/auth-cute-scene';
 import {
   EmailShieldIcon,
   GitHubLogoIcon,
@@ -36,7 +44,6 @@ import {
 } from '@/components/auth/provider-icons';
 import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
-import { BrandLogo } from '@/components/ui/brand-logo';
 import { Chip } from '@/components/ui/chip';
 import { FadeIn } from '@/components/ui/fade-in';
 import { useToast } from '@/components/ui/toast';
@@ -73,34 +80,6 @@ const MIN_AUTH_PASSWORD_LENGTH = 8;
 const RESEND_COOLDOWN_SECONDS = 60;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const DESKTOP_SPLIT_BREAKPOINT = 960;
-
-type ShowcaseFeature = {
-  icon: IoniconName;
-  title: string;
-  description: string;
-  tint: 'accent' | 'purple' | 'success';
-};
-
-const DESKTOP_SHOWCASE_FEATURES: ShowcaseFeature[] = [
-  {
-    icon: 'newspaper-outline',
-    title: 'Bảng tin & Story lớp học',
-    description: 'Cập nhật thông báo, Kudos, bình chọn & điểm thi đua trực tiếp',
-    tint: 'accent',
-  },
-  {
-    icon: 'bookmark-outline',
-    title: 'Tìm kiếm tức thì & Kho Đã Lưu',
-    description: 'Tìm không dấu toàn lớp, lưu nhanh tài liệu & ảnh quan trọng',
-    tint: 'purple',
-  },
-  {
-    icon: 'shield-checkmark-outline',
-    title: 'Bảo vệ Shield v3 FORTRESS',
-    description: 'Đồng bộ Cloud thời gian thực, bảo mật đa lớp',
-    tint: 'success',
-  },
-];
 
 type StrengthInfo = {
   bars: 0 | 1 | 2 | 3;
@@ -166,6 +145,8 @@ const AuthBackdrop = memo(function AuthBackdrop({
 
   return (
     <View style={[styles.root, { backgroundColor: theme.background }]}>
+      <AuthAmbientBackdrop />
+
       <Pressable
         onPress={() => {
           triggerHaptic('light');
@@ -178,8 +159,8 @@ const AuthBackdrop = memo(function AuthBackdrop({
           Shadow.card,
           {
             top: Math.max(insets.top + 12, 16),
-            backgroundColor: theme.card,
-            borderColor: isDark ? '#253044' : '#E2E8F0',
+            backgroundColor: isDark ? 'rgba(20, 27, 45, 0.88)' : 'rgba(255, 255, 255, 0.92)',
+            borderColor: isDark ? 'rgba(56, 189, 248, 0.28)' : 'rgba(148, 163, 184, 0.3)',
           },
           pressed && styles.pressedScale,
         ]}>
@@ -223,6 +204,7 @@ const AuthCard = memo(function AuthCard({
 }) {
   const isDark = useIsDark();
   const theme = useTheme();
+  const gradient = useBrandGradient();
 
   return (
     <View
@@ -230,126 +212,26 @@ const AuthCard = memo(function AuthCard({
         styles.socialCard,
         compact && styles.socialCardCompact,
         Shadow.floating,
+        Platform.OS === 'web'
+          ? ({
+              backdropFilter: 'blur(20px)',
+              WebkitBackdropFilter: 'blur(20px)',
+            } as unknown as ViewStyle)
+          : null,
         {
-          backgroundColor: theme.card,
-          borderColor: isDark ? '#253044' : '#E2E8F0',
-          shadowOpacity: isDark ? 0.28 : 0.07,
+          backgroundColor: isDark ? 'rgba(20, 25, 36, 0.90)' : 'rgba(255, 255, 255, 0.92)',
+          borderColor: isDark ? 'rgba(56, 189, 248, 0.22)' : 'rgba(255, 255, 255, 0.85)',
+          shadowColor: isDark ? '#000000' : theme.accent,
+          shadowOpacity: isDark ? 0.36 : 0.1,
         },
       ]}>
+      <LinearGradient
+        colors={[gradient[0], '#F472B6', gradient[1]]}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 1, y: 0 }}
+        style={styles.cardTopShimmer}
+      />
       {children}
-    </View>
-  );
-});
-
-const DesktopBrandShowcase = memo(function DesktopBrandShowcase({
-  isCloudSyncEnabled,
-  studentCount,
-  teacherCount,
-}: {
-  isCloudSyncEnabled: boolean;
-  studentCount: number;
-  teacherCount: number;
-}) {
-  const theme = useTheme();
-  const isDark = useIsDark();
-
-  return (
-    <View style={styles.showcaseWrap}>
-      <View style={styles.showcaseBrandRow}>
-        <BrandLogo size={62} detailed />
-
-        <View
-          style={[
-            styles.showcaseBadgePill,
-            {
-              backgroundColor: theme.accentSoft,
-              borderColor: `${theme.accent}30`,
-            },
-          ]}>
-          <Ionicons name="sparkles" size={13} color={theme.accent} />
-          <Text style={[styles.showcaseBadgeText, { color: theme.accentText }]}>
-            Mạng Xã Hội Lớp Học · THPT FPT
-          </Text>
-        </View>
-      </View>
-
-      <View style={styles.showcaseHeadlineBlock}>
-        <Text style={[styles.showcaseHeadline, { color: theme.text }]}>Lớp 10T4</Text>
-        <Text style={[styles.showcaseSubtitle, { color: theme.textSecondary }]}>
-          Kết nối lớp học hiện đại — Bảng tin tức thì, Kho ảnh Google Drive, Tìm kiếm thông minh
-          và Kho Lưu Trữ cá nhân.
-        </Text>
-      </View>
-
-      <View style={styles.showcaseFeaturesList}>
-        {DESKTOP_SHOWCASE_FEATURES.map((feat) => {
-          const iconBg =
-            feat.tint === 'accent'
-              ? theme.accentSoft
-              : feat.tint === 'purple'
-                ? theme.purpleSoft
-                : theme.successSoft;
-          const iconFg =
-            feat.tint === 'accent'
-              ? theme.accent
-              : feat.tint === 'purple'
-                ? theme.purple
-                : theme.success;
-
-          return (
-            <View key={feat.title} style={styles.showcaseFeatureRow}>
-              <View style={[styles.showcaseFeatureIcon, { backgroundColor: iconBg }]}>
-                <Ionicons name={feat.icon} size={18} color={iconFg} />
-              </View>
-              <View style={styles.showcaseFeatureTextWrap}>
-                <Text style={[styles.showcaseFeatureTitle, { color: theme.text }]}>
-                  {feat.title}
-                </Text>
-                <Text style={[styles.showcaseFeatureDesc, { color: theme.textSecondary }]}>
-                  {feat.description}
-                </Text>
-              </View>
-            </View>
-          );
-        })}
-      </View>
-
-      <View style={styles.statusPillRow}>
-        <View
-          style={[
-            styles.statusPill,
-            {
-              backgroundColor: theme.card,
-              borderColor: isDark ? '#253044' : '#E2E8F0',
-            },
-          ]}>
-          <View
-            style={[
-              styles.liveDot,
-              { backgroundColor: isCloudSyncEnabled ? theme.success : theme.warning },
-            ]}
-          />
-          <Text style={[styles.statusPillText, { color: theme.textSecondary }]}>
-            {isCloudSyncEnabled ? 'Đồng bộ Cloud trực tuyến' : 'Chế độ cục bộ'}
-          </Text>
-        </View>
-
-        {studentCount > 0 || teacherCount > 0 ? (
-          <View
-            style={[
-              styles.statusPill,
-              {
-                backgroundColor: theme.card,
-                borderColor: isDark ? '#253044' : '#E2E8F0',
-              },
-            ]}>
-            <Ionicons name="people-outline" size={12} color={theme.accent} />
-            <Text style={[styles.statusPillText, { color: theme.textSecondary }]}>
-              {studentCount} HS · {teacherCount} GV
-            </Text>
-          </View>
-        ) : null}
-      </View>
     </View>
   );
 });
@@ -359,51 +241,22 @@ const BrandHeroHeader = memo(function BrandHeroHeader({
   studentCount,
   teacherCount,
   subtitle,
+  mood = 'idle',
 }: {
   isCloudSyncEnabled: boolean;
   studentCount: number;
   teacherCount: number;
   subtitle?: string;
+  mood?: AuthMascotMood;
 }) {
-  const theme = useTheme();
-  const isDark = useIsDark();
-
   return (
-    <View style={styles.brandHeader}>
-      <View style={styles.brandBadgeRow}>
-        <BrandLogo size={48} detailed />
-        <View style={styles.brandTitleWrap}>
-          <View style={styles.mobileTitleLine}>
-            <Text style={[styles.brandTitle, { color: theme.text }]}>Lớp 10T4</Text>
-            <View
-              style={[
-                styles.mobileLiveBadge,
-                {
-                  backgroundColor: theme.card,
-                  borderColor: isDark ? '#253044' : '#E2E8F0',
-                },
-              ]}>
-              <View
-                style={[
-                  styles.liveDot,
-                  { backgroundColor: isCloudSyncEnabled ? theme.success : theme.warning },
-                ]}
-              />
-              <Text style={[styles.mobileLiveBadgeText, { color: theme.textSecondary }]}>
-                {studentCount > 0 || teacherCount > 0
-                  ? `${studentCount} HS · ${teacherCount} GV`
-                  : isCloudSyncEnabled
-                    ? 'Trực tuyến'
-                    : 'Cục bộ'}
-              </Text>
-            </View>
-          </View>
-          <Text style={[styles.brandSubtitle, { color: theme.textSecondary }]} numberOfLines={1}>
-            {subtitle ?? 'Mạng Xã Hội Lớp Học · THPT FPT'}
-          </Text>
-        </View>
-      </View>
-    </View>
+    <AuthCuteMobileHeader
+      mood={mood}
+      isCloudSyncEnabled={isCloudSyncEnabled}
+      studentCount={studentCount}
+      teacherCount={teacherCount}
+      customCaption={subtitle}
+    />
   );
 });
 
@@ -425,6 +278,8 @@ type StyledInputProps = {
   hint?: string;
   rightElement?: ReactNode;
   editable?: boolean;
+  onFocus?: () => void;
+  onBlur?: () => void;
 };
 
 const AuthInput = memo(function AuthInput({
@@ -445,6 +300,8 @@ const AuthInput = memo(function AuthInput({
   hint,
   rightElement,
   editable = true,
+  onFocus,
+  onBlur,
 }: StyledInputProps) {
   const theme = useTheme();
   const isDark = useIsDark();
@@ -499,8 +356,14 @@ const AuthInput = memo(function AuthInput({
           returnKeyType={returnKeyType}
           onSubmitEditing={onSubmitEditing}
           editable={editable}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
+          onFocus={() => {
+            setFocused(true);
+            onFocus?.();
+          }}
+          onBlur={() => {
+            setFocused(false);
+            onBlur?.();
+          }}
           style={[styles.textInput, { color: theme.text }]}
         />
         {secure && onToggleShowPassword ? (
@@ -758,26 +621,16 @@ function useLiveIdAvailability(loginId: string, kind: RegisterKind) {
 
 function LoadingGateView() {
   const theme = useTheme();
-  const gradient = useBrandGradient();
 
   return (
     <AuthBackdrop>
       <FadeIn index={0}>
         <AuthCard>
           <View style={styles.loadingCardInner}>
-            <LinearGradient
-              colors={gradient}
-              start={{ x: 0, y: 0 }}
-              end={{ x: 1, y: 1 }}
-              style={[styles.loadingLogoOrb, Shadow.card]}>
-              <Text style={styles.loadingLogoText}>10T4</Text>
-            </LinearGradient>
-            <ActivityIndicator size="large" color={theme.accent} style={styles.loadingSpinner} />
+            <AuthCuteLoadingBadge />
+            <ActivityIndicator size="small" color={theme.accent} style={styles.loadingSpinner} />
             <Text style={[styles.loadingTitle, { color: theme.text }]}>
-              Đang kết nối phiên đăng nhập lớp 10T4...
-            </Text>
-            <Text style={[styles.loadingSubtitle, { color: theme.textMuted }]}>
-              Đồng bộ bảo mật tài khoản & dữ liệu trực tuyến
+              Đang mở cửa lớp 10T4... ✨
             </Text>
           </View>
         </AuthCard>
@@ -1981,6 +1834,7 @@ function MainAuthPortal() {
 
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [focusedField, setFocusedField] = useState<'none' | 'identifier' | 'password'>('none');
   // Invisible Shield v3 Honeypot decoy field (humans never see or focus it; bots autofill it)
   const [authHpTrap, setAuthHpTrap] = useState('');
 
@@ -2214,6 +2068,18 @@ function MainAuthPortal() {
   const identifierIsEmail = loginIdentifier.includes('@');
   const prefillForgotEmail = identifierIsEmail ? loginIdentifier.trim() : '';
   const anyOAuthBusy = oauthBusyProvider !== null || auth.busy;
+  const activePasswordVisible =
+    subView === 'login' ? showLoginPw : showRegPw || showRegConfirmPw || showRegAccessCode;
+  const mascotMood: AuthMascotMood =
+    submitting || anyOAuthBusy
+      ? 'excited'
+      : focusedField === 'password'
+        ? activePasswordVisible
+          ? 'peek'
+          : 'shy'
+        : focusedField === 'identifier'
+          ? 'curious'
+          : 'idle';
 
   const cardContent = (
     <>
@@ -2293,10 +2159,6 @@ function MainAuthPortal() {
               )}
               <Text style={styles.githubButtonText}>Tiếp tục với GitHub</Text>
             </Pressable>
-
-            <Text style={[styles.oauthMicroCaption, { color: theme.textMuted }]}>
-              1 chạm vào ngay · Tài khoản mới tự mở bước tạo hồ sơ
-            </Text>
 
             {oauthNotEnabledName ? (
               <InlineCallout
@@ -2468,6 +2330,8 @@ function MainAuthPortal() {
                 keyboardType={identifierIsEmail ? 'email-address' : 'default'}
                 autoCapitalize="none"
                 autoComplete="username"
+                onFocus={() => setFocusedField('identifier')}
+                onBlur={() => setFocusedField((prev) => (prev === 'identifier' ? 'none' : prev))}
               />
 
               <AuthInput
@@ -2489,6 +2353,8 @@ function MainAuthPortal() {
                 autoComplete="password"
                 returnKeyType="done"
                 onSubmitEditing={handleLogin}
+                onFocus={() => setFocusedField('password')}
+                onBlur={() => setFocusedField((prev) => (prev === 'password' ? 'none' : prev))}
                 rightElement={
                   <Pressable
                     onPress={() => switchSubView('forgot')}
@@ -2618,12 +2484,13 @@ function MainAuthPortal() {
                 keyboardType="email-address"
                 autoCapitalize="none"
                 autoComplete="email"
+                onFocus={() => setFocusedField('identifier')}
+                onBlur={() => setFocusedField((prev) => (prev === 'identifier' ? 'none' : prev))}
                 error={
                   regEmail.trim().length > 3 && !isValidEmail(regEmail)
                     ? 'Định dạng Gmail chưa hợp lệ.'
                     : null
                 }
-                hint="Dùng để đăng nhập, đồng bộ đa thiết bị & khôi phục mật khẩu riêng tư."
               />
 
               <View style={styles.fieldWithMeter}>
@@ -2640,6 +2507,8 @@ function MainAuthPortal() {
                   showPassword={showRegPw}
                   onToggleShowPassword={() => setShowRegPw((v) => !v)}
                   autoComplete="new-password"
+                  onFocus={() => setFocusedField('password')}
+                  onBlur={() => setFocusedField((prev) => (prev === 'password' ? 'none' : prev))}
                 />
                 <PasswordStrengthMeter password={regPassword} />
               </View>
@@ -2657,6 +2526,8 @@ function MainAuthPortal() {
                 showPassword={showRegConfirmPw}
                 onToggleShowPassword={() => setShowRegConfirmPw((v) => !v)}
                 autoComplete="new-password"
+                onFocus={() => setFocusedField('password')}
+                onBlur={() => setFocusedField((prev) => (prev === 'password' ? 'none' : prev))}
                 error={
                   regConfirmPassword.length > 0 &&
                   regPassword.trim() !== regConfirmPassword.trim()
@@ -2804,7 +2675,8 @@ function MainAuthPortal() {
                     secure
                     showPassword={showRegAccessCode}
                     onToggleShowPassword={() => setShowRegAccessCode((v) => !v)}
-                    hint="Xác thực trên máy chủ — chỉ Giáo viên có mã mời hợp lệ mới đăng ký được."
+                    onFocus={() => setFocusedField('password')}
+                    onBlur={() => setFocusedField((prev) => (prev === 'password' ? 'none' : prev))}
                   />
                 </>
               )}
@@ -2886,7 +2758,8 @@ function MainAuthPortal() {
       {isDesktopSplit ? (
         <>
           <FadeIn index={0} style={styles.desktopShowcaseCol}>
-            <DesktopBrandShowcase
+            <AuthCuteDesktopStage
+              mood={mascotMood}
               isCloudSyncEnabled={auth.isCloudSyncEnabled}
               studentCount={auth.studentAccountCount}
               teacherCount={auth.teacherAccountCount}
@@ -2895,15 +2768,13 @@ function MainAuthPortal() {
 
           <FadeIn index={1} style={styles.desktopCardCol}>
             <AuthCard>{cardContent}</AuthCard>
-            <Text style={[styles.footerNote, { color: theme.textMuted }]}>
-              Bảo mật chuẩn Supabase Auth · Tên & ảnh cập nhật trực tiếp toàn lớp 10T4
-            </Text>
           </FadeIn>
         </>
       ) : (
         <>
           <FadeIn index={0}>
-            <BrandHeroHeader
+            <AuthCuteMobileHeader
+              mood={mascotMood}
               isCloudSyncEnabled={auth.isCloudSyncEnabled}
               studentCount={auth.studentAccountCount}
               teacherCount={auth.teacherAccountCount}
@@ -2912,12 +2783,6 @@ function MainAuthPortal() {
 
           <FadeIn index={1}>
             <AuthCard compact>{cardContent}</AuthCard>
-          </FadeIn>
-
-          <FadeIn index={2}>
-            <Text style={[styles.footerNote, { color: theme.textMuted }]}>
-              Bảo mật chuẩn Supabase Auth · Tên & ảnh cập nhật trực tiếp toàn lớp 10T4
-            </Text>
           </FadeIn>
         </>
       )}
@@ -2959,6 +2824,8 @@ export function AuthGate({ children }: { children: ReactNode }) {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
+    overflow: 'hidden',
+    position: 'relative',
   },
   flex: {
     flex: 1,
@@ -3008,150 +2875,25 @@ const styles = StyleSheet.create({
     flexShrink: 0,
     gap: 12,
   },
-  showcaseWrap: {
-    gap: 18,
-  },
-  showcaseBrandRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 12,
-  },
-  showcaseBadgePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: Radius.pill,
-    borderWidth: 1,
-  },
-  showcaseBadgeText: {
-    fontSize: 12.5,
-    fontWeight: '800',
-  },
-  showcaseHeadlineBlock: {
-    gap: 10,
-  },
-  showcaseHeadline: {
-    fontSize: 38,
-    lineHeight: 44,
-    fontWeight: '900',
-    letterSpacing: -1.1,
-  },
-  showcaseSubtitle: {
-    fontSize: 15.5,
-    lineHeight: 23,
-    fontWeight: '500',
-  },
-  showcaseFeaturesList: {
-    gap: 14,
-    marginTop: 4,
-  },
-  showcaseFeatureRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 13,
-  },
-  showcaseFeatureIcon: {
-    width: 36,
-    height: 36,
-    borderRadius: 11,
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-  },
-  showcaseFeatureTextWrap: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  showcaseFeatureTitle: {
-    fontSize: 14.5,
-    fontWeight: '800',
-    letterSpacing: -0.1,
-  },
-  showcaseFeatureDesc: {
-    fontSize: 13,
-    lineHeight: 18,
-    fontWeight: '500',
-  },
-  brandHeader: {
-    gap: 8,
-    paddingHorizontal: 2,
-    paddingRight: 48,
-  },
-  brandBadgeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-  },
-  brandTitleWrap: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  mobileTitleLine: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  brandTitle: {
-    fontSize: 20,
-    fontWeight: '900',
-    letterSpacing: -0.4,
-  },
-  brandSubtitle: {
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  mobileLiveBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: Radius.pill,
-    borderWidth: 1,
-  },
-  mobileLiveBadgeText: {
-    fontSize: 10.5,
-    fontWeight: '700',
-  },
-  statusPillRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 2,
-  },
-  statusPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 11,
-    paddingVertical: 5,
-    borderRadius: Radius.pill,
-    borderWidth: 1,
-  },
-  liveDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 3.5,
-  },
-  statusPillText: {
-    fontSize: 11.5,
-    fontWeight: '700',
-  },
   socialCard: {
-    borderRadius: 24,
+    borderRadius: 26,
     borderWidth: 1,
     padding: 24,
+    paddingTop: 26,
     overflow: 'hidden',
+    position: 'relative',
   },
   socialCardCompact: {
-    borderRadius: 22,
+    borderRadius: 24,
     padding: 20,
+    paddingTop: 22,
+  },
+  cardTopShimmer: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: 3.5,
   },
   topBannerSpacing: {
     marginBottom: 12,
@@ -3159,20 +2901,7 @@ const styles = StyleSheet.create({
   loadingCardInner: {
     alignItems: 'center',
     paddingVertical: 28,
-    gap: 10,
-  },
-  loadingLogoOrb: {
-    width: 60,
-    height: 60,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  loadingLogoText: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '900',
-    letterSpacing: 0.5,
+    gap: 12,
   },
   loadingSpinner: {
     marginTop: 8,
@@ -3182,11 +2911,6 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     textAlign: 'center',
     marginTop: 4,
-  },
-  loadingSubtitle: {
-    fontSize: 13,
-    fontWeight: '500',
-    textAlign: 'center',
   },
   oauthHeroSection: {
     gap: 8,
@@ -3224,13 +2948,6 @@ const styles = StyleSheet.create({
     fontSize: 14.5,
     fontWeight: '700',
     letterSpacing: 0.1,
-  },
-  oauthMicroCaption: {
-    fontSize: 11,
-    lineHeight: 15,
-    textAlign: 'center',
-    fontWeight: '500',
-    marginTop: 1,
   },
   dividerRow: {
     flexDirection: 'row',
@@ -3603,12 +3320,6 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     marginTop: 12,
     paddingTop: 6,
-  },
-  footerNote: {
-    fontSize: 11.5,
-    fontWeight: '500',
-    textAlign: 'center',
-    paddingHorizontal: 8,
   },
   pressedScale: {
     opacity: 0.92,
