@@ -86,6 +86,8 @@ export type PersistedState = {
   deletedItemIds?: Record<string, string>;
   /** Dấu thời gian ISO lần reset toàn bộ tài khoản gần nhất (ngăn tài khoản cũ hồi sinh từ thiết bị khác). */
   accountsResetAt?: string | null;
+  /** Dấu thời gian ISO lần reset bảng tin/tin nhắn/bài đăng gần nhất (ngăn bài cũ hồi sinh từ cache, giữ nguyên tài khoản). */
+  contentResetAt?: string | null;
 };
 
 export type StudentInput = {

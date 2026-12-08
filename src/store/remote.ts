@@ -110,6 +110,7 @@ function getLegacyTemplate(): PersistedState {
       deletedDriveFileIds: {},
       deletedItemIds: {},
       accountsResetAt: null,
+      contentResetAt: null,
       seating: { ...base.seating, seats: {}, updatedAt: '' },
     };
   }
@@ -180,6 +181,7 @@ export function stripForSharedSync(state: PersistedState): Record<string, unknow
     deletedDriveFileIds: state.deletedDriveFileIds ?? {},
     deletedItemIds: state.deletedItemIds ?? {},
     accountsResetAt: state.accountsResetAt ?? null,
+    contentResetAt: state.contentResetAt ?? null,
   };
 }
 
@@ -1077,29 +1079,61 @@ export function mergeClassStates(
   const remoteResetNewer = remoteResetMs > localResetMs;
   const localResetNewer = localResetMs > remoteResetMs;
 
+  const remoteContentResetMs = ts(r.contentResetAt);
+  const localContentResetMs = ts(l.contentResetAt);
+  const effectiveContentResetMs = Math.max(remoteContentResetMs, localContentResetMs);
+  const effectiveContentResetAt =
+    effectiveContentResetMs > 0
+      ? remoteContentResetMs >= localContentResetMs
+        ? (r.contentResetAt ?? null)
+        : (l.contentResetAt ?? null)
+      : null;
+
+  const remoteContentResetNewer = remoteContentResetMs > localContentResetMs;
+  const localContentResetNewer = localContentResetMs > remoteContentResetMs;
+  const contentCutoffMs = Math.max(effectiveResetMs, effectiveContentResetMs);
+
   const deletedStudentIds = mergeTombstones(r.deletedStudentIds, l.deletedStudentIds);
   const deletedTeacherIds = mergeTombstones(r.deletedTeacherIds, l.deletedTeacherIds);
   const deletedDriveFileIds = mergeTombstones(r.deletedDriveFileIds, l.deletedDriveFileIds);
   const deletedItemIds = mergeTombstones(r.deletedItemIds, l.deletedItemIds);
 
-  // When one side has a strictly newer `accountsResetAt`, discard the older side's
-  // stale account-scoped slices so pre-reset accounts/entries/votes can NEVER resurrect.
+  // When one side has a strictly newer `accountsResetAt` or `contentResetAt`, discard
+  // the older side's stale slices so pre-reset items can NEVER resurrect from local cache.
   const rStudentsIn = localResetNewer ? [] : r.students;
   const lStudentsIn = remoteResetNewer ? [] : l.students;
   const rTeachersIn = localResetNewer ? [] : (r.registeredTeachers ?? []);
   const lTeachersIn = remoteResetNewer ? [] : (l.registeredTeachers ?? []);
-  const rEntriesIn = localResetNewer ? [] : r.entries;
-  const lEntriesIn = remoteResetNewer ? [] : l.entries;
+  const rEntriesIn = localResetNewer || localContentResetNewer ? [] : r.entries;
+  const lEntriesIn = remoteResetNewer || remoteContentResetNewer ? [] : l.entries;
   const rAttendanceIn = localResetNewer ? {} : r.attendance;
   const lAttendanceIn = remoteResetNewer ? {} : l.attendance;
   const rDutyLogsIn = localResetNewer ? {} : (r.dutyLogs ?? {});
   const lDutyLogsIn = remoteResetNewer ? {} : (l.dutyLogs ?? {});
   const rFundPaidIn = localResetNewer ? {} : r.fundPaid;
   const lFundPaidIn = remoteResetNewer ? {} : l.fundPaid;
-  const rKudosIn = localResetNewer ? [] : r.kudos;
-  const lKudosIn = remoteResetNewer ? [] : l.kudos;
-  const rPollsIn = localResetNewer ? r.polls.map((p) => ({ ...p, votes: {} })) : r.polls;
-  const lPollsIn = remoteResetNewer ? l.polls.map((p) => ({ ...p, votes: {} })) : l.polls;
+  const rKudosIn = localResetNewer || localContentResetNewer ? [] : r.kudos;
+  const lKudosIn = remoteResetNewer || remoteContentResetNewer ? [] : l.kudos;
+  const rAnnouncementsIn = localContentResetNewer ? [] : r.announcements;
+  const lAnnouncementsIn = remoteContentResetNewer ? [] : l.announcements;
+  const rTasksIn = localContentResetNewer ? [] : r.tasks;
+  const lTasksIn = remoteContentResetNewer ? [] : l.tasks;
+  const rResourcesIn = localContentResetNewer ? [] : r.resources;
+  const lResourcesIn = remoteContentResetNewer ? [] : l.resources;
+  const rFeedbackIn = localContentResetNewer ? [] : r.feedback;
+  const lFeedbackIn = remoteContentResetNewer ? [] : l.feedback;
+  const rFundTxIn = localContentResetNewer ? [] : r.fundTransactions;
+  const lFundTxIn = remoteContentResetNewer ? [] : l.fundTransactions;
+  const rPollsIn = localContentResetNewer
+    ? []
+    : localResetNewer
+      ? r.polls.map((p) => ({ ...p, votes: {} }))
+      : r.polls;
+  const lPollsIn = remoteContentResetNewer
+    ? []
+    : remoteResetNewer
+      ? l.polls.map((p) => ({ ...p, votes: {} }))
+      : l.polls;
 
   const mergedStudents = mergeStudents(rStudentsIn, lStudentsIn, deletedStudentIds, prefer);
   const students =
@@ -1131,47 +1165,86 @@ export function mergeClassStates(
     prefer,
   );
   const entries =
-    effectiveResetMs > 0
+    contentCutoffMs > 0
       ? mergedEntries.filter(
-          (e) => Math.max(ts(e.updatedAt), ts(e.createdAt)) >= effectiveResetMs,
+          (e) => Math.max(ts(e.updatedAt), ts(e.createdAt)) >= contentCutoffMs,
         )
       : mergedEntries;
 
-  const announcements = mergeAnnouncements(
-    r.announcements,
-    l.announcements,
+  const mergedAnnouncements = mergeAnnouncements(
+    rAnnouncementsIn,
+    lAnnouncementsIn,
     deletedItemIds,
     deletedDriveFileIds,
     prefer,
   );
-  const polls = mergePolls(rPollsIn, lPollsIn, deletedItemIds, prefer);
-  const tasks = mergeTasks(r.tasks, l.tasks, deletedItemIds, deletedDriveFileIds, prefer);
+  const announcements =
+    effectiveContentResetMs > 0
+      ? mergedAnnouncements.filter(
+          (a) => Math.max(ts(a.updatedAt), ts(a.createdAt)) >= effectiveContentResetMs,
+        )
+      : mergedAnnouncements;
+
+  const mergedPolls = mergePolls(rPollsIn, lPollsIn, deletedItemIds, prefer);
+  const polls =
+    effectiveContentResetMs > 0
+      ? mergedPolls.filter((p) => ts(p.createdAt) >= effectiveContentResetMs)
+      : mergedPolls;
+
+  const mergedTasks = mergeTasks(
+    rTasksIn,
+    lTasksIn,
+    deletedItemIds,
+    deletedDriveFileIds,
+    prefer,
+  );
+  const tasks =
+    effectiveContentResetMs > 0
+      ? mergedTasks.filter((t) => ts(t.createdAt) >= effectiveContentResetMs)
+      : mergedTasks;
+
   const mergedKudos = mergeKudos(rKudosIn, lKudosIn, deletedStudentIds, deletedItemIds, prefer);
   const kudos =
-    effectiveResetMs > 0
-      ? mergedKudos.filter((k) => ts(k.createdAt) >= effectiveResetMs)
+    contentCutoffMs > 0
+      ? mergedKudos.filter((k) => ts(k.createdAt) >= contentCutoffMs)
       : mergedKudos;
-  const resources = mergeResources(
-    r.resources,
-    l.resources,
+
+  const mergedResources = mergeResources(
+    rResourcesIn,
+    lResourcesIn,
     deletedItemIds,
     deletedDriveFileIds,
     prefer,
   );
-  const feedback = mergeFeedback(r.feedback, l.feedback, deletedItemIds, prefer);
-  const fundTransactions = mergeFundTransactions(
-    r.fundTransactions,
-    l.fundTransactions,
+  const resources =
+    effectiveContentResetMs > 0
+      ? mergedResources.filter((res) => ts(res.createdAt) >= effectiveContentResetMs)
+      : mergedResources;
+
+  const mergedFeedback = mergeFeedback(rFeedbackIn, lFeedbackIn, deletedItemIds, prefer);
+  const feedback =
+    effectiveContentResetMs > 0
+      ? mergedFeedback.filter((f) => ts(f.createdAt) >= effectiveContentResetMs)
+      : mergedFeedback;
+
+  const mergedFundTransactions = mergeFundTransactions(
+    rFundTxIn,
+    lFundTxIn,
     deletedItemIds,
     prefer,
   );
+  const fundTransactions =
+    effectiveContentResetMs > 0
+      ? mergedFundTransactions.filter((tx) => ts(tx.createdAt) >= effectiveContentResetMs)
+      : mergedFundTransactions;
+
   const mergedActivityLog = mergeActivityLog(
-    localResetNewer ? [] : r.activityLog,
-    remoteResetNewer ? [] : l.activityLog,
+    localResetNewer || localContentResetNewer ? [] : r.activityLog,
+    remoteResetNewer || remoteContentResetNewer ? [] : l.activityLog,
   );
   const activityLog =
-    effectiveResetMs > 0
-      ? mergedActivityLog.filter((item) => ts(item.createdAt) >= effectiveResetMs)
+    contentCutoffMs > 0
+      ? mergedActivityLog.filter((item) => ts(item.createdAt) >= contentCutoffMs)
       : mergedActivityLog;
   const attendance = mergeAttendance(rAttendanceIn, lAttendanceIn, deletedStudentIds, prefer);
   const dutyLogs = mergeDutyLogs(rDutyLogsIn, lDutyLogsIn, deletedStudentIds, prefer);
@@ -1314,6 +1387,7 @@ export function mergeClassStates(
     deletedDriveFileIds,
     deletedItemIds,
     accountsResetAt: effectiveResetAt,
+    contentResetAt: effectiveContentResetAt,
   };
 }
 

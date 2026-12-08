@@ -99,6 +99,7 @@ export function freshState(): PersistedState {
     deletedDriveFileIds: {},
     deletedItemIds: {},
     accountsResetAt: null,
+    contentResetAt: null,
   });
 }
 
@@ -439,6 +440,10 @@ export function hydrateState(parsed: Partial<PersistedState> | null | undefined)
     accountsResetAt:
       typeof parsed.accountsResetAt === 'string' && parsed.accountsResetAt.trim()
         ? parsed.accountsResetAt.trim()
+        : null,
+    contentResetAt:
+      typeof parsed.contentResetAt === 'string' && parsed.contentResetAt.trim()
+        ? parsed.contentResetAt.trim()
         : null,
   });
 }

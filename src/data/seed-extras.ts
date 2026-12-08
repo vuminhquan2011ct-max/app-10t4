@@ -3,7 +3,6 @@
  * timetable, duty roster) plus quick achievement templates.
  */
 
-import { createId } from '@/lib/utils';
 import type {
   Announcement,
   ClassResource,
@@ -21,16 +20,6 @@ import type {
   Student,
 } from '@/types/models';
 
-function pad(value: number): string {
-  return value < 10 ? `0${value}` : String(value);
-}
-
-function isoOffset(daysFromToday: number): string {
-  const date = new Date();
-  date.setDate(date.getDate() + daysFromToday);
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
 export const DEFAULT_DUTY_ROSTER: DutyRoster = {
   '2': 'Tổ 1',
   '3': 'Tổ 2',
@@ -43,123 +32,14 @@ export const DEFAULT_DUTY_ROSTER: DutyRoster = {
 export const DEFAULT_FUND_CYCLE_LABEL = 'Quỹ học kỳ I · 2026';
 export const DEFAULT_FUND_CYCLE_AMOUNT = 100_000;
 
-export function buildInitialAnnouncements(teacherName = 'Ngô Vũ Hảo'): Announcement[] {
-  const now = new Date().toISOString();
-  return [
-    {
-      id: createId('ann'),
-      title: 'Chào mừng đến với Ứng dụng Quản lý Lớp 10T4',
-      content:
-        'Các bạn nhớ cập nhật thành tích, điểm danh nhận Xu & làm Nhiệm vụ mỗi ngày để mở khóa bộ Sticker Hiếm - Thần Thoại 10T4 nhé!',
-      tag: 'important',
-      eventDate: isoOffset(1),
-      pinned: true,
-      likes: 14,
-      author: teacherName,
-      authorRole: 'teacher',
-      createdAt: now,
-    },
-    {
-      id: createId('ann'),
-      title: 'Dặn dò ôn tập kiểm tra 15 phút Hàm số bậc hai',
-      content:
-        'Các em lớp 10T4 ôn kỹ phần đỉnh parabol, trục đối xứng và bài tập ứng dụng thực tế trang 42–45 SGK. Chuẩn bị đầy đủ máy tính cầm tay cho tiết Toán thứ 4 nhé!',
-      tag: 'subject',
-      eventDate: isoOffset(3),
-      pinned: false,
-      likes: 11,
-      author: 'Cô Nguyễn Minh Anh',
-      subject: 'Toán học',
-      authorRole: 'subject_teacher',
-      createdAt: now,
-    },
-    {
-      id: createId('ann'),
-      title: 'Lịch nộp sản phẩm dự án Mini-Python & AI',
-      content:
-        'Mỗi nhóm hoàn thiện slide demo và mã nguồn Python trước tiết Lab thứ 4. Nhóm nào sáng tạo và trình bày tốt sẽ được cộng điểm thưởng trực tiếp vào cột thực hành!',
-      tag: 'subject',
-      eventDate: isoOffset(5),
-      pinned: false,
-      likes: 8,
-      author: 'Thầy Trần Hoàng Nam',
-      subject: 'Tin học & AI',
-      authorRole: 'subject_teacher',
-      createdAt: now,
-    },
-    {
-      id: createId('ann'),
-      title: 'Chuẩn bị tiết mục văn nghệ & làm báo tường',
-      content:
-        'Các tổ tập hợp ý tưởng và phân công tập luyện sau giờ học chiều thứ 4 tại phòng sinh hoạt chung. Bạn nào tham gia nhớ ghi hoạt động để được cộng điểm thi đua.',
-      tag: 'event',
-      eventDate: isoOffset(7),
-      pinned: false,
-      likes: 9,
-      author: teacherName,
-      authorRole: 'teacher',
-      createdAt: now,
-    },
-    {
-      id: createId('ann'),
-      title: 'Ôn tập kiểm tra giữa kỳ môn Toán & Tin học',
-      content:
-        'Lớp phó học tập sẽ tổng hợp bộ đề cương ôn tập trong tuần này. Khuyến khích các nhóm học tập hỗ trợ nhau trước kỳ kiểm tra.',
-      tag: 'exam',
-      eventDate: isoOffset(12),
-      pinned: false,
-      likes: 7,
-      author: teacherName,
-      authorRole: 'teacher',
-      createdAt: now,
-    },
-  ];
+/** Khởi tạo trống để trang bảng tin luôn sạch, học sinh & giáo viên tự đăng mới từ đầu. */
+export function buildInitialAnnouncements(_teacherName = 'Ngô Vũ Hảo'): Announcement[] {
+  return [];
 }
 
+/** Khởi tạo sổ quỹ trống (không tạo giao dịch mẫu). */
 export function buildInitialFund(): FundTransaction[] {
-  const now = new Date().toISOString();
-  return [
-    {
-      id: createId('fnd'),
-      title: 'Thu quỹ lớp đầu học kỳ',
-      kind: 'income',
-      category: 'dues',
-      amount: 1_500_000,
-      date: isoOffset(-14),
-      note: 'Đợt thu đầu năm học 2026 - 2027',
-      createdAt: now,
-    },
-    {
-      id: createId('fnd'),
-      title: 'Photo đề cương ôn tập giữa kỳ',
-      kind: 'expense',
-      category: 'printing',
-      amount: 185_000,
-      date: isoOffset(-6),
-      note: 'Tài liệu môn Toán, Văn, Anh cho cả lớp',
-      createdAt: now,
-    },
-    {
-      id: createId('fnd'),
-      title: 'Mua vật dụng trang trí bảng tin lớp',
-      kind: 'expense',
-      category: 'supplies',
-      amount: 240_000,
-      date: isoOffset(-3),
-      note: 'Giấy màu, bút dạ, khung ảnh kỷ niệm 10T4',
-      createdAt: now,
-    },
-    {
-      id: createId('fnd'),
-      title: 'Thưởng phong trào thi đua tháng',
-      kind: 'income',
-      category: 'activity',
-      amount: 300_000,
-      date: isoOffset(-1),
-      note: 'Giải thưởng thi đua nền nếp từ Đoàn trường',
-      createdAt: now,
-    },
-  ];
+  return [];
 }
 
 export function buildInitialSchedule(): ScheduleSlot[] {
@@ -264,150 +144,29 @@ export const ENTRY_TEMPLATES: EntryTemplate[] = [
   },
 ];
 
-export function buildInitialPolls(teacherName = 'Ngô Vũ Hảo'): Poll[] {
-  const now = new Date().toISOString();
-  return [
-    {
-      id: createId('pol'),
-      question: 'Chọn hoạt động ngoại khóa cuối kỳ cho lớp 10T4?',
-      description: 'Mỗi thành viên bỏ 1 phiếu để ban cán sự chốt kế hoạch sớm.',
-      options: [
-        { id: 'opt_1', label: 'Dã ngoại & Team Building công viên' },
-        { id: 'opt_2', label: 'Giải thể thao giao hữu + Liên hoan' },
-        { id: 'opt_3', label: 'Workshop STEM & Xem phim cùng lớp' },
-      ],
-      votes: {},
-      closed: false,
-      deadline: isoOffset(10),
-      author: teacherName,
-      createdAt: now,
-    },
-    {
-      id: createId('pol'),
-      question: 'Khung giờ học nhóm ôn tập Toán & Tin học?',
-      description: 'Đội ngũ học sinh khá giỏi sẽ hỗ trợ giải đề cương.',
-      options: [
-        { id: 'opt_a', label: 'Chiều Thứ 4 (16:30 – 18:00)' },
-        { id: 'opt_b', label: 'Sáng Thứ 7 (08:30 – 10:30)' },
-        { id: 'opt_c', label: 'Học online tối Chủ nhật' },
-      ],
-      votes: {},
-      closed: false,
-      deadline: isoOffset(5),
-      author: teacherName,
-      createdAt: now,
-    },
-  ];
+/** Khởi tạo bình chọn trống (không tạo khảo sát mẫu). */
+export function buildInitialPolls(_teacherName = 'Ngô Vũ Hảo'): Poll[] {
+  return [];
 }
 
-export function buildInitialTasks(teacherName = 'Ngô Vũ Hảo'): ClassTask[] {
-  const now = new Date().toISOString();
-  return [
-    {
-      id: createId('tsk'),
-      title: 'Hoàn thành bộ bài tập ôn tập Hàm số & Đồ thị',
-      subject: 'Toán học',
-      dueDate: isoOffset(2),
-      priority: 'high',
-      note: 'Nộp vở bài tập đầu giờ tiết 2 cho tổ trưởng kiểm tra.',
-      author: teacherName,
-      createdAt: now,
-    },
-    {
-      id: createId('tsk'),
-      title: 'Chuẩn bị slide thuyết trình dự án nhóm STEM',
-      subject: 'Tin học & AI',
-      dueDate: isoOffset(5),
-      priority: 'medium',
-      note: 'Mỗi tổ gửi link slide trước 20h ngày hôm trước.',
-      author: teacherName,
-      createdAt: now,
-    },
-    {
-      id: createId('tsk'),
-      title: 'Đăng ký tiết mục văn nghệ chào mừng sự kiện trường',
-      subject: 'Hoạt động lớp',
-      dueDate: isoOffset(8),
-      priority: 'low',
-      note: 'Liên hệ lớp phó văn thể để ghép nhóm luyện tập.',
-      author: teacherName,
-      createdAt: now,
-    },
-  ];
+/** Khởi tạo nhiệm vụ trống (không tạo nhiệm vụ mẫu). */
+export function buildInitialTasks(_teacherName = 'Ngô Vũ Hảo'): ClassTask[] {
+  return [];
 }
 
+/** Khởi tạo hộp thư góp ý trống. */
 export function buildInitialFeedback(): FeedbackItem[] {
-  const now = new Date().toISOString();
-  return [
-    {
-      id: createId('fbk'),
-      authorId: 'demo',
-      authorName: 'Ẩn danh',
-      anonymous: true,
-      category: 'suggestion',
-      content: 'Em đề xuất lớp mình lập thêm góc chia sẻ đề cương ôn thi theo từng môn để các bạn dễ tra cứu ạ!',
-      reply: 'Ý tưởng rất hay! Thầy đã ra mắt Kho Tài liệu & Đề cương 10T4 rồi nhé.',
-      resolved: true,
-      createdAt: now,
-    },
-  ];
+  return [];
 }
 
-export function buildInitialKudos(students: Student[], teacherName = 'Ngô Vũ Hảo'): KudosItem[] {
-  const now = new Date().toISOString();
-  const first = students[0];
-  if (!first) return [];
-  return [
-    {
-      id: createId('kud'),
-      toStudentId: first.id,
-      fromName: teacherName,
-      anonymous: false,
-      sticker: 'team_carry',
-      message: `Cảm ơn ${first.name} luôn chủ động hỗ trợ các bạn trong tổ và giữ tinh thần cực kỳ tích cực cho lớp 10T4!`,
-      claps: 12,
-      createdAt: now,
-    },
-  ];
+/** Khởi tạo bức tường Kudos trống. */
+export function buildInitialKudos(_students: Student[], _teacherName = 'Ngô Vũ Hảo'): KudosItem[] {
+  return [];
 }
 
-export function buildInitialResources(teacherName = 'Ngô Vũ Hảo'): ClassResource[] {
-  const now = new Date().toISOString();
-  return [
-    {
-      id: createId('res'),
-      title: 'Đề cương ôn tập Giữa kỳ — Hàm số, Mệnh đề & Tập hợp',
-      subject: 'Toán học',
-      type: 'outline',
-      url: 'https://toanmath.com',
-      description: 'Tổng hợp công thức cốt lõi và 30 bài tập tự luận + trắc nghiệm chuẩn chương trình mới.',
-      pinned: true,
-      author: teacherName,
-      createdAt: now,
-    },
-    {
-      id: createId('res'),
-      title: 'Bộ Slide Nhập môn Python & Tư duy AI ứng dụng',
-      subject: 'Tin học & AI',
-      type: 'slide',
-      url: 'https://docs.python.org/3/tutorial/',
-      description: 'Tài liệu nền tảng cho dự án STEM & CLB Lập trình THPT FPT.',
-      pinned: true,
-      author: teacherName,
-      createdAt: now,
-    },
-    {
-      id: createId('res'),
-      title: '300 Từ vựng & Ngữ pháp trọng tâm Tiếng Anh 10',
-      subject: 'Tiếng Anh',
-      type: 'exercise',
-      url: 'https://dictionary.cambridge.org',
-      description: 'Kèm ví dụ thực tế cho phần Reading & Speaking trên lớp.',
-      pinned: false,
-      author: 'Ban cán sự 10T4',
-      createdAt: now,
-    },
-  ];
+/** Khởi tạo kho tài liệu trống. */
+export function buildInitialResources(_teacherName = 'Ngô Vũ Hảo'): ClassResource[] {
+  return [];
 }
 
 export function buildInitialSeating(students: Student[]): SeatingPlan {

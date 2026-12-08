@@ -353,6 +353,101 @@ describe('mergeClassStates & announcement merging (src/store/remote.ts)', () => 
     assert.ok(ids.includes('ann-photo-a'));
     assert.ok(ids.includes('ann-photo-b'));
   });
+
+  it('discards stale pre-reset posts/messages via contentResetAt while keeping students & post-reset posts', () => {
+    const base = freshState();
+    const resetAt = '2026-12-08T09:00:00.000Z';
+    const student = {
+      id: 'stu-keep-1',
+      name: 'Nguyễn Minh Quân',
+      code: '10T4-01',
+      gender: 'male',
+      birthDate: null,
+      phone: null,
+      email: null,
+      address: null,
+      group: 'Tổ 1',
+      position: null,
+      note: null,
+      createdAt: '2026-11-25T08:00:00.000Z',
+      updatedAt: '2026-11-25T08:00:00.000Z',
+    };
+    const oldPost = {
+      id: 'ann-stale-local',
+      title: 'Bài mẫu cũ trong localStorage',
+      content: 'Không được hồi sinh',
+      tag: 'important',
+      eventDate: null,
+      pinned: true,
+      likes: 5,
+      author: 'GVCN',
+      createdAt: '2026-12-01T08:00:00.000Z',
+    };
+    const newPost = {
+      id: 'ann-fresh-1',
+      title: 'Bài mới sau khi reset',
+      content: 'Học sinh bắt đầu đăng lại',
+      tag: 'event',
+      eventDate: null,
+      pinned: false,
+      likes: 0,
+      author: 'Nguyễn Minh Quân',
+      createdAt: '2026-12-08T09:05:00.000Z',
+    };
+
+    const remoteClean = {
+      ...base,
+      students: [student],
+      announcements: [newPost],
+      entries: [],
+      kudos: [],
+      polls: [],
+      tasks: [],
+      feedback: [],
+      resources: [],
+      fundTransactions: [],
+      activityLog: [],
+      contentResetAt: resetAt,
+    };
+    const staleLocal = {
+      ...base,
+      students: [student],
+      announcements: [oldPost],
+      polls: [
+        {
+          id: 'pol-stale',
+          question: 'Khảo sát mẫu cũ',
+          description: null,
+          options: [{ id: 'a', label: 'A' }],
+          votes: {},
+          closed: false,
+          deadline: null,
+          author: 'GVCN',
+          createdAt: '2026-12-01T08:00:00.000Z',
+        },
+      ],
+      activityLog: [
+        {
+          id: 'log-stale',
+          actor: 'GVCN',
+          action: 'Hoạt động cũ',
+          createdAt: '2026-12-01T08:00:00.000Z',
+        },
+      ],
+      contentResetAt: null,
+    };
+
+    const merged = mergeClassStates(remoteClean, staleLocal, { prefer: 'local' });
+    assert.equal(merged.contentResetAt, resetAt);
+    assert.equal(merged.students.length, 1, 'Students roster must stay 100% preserved');
+    assert.deepEqual(
+      merged.announcements.map((a) => a.id),
+      ['ann-fresh-1'],
+      'Stale pre-reset announcement must be discarded while post-reset announcement survives',
+    );
+    assert.equal(merged.polls.length, 0, 'Stale pre-reset poll must be discarded');
+    assert.equal(merged.activityLog.length, 0, 'Stale pre-reset activity log must be discarded');
+  });
 });
 
 /* ---------- 2. Officer Roles RBAC ---------- */
