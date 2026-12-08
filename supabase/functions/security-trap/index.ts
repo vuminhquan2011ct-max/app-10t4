@@ -27,6 +27,7 @@ import {
 } from '../_shared/cors.ts';
 import {
   applyTarpitDelay,
+  banEntity,
   checkActiveBan,
   checkGlobalLockdown,
   checkRateLimit,
@@ -40,6 +41,7 @@ import {
 } from '../_shared/security-defense.ts';
 
 const TRAP_TARPIT_MS = 2_200;
+const ANON_TRAP_COOLDOWN_MS = 15 * 60 * 1000; // 15-min bounded temporary IP cooldown for unauthenticated trap spam
 
 function extractBearerToken(req: Request): string | null {
   const header = req.headers.get('authorization')?.trim() ?? '';
@@ -113,7 +115,13 @@ Deno.serve(async (req: Request) => {
           callerRole = prof?.role ?? null;
           callerStatus = prof?.status ?? null;
           callerDisplayName = prof?.display_name ?? null;
-          callerIsTeacher = prof?.role === 'teacher' && prof?.status === 'approved';
+          const isApprovedTeacher = prof?.role === 'teacher' && prof?.status === 'approved';
+          if (isApprovedTeacher) {
+            const teacherUserBan = await checkActiveBan(privateClient, [`user:${callerUserId}`]);
+            callerIsTeacher = !teacherUserBan.banned;
+          } else {
+            callerIsTeacher = false;
+          }
         }
       }
     } catch {
@@ -138,8 +146,22 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    // Verified GVCN homeroom teacher is never locked out by automated quarantine/lockdown
-    if (callerIsTeacher) {
+    // Verified GVCN homeroom teacher is immune to shared-IP / lockdown blocks,
+    // EXCEPT when their own `user:<uid>` account is explicitly banned in `private.security_bans`.
+    if (callerIsTeacher && callerUserId) {
+      const teacherUserBan = await checkActiveBan(privateClient, [`user:${callerUserId}`]);
+      if (teacherUserBan.banned) {
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          banned: true,
+          error: 'account_blocked',
+          category: 'intrusion_ban',
+          reason: teacherUserBan.reason,
+          permanent: teacherUserBan.permanent,
+          bannedUntilMs: teacherUserBan.bannedUntilMs,
+          message: 'Tài khoản quản trị này đang bị khóa bảo vệ.',
+        });
+      }
       await upsertSecurityDevice(privateClient, {
         identity,
         userId: callerUserId,
@@ -205,14 +227,16 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // Register / heartbeat clean device so GVCN Radar sees connected devices live
-    const loginIdHint = typeof body.loginId === 'string' ? body.loginId.trim().slice(0, 32) : null;
-    await upsertSecurityDevice(privateClient, {
-      identity,
-      userId: callerUserId,
-      loginId: loginIdHint,
-      displayName: callerDisplayName,
-    });
+    // Register / heartbeat ONLY authenticated devices so anonymous spam cannot flood `private.security_devices`
+    if (callerUserId) {
+      const loginIdHint = typeof body.loginId === 'string' ? body.loginId.trim().slice(0, 32) : null;
+      await upsertSecurityDevice(privateClient, {
+        identity,
+        userId: callerUserId,
+        loginId: loginIdHint,
+        displayName: callerDisplayName,
+      });
+    }
 
     return jsonCorsResponse(req, 200, {
       ok: true,
@@ -222,6 +246,36 @@ Deno.serve(async (req: Request) => {
   }
 
   /* ---------- Action 2: Active Trap / Intrusion / Tamper Quarantine ---------- */
+  // Strict per-IP rate limit BEFORE any DB write so trap spam cannot flood logs/bans/devices
+  const trapRl = await checkRateLimit(privateClient, `rl:trap:${identity.ipHash}`, 8, 60_000);
+  if (!trapRl.allowed) {
+    return jsonCorsResponse(
+      req,
+      429,
+      {
+        ok: false,
+        error: 'rate_limited',
+        message: 'Quá nhiều yêu cầu bảo mật từ địa chỉ mạng này.',
+      },
+      { 'Retry-After': String(trapRl.retryAfterSec) },
+    );
+  }
+
+  // Short-circuit already-banned IPs without writing duplicate ban/log rows (anti-flood)
+  if (!callerIsTeacher) {
+    const existingIpBan = await checkActiveBan(privateClient, [identity.ipBanKey]);
+    if (existingIpBan.banned) {
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        trapped: true,
+        error: 'banned',
+        category: 'intrusion_ban',
+        permanent: existingIpBan.permanent,
+        bannedUntilMs: existingIpBan.bannedUntilMs,
+        message: 'Địa chỉ truy cập đang tạm bị khóa bảo vệ.',
+      });
+    }
+  }
   const trapType =
     typeof body.trapType === 'string' && body.trapType.trim()
       ? body.trapType.trim().slice(0, 64)
@@ -287,24 +341,61 @@ Deno.serve(async (req: Request) => {
     trapType === 'dom_tamper' ||
     trapType === 'quarantine_evasion';
 
-  const quarantineRes = await quarantineAttacker(adminClient, privateClient, {
-    identity,
-    userId: callerUserId,
-    userJwt: token,
-    endpoint: 'security-trap',
-    eventType: `trap_${trapType}`,
-    reason: banReason,
-    durationMs: isSevereTamper ? 7 * 24 * 60 * 60 * 1000 : undefined,
-    detail: {
-      incidentId,
-      trapType,
-      decoyPath,
-      signals: allSignals,
-      callerRole,
-      userAgent: identity.userAgent,
-      country: identity.country,
-    },
-  });
+  // Anti-spoof foundation safeguard:
+  // Unauthenticated callers can forge arbitrary `X-10T4-Device-Id` / `X-10T4-Device-Fp`
+  // headers (e.g. targeting a real student's device or flooding `security_devices`) and
+  // share classroom NAT Wi-Fi IPs. Therefore unauthenticated traps NEVER ban `device:`/`fp:`,
+  // NEVER write into `private.security_devices`, and cap IP ban to a temporary 15-min cooldown.
+  let quarantineRes: { bannedUntilMs: number | null; permanent: boolean; strikeCount: number };
+  if (!callerUserId) {
+    quarantineRes = await banEntity(privateClient, {
+      banKey: identity.ipBanKey,
+      banType: 'ip',
+      reason: banReason,
+      durationMs: ANON_TRAP_COOLDOWN_MS,
+      capTemporary: true,
+    });
+    await recordSecurityEvent(privateClient, {
+      severity: 'warn',
+      eventType: `anon_trap_${trapType}`,
+      endpoint: 'security-trap',
+      ipHash: identity.ipHash,
+      detail: {
+        incidentId,
+        trapType,
+        decoyPath,
+        signals: allSignals,
+        userAgent: identity.userAgent,
+        country: identity.country,
+        spoofSafeIpOnly: true,
+      },
+    });
+  } else {
+    // Even for authenticated accounts, NEVER auto-ban forged `device:`/`fp:` headers and NEVER
+    // escalate shared school NAT Wi-Fi IPs to permanent — only the verified malicious `user:<uid>`
+    // account is permanently/escalatingly blocked & globally signed out.
+    quarantineRes = await quarantineAttacker(adminClient, privateClient, {
+      identity,
+      userId: callerUserId,
+      userJwt: token,
+      endpoint: 'security-trap',
+      eventType: `trap_${trapType}`,
+      reason: banReason,
+      durationMs: isSevereTamper ? 7 * 24 * 60 * 60 * 1000 : undefined,
+      ipDurationMs: ANON_TRAP_COOLDOWN_MS,
+      skipHeaderDeviceFpBan: true,
+      ipCapTemporary: true,
+      detail: {
+        incidentId,
+        trapType,
+        decoyPath,
+        signals: allSignals,
+        callerRole,
+        userAgent: identity.userAgent,
+        country: identity.country,
+      },
+    });
+  }
 
   // Server-side tarpit stalls bots cleanly without harming hardware
   await applyTarpitDelay(TRAP_TARPIT_MS);

@@ -248,12 +248,12 @@ export function isSessionUploadedDriveFile(driveFileId?: string | null): boolean
 
 /**
  * Single source of truth for UI Delete visibility aligned strictly with `drive-proxy`
- * and `public.class_photos` RLS (`teacher`, Ban cán sự/`editor`, verified `uploaderUid`
+ * and `public.class_photos` RLS (`teacher`, explicit `editor` role, verified `uploaderUid`
  * owner, current-session uploader, or unsynced local-only item without Drive ID).
  *
- * NEVER falls back to matching `uploaderName` display text for non-moderators — doing so
- * risks hitting `403 delete_not_permitted` on legacy `uploader_uid IS NULL` rows or
- * `403 forbidden_delete` Shield Lock if two classmates share the same display name.
+ * Regular student officers (tổ trưởng, cờ đỏ, ...) CANNOT delete classmates' or legacy
+ * unowned photos — only GVCN (`teacher`), explicit `editor`, or the original uploader can.
+ * NEVER falls back to matching `uploaderName` display text for non-moderators.
  */
 export function canDeleteDriveMediaItem(
   item: Pick<DriveMediaItem, 'pending' | 'uploaderUid' | 'driveFileId' | 'localOnly'>,
@@ -265,9 +265,7 @@ export function canDeleteDriveMediaItem(
   },
 ): boolean {
   if (item.pending) return false;
-  const canModeratePhotos = Boolean(
-    actor.isTeacher || actor.isOfficer || actor.memberRole === 'editor',
-  );
+  const canModeratePhotos = Boolean(actor.isTeacher || actor.memberRole === 'editor');
   if (canModeratePhotos) return true;
   const itemUid = item.uploaderUid?.trim();
   const actorUid = actor.authUserId?.trim();

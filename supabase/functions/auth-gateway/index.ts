@@ -53,7 +53,9 @@ const INVITE_PROBE_AUTOBAN_THRESHOLD = 5;
 const REGISTER_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const REGISTER_MAX_PER_WINDOW = 5;
 
-const MIN_REGISTER_PASSWORD_LENGTH = 6;
+const MIN_REGISTER_PASSWORD_LENGTH = 8;
+const AUTH_AUTO_IP_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes temporary IP cooldown
+const AUTH_BRUTEFORCE_IP_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes temporary IP cooldown
 const LOGIN_ID_REGEX = /^[A-Z0-9_-]{1,24}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -213,6 +215,7 @@ async function ensureAuthUserAndMintSession(params: {
       app_metadata: {
         role: account.kind,
         account_id: account.account_id,
+        preapproved: 'true',
       },
     });
 
@@ -243,6 +246,9 @@ async function ensureAuthUserAndMintSession(params: {
 
   if (existingProf?.status === 'blocked' || existingProf?.status === 'rejected') {
     throw new Error('ACCOUNT_BLOCKED');
+  }
+  if (existingProf?.status === 'pending') {
+    throw new Error('ACCOUNT_PENDING');
   }
 
   // Preserve strict separation: only homeroom `teacher` gets `profiles.role = 'teacher'` (GVCN).
@@ -347,12 +353,15 @@ async function recordFailedInviteProbe(
       endpoint: 'auth-gateway',
       eventType: 'teacher_invite_ip_autobanned',
       reason: `teacher_invite_bruteforce (${nextAttempts} failed probes)`,
+      durationMs: AUTH_BRUTEFORCE_IP_COOLDOWN_MS,
+      skipHeaderDeviceFpBan: true,
+      ipCapTemporary: true,
       detail: { action: endpointAction, attempts: nextAttempts },
     });
     await writeDbLockout(privateClient, inviteLockKey, {
       failedAttempts: nextAttempts,
       lockoutCount: prev.lockoutCount + 1,
-      lockedUntilMs: q.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000,
+      lockedUntilMs: q.bannedUntilMs ?? nowMs + AUTH_BRUTEFORCE_IP_COOLDOWN_MS,
       updatedAtMs: nowMs,
     });
     return { banned: true, bannedUntilMs: q.bannedUntilMs, permanent: q.permanent };
@@ -483,6 +492,9 @@ Deno.serve(async (req: Request) => {
         endpoint: 'auth-gateway',
         eventType: 'auth_burst_flood_autoban',
         reason: 'Automated burst flood on auth-gateway (>= 60 req/min)',
+        durationMs: AUTH_AUTO_IP_COOLDOWN_MS,
+        skipHeaderDeviceFpBan: true,
+        ipCapTemporary: true,
         detail: { incidentId, count: rl.count },
       });
       await applyTarpitDelay(2_000);
@@ -490,10 +502,10 @@ Deno.serve(async (req: Request) => {
         ok: false,
         error: 'banned',
         incidentId,
-        category: 'device_quarantine',
+        category: 'intrusion_ban',
         permanent: q.permanent,
         bannedUntilMs: q.bannedUntilMs,
-        message: 'Phát hiện gửi yêu cầu tự động quá nhanh. Thiết bị đã bị khóa bảo vệ.',
+        message: 'Phát hiện gửi yêu cầu tự động quá nhanh. Địa chỉ mạng đang tạm bị khóa bảo vệ.',
       });
     }
     return jsonCorsResponse(
@@ -517,6 +529,9 @@ Deno.serve(async (req: Request) => {
       endpoint: 'auth-gateway',
       eventType: `blocked_${threat.category}`,
       reason: `Shield v3 (${threat.category}): ${threat.reasons.join(', ')}`,
+      durationMs: AUTH_AUTO_IP_COOLDOWN_MS,
+      skipHeaderDeviceFpBan: true,
+      ipCapTemporary: true,
       detail: {
         incidentId,
         category: threat.category,
@@ -532,7 +547,7 @@ Deno.serve(async (req: Request) => {
       category: threat.category,
       permanent: q.permanent,
       bannedUntilMs: q.bannedUntilMs,
-      message: 'Phát hiện công cụ tự động / AI bot hoặc mã độc. Thiết bị đã bị khóa bảo vệ.',
+      message: 'Phát hiện công cụ tự động / AI bot hoặc mã độc. Địa chỉ mạng đang tạm bị khóa bảo vệ.',
     });
   }
 
@@ -660,7 +675,7 @@ Deno.serve(async (req: Request) => {
         detail: { attempts: nextAttempts, ipTotalFailures: nextIpTotal },
       });
 
-      // Auto-quarantine Device + Fingerprint + IP on >= 10 cumulative login failures
+      // Temporary spoof-safe IP cooldown on >= 10 cumulative login failures (never bans headers / never permanent)
       if (nextIpTotal >= LOGIN_IP_AUTOBAN_THRESHOLD) {
         const incidentId = generateIncidentId();
         const q = await quarantineAttacker(adminClient, privateClient, {
@@ -668,22 +683,25 @@ Deno.serve(async (req: Request) => {
           endpoint: 'auth-gateway',
           eventType: 'login_ip_autobanned',
           reason: `login_bruteforce (${nextIpTotal} failed attempts)`,
+          durationMs: AUTH_BRUTEFORCE_IP_COOLDOWN_MS,
+          skipHeaderDeviceFpBan: true,
+          ipCapTemporary: true,
           detail: { incidentId, loginId: lookupKey, ipTotalFailures: nextIpTotal },
         });
         await writeDbLockout(privateClient, ipLoginLockKey, {
           failedAttempts: nextIpTotal,
           lockoutCount: ipLoginState.lockoutCount + 1,
-          lockedUntilMs: q.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000,
+          lockedUntilMs: q.bannedUntilMs ?? nowMs + AUTH_BRUTEFORCE_IP_COOLDOWN_MS,
           updatedAtMs: nowMs,
         });
         return jsonCorsResponse(req, 403, {
           ok: false,
           error: 'banned',
           incidentId,
-          category: 'device_quarantine',
+          category: 'intrusion_ban',
           permanent: q.permanent,
           bannedUntilMs: q.bannedUntilMs,
-          message: 'Phát hiện đăng nhập sai liên tục. Toàn bộ thiết bị truy cập đã bị khóa bảo vệ.',
+          message: 'Phát hiện đăng nhập sai liên tục. Địa chỉ mạng đang tạm bị khóa bảo vệ.',
         });
       }
 
@@ -773,6 +791,14 @@ Deno.serve(async (req: Request) => {
           .maybeSingle<{ status?: string | null }>(),
       ]);
 
+      if (profRes.data?.status === 'pending') {
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          error: 'account_pending',
+          message: 'Tài khoản của bạn đang chờ GVCN duyệt trước khi truy cập lớp.',
+        });
+      }
+
       if (
         userBan.banned ||
         profRes.data?.status === 'blocked' ||
@@ -839,6 +865,13 @@ Deno.serve(async (req: Request) => {
         profile: buildPublicProfile(account, minted.authUserId),
       });
     } catch (err) {
+      if (err instanceof Error && err.message === 'ACCOUNT_PENDING') {
+        return jsonCorsResponse(req, 403, {
+          ok: false,
+          error: 'account_pending',
+          message: 'Tài khoản của bạn đang chờ GVCN duyệt trước khi truy cập lớp.',
+        });
+      }
       if (err instanceof Error && err.message === 'ACCOUNT_BLOCKED') {
         await recordSecurityEvent(privateClient, {
           severity: 'critical',
@@ -890,16 +923,19 @@ Deno.serve(async (req: Request) => {
         endpoint: 'auth-gateway',
         eventType: 'register_ip_autobanned',
         reason: `register_flood (${windowCount} registrations in 15min)`,
+        durationMs: AUTH_AUTO_IP_COOLDOWN_MS,
+        skipHeaderDeviceFpBan: true,
+        ipCapTemporary: true,
         detail: { incidentId, windowCount },
       });
       return jsonCorsResponse(req, 403, {
         ok: false,
         error: 'banned',
         incidentId,
-        category: 'device_quarantine',
+        category: 'intrusion_ban',
         permanent: q.permanent,
         bannedUntilMs: q.bannedUntilMs,
-        message: 'Đăng ký quá nhiều tài khoản liên tục. Thiết bị truy cập đã bị khóa bảo vệ.',
+        message: 'Đăng ký quá nhiều tài khoản liên tục. Địa chỉ mạng đang tạm bị khóa bảo vệ.',
       });
     }
 
@@ -1024,6 +1060,9 @@ Deno.serve(async (req: Request) => {
     const passwordHash = await hashPasswordV2(password);
     const authEmail = cleanEmail || syntheticEmailForAccount(loginId);
 
+    const openStudentReg = Deno.env.get('ALLOW_OPEN_STUDENT_REGISTRATION')?.trim() === '1';
+    const requiresGvcnApproval = assignedKind === 'student' && !openStudentReg;
+
     const { data: createdAuth, error: createAuthErr } = await adminClient.auth.admin.createUser({
       email: authEmail,
       email_confirm: true,
@@ -1036,6 +1075,7 @@ Deno.serve(async (req: Request) => {
       app_metadata: {
         role: assignedKind,
         account_id: accountId,
+        ...(requiresGvcnApproval ? {} : { preapproved: 'true' }),
       },
     });
 
@@ -1103,6 +1143,31 @@ Deno.serve(async (req: Request) => {
         detail: { role: assignedKind },
       }),
     ]);
+
+    // Foundational registration gate: self-registered students wait in `pending` for GVCN
+    // approval (cannot access `class_state`/`class_photos`/`drive-proxy`) unless open registration
+    // is explicitly enabled via `ALLOW_OPEN_STUDENT_REGISTRATION=1`.
+    if (requiresGvcnApproval) {
+      await adminClient.from('profiles').upsert(
+        {
+          id: createdAuth.user.id,
+          email: authEmail,
+          display_name: fullName,
+          role: 'student',
+          status: 'pending',
+          student_id: accountId,
+        },
+        { onConflict: 'id' },
+      );
+
+      return jsonCorsResponse(req, 202, {
+        ok: true,
+        pendingApproval: true,
+        role: newRow.kind,
+        profile: buildPublicProfile(newRow, createdAuth.user.id),
+        message: 'Đăng ký thành công! Tài khoản đang chờ GVCN duyệt trước khi vào lớp.',
+      });
+    }
 
     try {
       const minted = await ensureAuthUserAndMintSession({

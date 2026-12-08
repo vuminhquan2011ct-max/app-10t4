@@ -29,6 +29,7 @@ import { useAuth } from '@/store/auth-store';
 const LOCKDOWN_GRADIENT = ['#070305', '#1F070E', '#0F0409'] as const;
 const SERVER_HEARTBEAT_MS = 90_000;
 const FOCUS_RECHECK_COOLDOWN_MS = 15_000;
+const BROADCAST_RECHECK_COOLDOWN_MS = 10_000;
 const MANUAL_RECHECK_COOLDOWN_MS = 5_000;
 
 function formatCountdown(ms: number): string {
@@ -99,6 +100,7 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
 
   const automationCheckedRef = useRef(false);
   const lastServerCheckRef = useRef(0);
+  const lastBroadcastCheckRef = useRef(0);
   const lastManualCheckRef = useRef(0);
   const domTamperReportedRef = useRef(false);
 
@@ -282,9 +284,15 @@ export function SecurityLockdownGate({ children }: { children: ReactNode }) {
     }, SERVER_HEARTBEAT_MS);
 
     // Instant Realtime Kill-Switch Push: when GVCN clicks "Khóa máy" or "Nút Đỏ Phong Tỏa",
-    // verify against authoritative server within ~150ms (zero spoofed-broadcast DoS!).
+    // verify against authoritative server with strict 10s broadcast throttle (prevents
+    // broadcast-flood amplification DoS against `security-trap`!).
     const unsubLive = subscribeLiveBroadcast((ev) => {
       if (ev.type === 'security-lockdown') {
+        const now = Date.now();
+        if (now - lastBroadcastCheckRef.current < BROADCAST_RECHECK_COOLDOWN_MS) {
+          return;
+        }
+        lastBroadcastCheckRef.current = now;
         void syncServerSecurityStatus({ force: true, allowUnlock: true });
       }
     });

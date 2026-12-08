@@ -73,7 +73,7 @@ export async function verifyTeacherPasswordHash(
   return verifyPasswordHash(password, storedHash);
 }
 
-export const MIN_TEACHER_PASSWORD_LENGTH = 4;
+export const MIN_TEACHER_PASSWORD_LENGTH = 8;
 
 export type TeacherRole = 'teacher' | 'subject_teacher';
 

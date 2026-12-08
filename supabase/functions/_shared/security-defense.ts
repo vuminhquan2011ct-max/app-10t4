@@ -539,6 +539,61 @@ export async function checkActiveBan(
   return { banned: false };
 }
 
+export type DriveDeleteOwnershipInput = {
+  callerUserId: string;
+  isTeacher: boolean;
+  isOfficerOrEditor: boolean;
+  ownerRowUid: string | null | undefined;
+  matchedRowUids: readonly (string | null | undefined)[];
+};
+
+export type DriveDeleteOwnershipDecision = {
+  allowedDelete: boolean;
+  isOwner: boolean;
+  hasKnownOtherOwner: boolean;
+  hasAnyRecord: boolean;
+};
+
+/**
+ * Authoritative ownership resolution for `drive-proxy` deletes.
+ *
+ * Prevents duplicate `drive_file_id` IDOR takeover:
+ * 1. If server-trusted `private.drive_file_owners` records an `uploader_uid`,
+ *    that record is strictly authoritative — a forged duplicate row in
+ *    `public.class_photos` can NEVER override it.
+ * 2. Otherwise, ownership is granted ONLY when at least one matched row belongs
+ *    to `callerUserId` AND NO matched row belongs to a different owner.
+ */
+export function resolveDriveDeleteOwnership(
+  input: DriveDeleteOwnershipInput,
+): DriveDeleteOwnershipDecision {
+  const caller = input.callerUserId.trim();
+  const authoritativeUid = input.ownerRowUid?.trim() || '';
+  const rowUids = input.matchedRowUids
+    .map((u) => (typeof u === 'string' ? u.trim() : ''))
+    .filter(Boolean);
+
+  const hasAnyRecord = input.matchedRowUids.length > 0 || Boolean(authoritativeUid);
+  let isOwner = false;
+  let hasKnownOtherOwner = false;
+
+  if (authoritativeUid) {
+    isOwner = Boolean(caller) && authoritativeUid === caller;
+    hasKnownOtherOwner = !isOwner;
+  } else {
+    const hasOwnRow = Boolean(caller) && rowUids.some((uid) => uid === caller);
+    hasKnownOtherOwner = rowUids.some((uid) => uid !== caller);
+    isOwner = hasOwnRow && !hasKnownOtherOwner;
+  }
+
+  return {
+    allowedDelete: Boolean(input.isTeacher || input.isOfficerOrEditor || isOwner),
+    isOwner,
+    hasKnownOtherOwner,
+    hasAnyRecord,
+  };
+}
+
 /**
  * Upsert an escalating ban into `private.security_bans` (default 24h duration).
  * Repeat strikes automatically escalate: `24h -> 72h -> 7d -> PERMANENT (strike >= 4)`.
@@ -551,6 +606,8 @@ export async function banEntity(
     reason: string;
     durationMs?: number;
     permanent?: boolean;
+    /** When true (unauthenticated trap calls), caps ban to temporary cooldown without strike-4 permanent escalation. */
+    capTemporary?: boolean;
   },
 ): Promise<{ bannedUntilMs: number | null; strikeCount: number; permanent: boolean }> {
   const nowMs = Date.now();
@@ -573,8 +630,8 @@ export async function banEntity(
   }
 
   const strikeCount = prevStrikes + 1;
-  const permanent = Boolean(params.permanent) || strikeCount >= 4;
-  const multiplier = strikeCount >= 3 ? 7 : strikeCount === 2 ? 3 : 1;
+  const permanent = params.capTemporary ? false : Boolean(params.permanent) || strikeCount >= 4;
+  const multiplier = params.capTemporary ? 1 : strikeCount >= 3 ? 7 : strikeCount === 2 ? 3 : 1;
   const bannedUntilMs = permanent ? null : nowMs + baseDuration * multiplier;
 
   pruneMapIfNeeded(memBans);
@@ -718,13 +775,19 @@ export async function recordSecurityEvent(
   }
 }
 
+const DEFAULT_AUTO_IP_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_AUTO_IP_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes max for automated IP bans
+
 /**
  * Active Kill-Switch for confirmed intrusion/IDOR attempts:
- * 1. Bans `user:<userId>`, `ip:<ipHash>`, `device:<deviceHash>`, and `fp:<fpHash>`
- * 2. Marks `private.security_devices.quarantined = true`
- * 3. Marks `public.profiles.status = 'blocked'`
- * 4. Revokes all active Supabase Auth JWT sessions globally (`auth.admin.signOut`)
- * 5. Records a `critical` audit log (+ optional webhook alert)
+ * 1. Bans `user:<userId>` (with full escalation / permanent support)
+ * 2. Applies a bounded temporary IP cooldown (`ipCapTemporary` defaults `true` so shared school
+ *    NAT Wi-Fi can NEVER be permanently locked out by one attacker or sacrificial account)
+ * 3. NEVER auto-bans untrusted client headers (`device:` / `fp:`) unless `skipHeaderDeviceFpBan: false`
+ *    is explicitly requested (defaults `true` to prevent header-spoofing DoS against identical models)
+ * 4. Marks `public.profiles.status = 'blocked'` & bans GoTrue Auth user
+ * 5. Revokes all active Supabase Auth JWT sessions globally (`auth.admin.signOut`)
+ * 6. Records a `critical` audit log (+ optional webhook alert)
  */
 export async function blockAndRevokeUser(
   adminClient: SecurityAdminClient | null,
@@ -739,9 +802,15 @@ export async function blockAndRevokeUser(
     reason: string;
     detail?: Record<string, unknown>;
     banDurationMs?: number;
+    ipDurationMs?: number;
     permanent?: boolean;
+    skipHeaderDeviceFpBan?: boolean;
+    ipCapTemporary?: boolean;
   },
 ): Promise<{ bannedUntilMs: number | null; permanent: boolean; strikeCount: number }> {
+  const skipHeaderDeviceFpBan = params.skipHeaderDeviceFpBan !== false;
+  const ipCapTemporary = params.ipCapTemporary !== false;
+
   const userBan = await banEntity(privateClient, {
     banKey: `user:${params.userId}`,
     banType: 'user',
@@ -752,16 +821,23 @@ export async function blockAndRevokeUser(
 
   const effectiveIpHash = params.ipHash ?? params.identity?.ipHash ?? null;
   if (effectiveIpHash) {
+    const ipDurationMs = ipCapTemporary
+      ? Math.min(
+          params.ipDurationMs ?? params.banDurationMs ?? DEFAULT_AUTO_IP_COOLDOWN_MS,
+          MAX_AUTO_IP_COOLDOWN_MS,
+        )
+      : (params.ipDurationMs ?? params.banDurationMs ?? DEFAULT_BAN_DURATION_MS);
     await banEntity(privateClient, {
       banKey: `ip:${effectiveIpHash}`,
       banType: 'ip',
       reason: params.reason,
-      durationMs: params.banDurationMs ?? DEFAULT_BAN_DURATION_MS,
-      permanent: params.permanent,
+      durationMs: ipDurationMs,
+      permanent: ipCapTemporary ? false : params.permanent,
+      capTemporary: ipCapTemporary,
     });
   }
 
-  if (params.identity?.deviceBanKey) {
+  if (!skipHeaderDeviceFpBan && params.identity?.deviceBanKey) {
     await banEntity(privateClient, {
       banKey: params.identity.deviceBanKey,
       banType: 'device',
@@ -771,7 +847,7 @@ export async function blockAndRevokeUser(
     });
   }
 
-  if (params.identity?.fpBanKey) {
+  if (!skipHeaderDeviceFpBan && params.identity?.fpBanKey) {
     await banEntity(privateClient, {
       banKey: params.identity.fpBanKey,
       banType: 'fp',
@@ -781,7 +857,7 @@ export async function blockAndRevokeUser(
     });
   }
 
-  if (params.identity) {
+  if (!skipHeaderDeviceFpBan && params.identity) {
     await upsertSecurityDevice(privateClient, {
       identity: params.identity,
       userId: params.userId,
@@ -837,6 +913,8 @@ export async function blockAndRevokeUser(
       bannedUntilMs: userBan.bannedUntilMs,
       permanent: userBan.permanent,
       strikeCount: userBan.strikeCount,
+      spoofSafeHeaderSkip: skipHeaderDeviceFpBan,
+      ipCapTemporary,
       deviceHashPrefix: params.identity?.deviceHash?.slice(0, 12) ?? null,
       fpHashPrefix: params.identity?.fpHash?.slice(0, 12) ?? null,
       ...(params.detail ?? {}),
@@ -851,8 +929,12 @@ export async function blockAndRevokeUser(
 }
 
 /**
- * 4-Dimensional Quarantine Helper for anonymous OR authenticated attackers:
- * Locks `ip:<h>`, `device:<h>`, `fp:<h>`, and (if `userId` given) calls `blockAndRevokeUser`.
+ * Spoof-Safe Quarantine Helper for anonymous OR authenticated attackers:
+ * - Authenticated (`userId` present): delegates to `blockAndRevokeUser` (blocks & revokes the
+ *   verified account, caps shared IP to temporary cooldown, and skips spoofable `device:`/`fp:` headers).
+ * - Anonymous: applies a temporary IP cooldown ONLY (`ipCapTemporary` defaults `true`, capped <= 30m)
+ *   and skips client-forged `device:`/`fp:` headers (`skipHeaderDeviceFpBan` defaults `true`) so
+ *   attackers cannot permanently lock out school Wi-Fi or poison common device fingerprints.
  */
 export async function quarantineAttacker(
   adminClient: SecurityAdminClient | null,
@@ -866,9 +948,15 @@ export async function quarantineAttacker(
     reason: string;
     detail?: Record<string, unknown>;
     durationMs?: number;
+    ipDurationMs?: number;
     permanent?: boolean;
+    skipHeaderDeviceFpBan?: boolean;
+    ipCapTemporary?: boolean;
   },
 ): Promise<{ bannedUntilMs: number | null; permanent: boolean; strikeCount: number }> {
+  const skipHeaderDeviceFpBan = params.skipHeaderDeviceFpBan !== false;
+  const ipCapTemporary = params.ipCapTemporary !== false;
+
   if (params.userId && adminClient) {
     return blockAndRevokeUser(adminClient, privateClient, {
       userId: params.userId,
@@ -880,23 +968,34 @@ export async function quarantineAttacker(
       reason: params.reason,
       detail: params.detail,
       banDurationMs: params.durationMs,
+      ipDurationMs: params.ipDurationMs,
       permanent: params.permanent,
+      skipHeaderDeviceFpBan,
+      ipCapTemporary,
     });
   }
+
+  const effectiveIpDurationMs = ipCapTemporary
+    ? Math.min(
+        params.ipDurationMs ?? params.durationMs ?? DEFAULT_AUTO_IP_COOLDOWN_MS,
+        MAX_AUTO_IP_COOLDOWN_MS,
+      )
+    : (params.ipDurationMs ?? params.durationMs);
 
   const ipBan = await banEntity(privateClient, {
     banKey: params.identity.ipBanKey,
     banType: 'ip',
     reason: params.reason,
-    durationMs: params.durationMs,
-    permanent: params.permanent,
+    durationMs: effectiveIpDurationMs,
+    permanent: ipCapTemporary ? false : params.permanent,
+    capTemporary: ipCapTemporary,
   });
 
   let maxStrike = ipBan.strikeCount;
   let effectivePermanent = ipBan.permanent;
   let effectiveUntilMs = ipBan.bannedUntilMs;
 
-  if (params.identity.deviceBanKey) {
+  if (!skipHeaderDeviceFpBan && params.identity.deviceBanKey) {
     const devBan = await banEntity(privateClient, {
       banKey: params.identity.deviceBanKey,
       banType: 'device',
@@ -912,7 +1011,7 @@ export async function quarantineAttacker(
     }
   }
 
-  if (params.identity.fpBanKey) {
+  if (!skipHeaderDeviceFpBan && params.identity.fpBanKey) {
     const fpBan = await banEntity(privateClient, {
       banKey: params.identity.fpBanKey,
       banType: 'fp',
@@ -931,14 +1030,16 @@ export async function quarantineAttacker(
   if (effectivePermanent) effectiveUntilMs = null;
 
   await Promise.all([
-    upsertSecurityDevice(privateClient, {
-      identity: params.identity,
-      riskDelta: 100,
-      quarantined: true,
-      quarantineReason: params.reason,
-    }),
+    !skipHeaderDeviceFpBan
+      ? upsertSecurityDevice(privateClient, {
+          identity: params.identity,
+          riskDelta: 100,
+          quarantined: true,
+          quarantineReason: params.reason,
+        })
+      : Promise.resolve(),
     recordSecurityEvent(privateClient, {
-      severity: 'critical',
+      severity: ipCapTemporary && skipHeaderDeviceFpBan ? 'warn' : 'critical',
       eventType: params.eventType,
       endpoint: params.endpoint,
       ipHash: params.identity.ipHash,
@@ -947,6 +1048,8 @@ export async function quarantineAttacker(
         strikeCount: maxStrike,
         permanent: effectivePermanent,
         bannedUntilMs: effectiveUntilMs,
+        spoofSafeHeaderSkip: skipHeaderDeviceFpBan,
+        ipCapTemporary,
         deviceHashPrefix: params.identity.deviceHash?.slice(0, 12) ?? null,
         fpHashPrefix: params.identity.fpHash?.slice(0, 12) ?? null,
         userAgent: params.identity.userAgent,

@@ -39,6 +39,7 @@ import {
   isCompromisedDriveKey,
   quarantineAttacker,
   recordSecurityEvent,
+  resolveDriveDeleteOwnership,
   safeReadJsonBody,
   signDriveProxyEnvelope,
   upsertSecurityDevice,
@@ -432,35 +433,49 @@ async function deleteClassPhotoRows(
   };
 }
 
+type ReplacedTimetableSnapshot = {
+  id: string | number;
+  drive_file_id: string | null;
+  image_url?: string | null;
+  drive_url?: string | null;
+  caption?: string | null;
+  uploader_uid?: string | null;
+  created_at?: string | null;
+};
+
 async function cleanupOlderTimetableRows(
   adminClient: ReturnType<typeof createClient>,
   privateClient: ReturnType<typeof createClient>,
   keepDriveFileId: string,
-): Promise<{ replacedCount: number; replacedFileIds: string[] }> {
+): Promise<{
+  replacedCount: number;
+  replacedFileIds: string[];
+  replacedSnapshots: ReplacedTimetableSnapshot[];
+}> {
   try {
-    let rows: { id: string | number; drive_file_id?: string | null }[] = [];
+    let rows: ReplacedTimetableSnapshot[] = [];
     const primaryRes = await adminClient
       .from('class_photos')
-      .select('id, drive_file_id')
+      .select('id, drive_file_id, image_url, drive_url, caption, uploader_uid, created_at')
       .or('category.eq.timetable,caption.ilike.%[tkb]%')
       .limit(50);
 
     if (!primaryRes.error && Array.isArray(primaryRes.data)) {
-      rows = primaryRes.data as { id: string | number; drive_file_id?: string | null }[];
+      rows = primaryRes.data as ReplacedTimetableSnapshot[];
     } else if (primaryRes.error && isMissingColumnError(primaryRes.error)) {
       const fallbackRes = await adminClient
         .from('class_photos')
-        .select('id, drive_file_id')
+        .select('id, drive_file_id, image_url, drive_url, caption, created_at')
         .ilike('caption', '%[tkb]%')
         .limit(50);
       if (!fallbackRes.error && Array.isArray(fallbackRes.data)) {
-        rows = fallbackRes.data as { id: string | number; drive_file_id?: string | null }[];
+        rows = fallbackRes.data as ReplacedTimetableSnapshot[];
       }
     }
 
     const olderRows = rows.filter((r) => (r.drive_file_id?.trim() ?? '') !== keepDriveFileId);
     if (olderRows.length === 0) {
-      return { replacedCount: 0, replacedFileIds: [] };
+      return { replacedCount: 0, replacedFileIds: [], replacedSnapshots: [] };
     }
 
     const oldRowIds = olderRows.map((r) => r.id);
@@ -471,91 +486,14 @@ async function cleanupOlderTimetableRows(
     await adminClient.from('class_photos').delete().in('id', oldRowIds);
     await deleteDriveFileOwners(privateClient, oldDriveIds);
 
-    return { replacedCount: oldRowIds.length, replacedFileIds: oldDriveIds };
+    return {
+      replacedCount: oldRowIds.length,
+      replacedFileIds: oldDriveIds,
+      replacedSnapshots: olderRows.slice(0, 10),
+    };
   } catch {
-    return { replacedCount: 0, replacedFileIds: [] };
+    return { replacedCount: 0, replacedFileIds: [], replacedSnapshots: [] };
   }
-}
-
-/**
- * Verifies server-side whether the authenticated caller is GVCN (`teacher`),
- * a Ban cán sự editor (`editor`), or a student assigned any officer position /
- * custom permission in `private.account_credentials` or `public.class_state`.
- */
-async function isCallerTimetableManager(
-  adminClient: ReturnType<typeof createClient>,
-  privateClient: ReturnType<typeof createClient>,
-  callerUserId: string,
-  callerProfile: { role?: string | null; status?: string | null; student_id?: string | null } | null,
-): Promise<boolean> {
-  if (callerProfile?.role === 'teacher' || callerProfile?.role === 'editor') {
-    return true;
-  }
-
-  let resolvedStudentId = callerProfile?.student_id?.trim() || '';
-
-  try {
-    const { data: credByUid } = await privateClient
-      .from('account_credentials')
-      .select('account_id, kind, positions, custom_permissions')
-      .eq('auth_user_id', callerUserId)
-      .maybeSingle<{
-        account_id?: string | null;
-        kind?: string | null;
-        positions?: string[] | null;
-        custom_permissions?: string[] | null;
-      }>();
-
-    if (credByUid) {
-      if (credByUid.kind === 'teacher') return true;
-      if (
-        (Array.isArray(credByUid.positions) && credByUid.positions.some((p) => String(p).trim())) ||
-        (Array.isArray(credByUid.custom_permissions) &&
-          credByUid.custom_permissions.some((p) => String(p).trim()))
-      ) {
-        return true;
-      }
-      if (!resolvedStudentId && credByUid.account_id) {
-        resolvedStudentId = credByUid.account_id.trim();
-      }
-    }
-  } catch {
-    // Non-fatal: continue with public.class_state lookup below.
-  }
-
-  if (!resolvedStudentId) return false;
-
-  try {
-    const { data: stateRow } = await adminClient
-      .from('class_state')
-      .select('data')
-      .eq('id', 'class10t4')
-      .maybeSingle<{ data?: { students?: unknown[] } | null }>();
-
-    const students = Array.isArray(stateRow?.data?.students) ? stateRow.data.students : [];
-    const match = students.find(
-      (s): s is Record<string, unknown> =>
-        Boolean(
-          s && typeof s === 'object' && (s as Record<string, unknown>).id === resolvedStudentId,
-        ),
-    );
-    if (match) {
-      const posStr = typeof match.position === 'string' ? match.position.trim() : '';
-      const posArr = Array.isArray(match.positions)
-        ? match.positions.filter((p) => typeof p === 'string' && p.trim())
-        : [];
-      const permsArr = Array.isArray(match.customPermissions)
-        ? match.customPermissions.filter((p) => typeof p === 'string' && p.trim())
-        : [];
-      if (posStr || posArr.length > 0 || permsArr.length > 0) {
-        return true;
-      }
-    }
-  } catch {
-    // Fail closed if class_state cannot be read.
-  }
-
-  return false;
 }
 
 Deno.serve(async (req: Request) => {
@@ -614,6 +552,9 @@ Deno.serve(async (req: Request) => {
       endpoint: 'drive-proxy',
       eventType: `blocked_${headerThreat.category}`,
       reason: `Shield v3 (${headerThreat.category}) on drive-proxy: ${headerThreat.reasons.join(', ')}`,
+      durationMs: 15 * 60 * 1000,
+      skipHeaderDeviceFpBan: true,
+      ipCapTemporary: true,
       detail: {
         incidentId,
         category: headerThreat.category,
@@ -672,8 +613,9 @@ Deno.serve(async (req: Request) => {
   const callerUser = userData.user;
   const userBanKey = `user:${callerUser.id}`;
 
-  // 3. Enforce active 4D ban (`ip` + `device` + `fp` + `user`), `profiles.status`, & Global Lockdown
-  const [userBan, callerProfRes, globalLockdown] = await Promise.all([
+  // 3. Enforce active bans (`user:<uid>` even for GVCN; `ip`/`device`/`fp` for non-GVCN), `profiles.status`, & Global Lockdown
+  const [explicitUserBan, userBan, callerProfRes, globalLockdown] = await Promise.all([
+    checkActiveBan(privateClient, [userBanKey]),
     checkActiveBan(privateClient, [...identity.banKeys, userBanKey]),
     adminClient
       .from('profiles')
@@ -685,20 +627,23 @@ Deno.serve(async (req: Request) => {
 
   const callerProfile = callerProfRes.data;
   const isVerifiedTeacher =
-    callerProfile?.role === 'teacher' && callerProfile?.status === 'approved';
+    callerProfile?.role === 'teacher' &&
+    callerProfile?.status === 'approved' &&
+    !explicitUserBan.banned;
 
-  if (userBan.banned && !isVerifiedTeacher) {
+  if (explicitUserBan.banned || (userBan.banned && !isVerifiedTeacher)) {
+    const activeBan = explicitUserBan.banned ? explicitUserBan : userBan;
     await applyTarpitDelay(1_400);
     return jsonCorsResponse(req, 403, {
       ok: false,
       error: 'banned',
       category:
-        userBan.banKey.startsWith('device:') || userBan.banKey.startsWith('fp:')
+        activeBan.banKey.startsWith('device:') || activeBan.banKey.startsWith('fp:')
           ? 'device_quarantine'
           : 'intrusion_ban',
-      permanent: userBan.permanent,
-      bannedUntilMs: userBan.bannedUntilMs,
-      message: 'Tài khoản hoặc thiết bị đang bị khóa bảo vệ.',
+      permanent: activeBan.permanent,
+      bannedUntilMs: activeBan.bannedUntilMs,
+      message: 'Tài khoản hoặc địa chỉ truy cập đang bị khóa bảo vệ.',
     });
   }
 
@@ -715,6 +660,14 @@ Deno.serve(async (req: Request) => {
       ok: false,
       error: 'account_blocked',
       message: 'Tài khoản đã bị khóa do vi phạm bảo mật.',
+    });
+  }
+
+  if (callerProfile?.status !== 'approved') {
+    return jsonCorsResponse(req, 403, {
+      ok: false,
+      error: 'account_pending',
+      message: 'Tài khoản đang chờ GVCN duyệt vào lớp trước khi sử dụng kho Google Drive.',
     });
   }
 
@@ -824,6 +777,8 @@ Deno.serve(async (req: Request) => {
           endpoint: 'drive-proxy',
           eventType: 'malicious_file_disguise',
           reason: `Disguised malicious upload (${magicCheck.reason ?? 'unknown'}): ${safeName}`,
+          skipHeaderDeviceFpBan: true,
+          ipCapTemporary: true,
           detail: { incidentId, fileName: safeName, mimeType, magicReason: magicCheck.reason },
         });
         return jsonCorsResponse(req, 403, {
@@ -951,25 +906,23 @@ Deno.serve(async (req: Request) => {
       : null;
 
     const isTeacher = callerProfile?.role === 'teacher';
-    const isOfficerOrEditor = await isCallerTimetableManager(
-      adminClient,
-      privateClient,
-      callerUser.id,
-      callerProfile,
-    );
+    // Least-privilege alignment with SQL RLS: only GVCN (`teacher`), explicit `editor` role,
+    // or the original `uploader_uid` may delete a photo (regular class officers cannot delete
+    // arbitrary classmates' photos).
+    const isExplicitEditor =
+      callerProfile?.role === 'editor' && callerProfile?.status === 'approved';
     const isTimetableRow =
       matchedRows.some((r) => isTimetablePhotoMeta(r.caption, r.category)) ||
       (ownerRow?.category ? isTimetablePhotoMeta(null, ownerRow.category) : false) ||
       isTimetablePhotoMeta(null, rawCategory);
-    const isOwner =
-      matchedRows.some((r) => Boolean(r.uploader_uid && r.uploader_uid === callerUser.id)) ||
-      Boolean(ownerRow?.uploader_uid && ownerRow.uploader_uid === callerUser.id);
-    const hasKnownOtherOwner =
-      matchedRows.some((r) => Boolean(r.uploader_uid && r.uploader_uid !== callerUser.id)) ||
-      Boolean(ownerRow?.uploader_uid && ownerRow.uploader_uid !== callerUser.id);
-    const hasAnyRecord = matchedRows.length > 0 || Boolean(ownerRow);
-
-    const allowedDelete = isTeacher || isOfficerOrEditor || isOwner;
+    const ownership = resolveDriveDeleteOwnership({
+      callerUserId: callerUser.id,
+      isTeacher,
+      isOfficerOrEditor: isExplicitEditor,
+      ownerRowUid: ownerRow?.uploader_uid,
+      matchedRowUids: matchedRows.map((r) => r.uploader_uid),
+    });
+    const { allowedDelete, hasKnownOtherOwner, hasAnyRecord } = ownership;
 
     if (!allowedDelete) {
       // NEVER ban a legitimate user when row wasn't found / already deleted, is a legacy unowned row,
@@ -1019,7 +972,7 @@ Deno.serve(async (req: Request) => {
           driveDeleted: false,
           dbDeleted: false,
           error: 'delete_not_permitted',
-          message: 'Ảnh cũ chưa gắn chủ sở hữu chỉ có GVCN hoặc Ban cán sự lớp mới có quyền xoá.',
+          message: 'Ảnh cũ chưa gắn chủ sở hữu chỉ có GVCN hoặc quản trị thư viện mới có quyền xoá.',
         });
       }
 
@@ -1044,7 +997,7 @@ Deno.serve(async (req: Request) => {
           dbDeleted: false,
           error: 'delete_not_permitted',
           message:
-            'Bạn chỉ có thể xoá ảnh Thời khóa biểu do chính mình đăng (hoặc nhờ Ban cán sự / GVCN). Để cập nhật TKB mới, bạn có thể bấm Đổi ảnh TKB để đăng trực tiếp.',
+            'Bạn chỉ có thể xoá ảnh Thời khóa biểu do chính mình đăng (hoặc nhờ GVCN / quản trị thư viện). Để cập nhật TKB mới, bạn có thể bấm Đổi ảnh TKB để đăng trực tiếp.',
         });
       }
 
@@ -1061,6 +1014,8 @@ Deno.serve(async (req: Request) => {
         endpoint: 'drive-proxy',
         eventType: 'unauthorized_drive_delete',
         reason: 'IDOR attempt: unauthorized delete of Drive file owned by another class member',
+        skipHeaderDeviceFpBan: true,
+        ipCapTemporary: true,
         detail: {
           incidentId,
           driveFileId: candidateId || null,
@@ -1117,7 +1072,7 @@ Deno.serve(async (req: Request) => {
 
     const serverActorRole = isTeacher
       ? 'teacher'
-      : isOfficerOrEditor
+      : isExplicitEditor
         ? 'editor'
         : callerProfile?.role === 'subject_teacher'
           ? 'subject_teacher'
@@ -1267,6 +1222,21 @@ Deno.serve(async (req: Request) => {
             privateClient,
             uploadedFileId,
           );
+          await recordSecurityEvent(privateClient, {
+            severity: 'info',
+            eventType: 'timetable_photo_replaced',
+            endpoint: 'drive-proxy',
+            ipHash,
+            userId: callerUser.id,
+            detail: {
+              callerRole: callerProfile?.role ?? null,
+              newDriveFileId: uploadedFileId,
+              fileName: uploadContext.safeName,
+              replacedCount: cleaned.replacedCount,
+              replacedFileIds: cleaned.replacedFileIds,
+              replacedSnapshots: cleaned.replacedSnapshots,
+            },
+          });
           return jsonCorsResponse(req, 200, {
             ...parsed,
             ok: true,

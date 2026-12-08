@@ -68,7 +68,7 @@ type OnboardingTab = 'create' | 'link';
 type GenderChoice = 'male' | 'female';
 type IdAvailability = 'idle' | 'checking' | 'available' | 'taken' | 'invalid';
 
-const MIN_AUTH_PASSWORD_LENGTH = 6;
+const MIN_AUTH_PASSWORD_LENGTH = 8;
 const RESEND_COOLDOWN_SECONDS = 60;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const DESKTOP_SPLIT_BREAKPOINT = 960;
@@ -120,7 +120,7 @@ function evaluateAuthPasswordStrength(password: string): StrengthInfo {
     };
   }
   let score = 0;
-  if (trimmed.length >= 8) score += 1;
+  if (trimmed.length >= 10) score += 1;
   if (/[0-9]/.test(trimmed) && /[a-zA-Z]/.test(trimmed)) score += 1;
   if (/[^a-zA-Z0-9]/.test(trimmed) || (/[A-Z]/.test(trimmed) && /[a-z]/.test(trimmed))) {
     score += 1;
@@ -903,7 +903,7 @@ function PasswordRecoveryView() {
                   setNewPassword(v);
                   setLocalError(null);
                 }}
-                placeholder="Nhập ít nhất 6 ký tự"
+                placeholder="Nhập ít nhất 8 ký tự"
                 icon="lock-closed-outline"
                 secure
                 showPassword={showNew}
@@ -1533,7 +1533,7 @@ function OAuthOnboardingView({ user }: { user: PendingOAuthUser }) {
                         label="Mật khẩu Gmail"
                         value={optionalPassword}
                         onChangeText={setOptionalPassword}
-                        placeholder="Tối thiểu 6 ký tự"
+                        placeholder="Tối thiểu 8 ký tự"
                         icon="lock-closed-outline"
                         secure
                         showPassword={showOptPw}
@@ -2647,7 +2647,7 @@ function MainAuthPortal() {
                     setRegPassword(v);
                     setLocalError(null);
                   }}
-                  placeholder="Tối thiểu 6 ký tự"
+                  placeholder="Tối thiểu 8 ký tự"
                   icon="lock-closed-outline"
                   secure
                   showPassword={showRegPw}

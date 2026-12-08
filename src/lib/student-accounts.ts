@@ -81,7 +81,7 @@ export {
 };
 
 const TEACHER_ACCOUNTS_STORAGE_KEY = TEACHER_ACCOUNTS_KEY;
-export const MIN_STUDENT_PASSWORD_LENGTH = 4;
+export const MIN_STUDENT_PASSWORD_LENGTH = 8;
 
 export type StudentAccountRecord = {
   studentId: string;
@@ -194,8 +194,8 @@ export function evaluatePasswordStrength(password: string): PasswordStrength {
     };
   }
   let points = 0;
-  if (trimmed.length >= 6) points += 1;
-  if (trimmed.length >= 8) points += 1;
+  if (trimmed.length >= 10) points += 1;
+  if (trimmed.length >= 12) points += 1;
   if (/[0-9]/.test(trimmed) && /[a-zA-Z]/.test(trimmed)) points += 1;
   if (/[^a-zA-Z0-9]/.test(trimmed)) points += 1;
 

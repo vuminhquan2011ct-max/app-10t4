@@ -100,7 +100,7 @@ export function translateSupabaseAuthError(raw: string): string {
     lower.includes('weak_password') ||
     lower.includes('password is too short')
   ) {
-    return 'Mật khẩu cần có tối thiểu 6 ký tự.';
+    return 'Mật khẩu cần có tối thiểu 8 ký tự.';
   }
 
   if (lower.includes('new password should be different') || lower.includes('same_password')) {

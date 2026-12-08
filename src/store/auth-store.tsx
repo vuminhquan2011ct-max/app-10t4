@@ -121,7 +121,7 @@ import {
   resetAllAccountsRemote,
 } from './remote';
 
-const MIN_EMAIL_PASSWORD_LENGTH = 6;
+const MIN_EMAIL_PASSWORD_LENGTH = 8;
 
 export type AccountRole = 'student' | 'subject_teacher' | 'teacher';
 

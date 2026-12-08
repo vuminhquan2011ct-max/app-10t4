@@ -125,7 +125,22 @@ Deno.serve(async (req: Request) => {
     ? [...identity.banKeys, `user:${callerUserId}`]
     : identity.banKeys;
 
-  // 1. Reject actively banned IP / Device / Fingerprint / User immediately
+  // 1. Always enforce explicit `user:<uid>` ban (even for GVCN accounts); enforce IP/device/lockdown for non-GVCN
+  if (callerUserId) {
+    const explicitUserBan = await checkActiveBan(privateClient, [`user:${callerUserId}`]);
+    if (explicitUserBan.banned) {
+      await applyTarpitDelay(1_600);
+      return jsonCorsResponse(req, 403, {
+        ok: false,
+        error: 'banned',
+        category: 'intrusion_ban',
+        permanent: explicitUserBan.permanent,
+        bannedUntilMs: explicitUserBan.bannedUntilMs,
+        message: 'Tài khoản này đang bị khóa do vi phạm bảo mật.',
+      });
+    }
+  }
+
   if (!callerIsTeacher) {
     const [activeBan, lockdown] = await Promise.all([
       checkActiveBan(privateClient, allBanKeys),
@@ -181,6 +196,9 @@ Deno.serve(async (req: Request) => {
         endpoint: 'pro-vault-verify',
         eventType: 'pro_vault_burst_autoban',
         reason: 'Automated brute-force burst on pro-vault-verify (>= 40 req/min)',
+        durationMs: 15 * 60 * 1000,
+        skipHeaderDeviceFpBan: true,
+        ipCapTemporary: true,
         detail: { incidentId, count: rl.count },
       });
       await applyTarpitDelay(2_000);
@@ -217,6 +235,9 @@ Deno.serve(async (req: Request) => {
       endpoint: 'pro-vault-verify',
       eventType: `blocked_${threat.category}`,
       reason: `Shield v3 (${threat.category}) on pro-vault: ${threat.reasons.join(', ')}`,
+      durationMs: 15 * 60 * 1000,
+      skipHeaderDeviceFpBan: true,
+      ipCapTemporary: true,
       detail: {
         incidentId,
         category: threat.category,
@@ -390,6 +411,9 @@ Deno.serve(async (req: Request) => {
       endpoint: 'pro-vault-verify',
       eventType: 'pro_vault_ip_autobanned',
       reason: `pro_vault_bruteforce (${effectiveCumulative} failed attempts)`,
+      durationMs: 30 * 60 * 1000,
+      skipHeaderDeviceFpBan: true,
+      ipCapTemporary: true,
       detail: { incidentId, mode, effectiveCumulative },
     });
     const untilMs = q.bannedUntilMs ?? nowMs + 24 * 60 * 60 * 1000;

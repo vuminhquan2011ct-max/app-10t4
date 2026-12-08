@@ -73,10 +73,41 @@ type StoredLeaderLease = {
   hidden: boolean;
 };
 
-const SUPABASE_CHANNEL_NAME = 'class10t4-live-v1';
+export const SUPABASE_CHANNEL_NAME = 'class10t4-live-v1';
+export const SUPABASE_ADMIN_CHANNEL_NAME = 'class10t4-admin-v1';
 const SUPABASE_EVENT_NAME = 'live';
 const TAB_CHANNEL_NAME = 'class10t4-tab-sync';
 const LEADER_LEASE_KEY = 'class10t4:tab-leader:v1';
+
+const PRIVILEGED_LIVE_EVENT_TYPES = new Set<string>(['security-lockdown', 'accounts-reset']);
+
+/** Returns true for admin-only broadcast events (`security-lockdown`, `accounts-reset`). */
+export function isPrivilegedLiveEventType(eventType: string): boolean {
+  return PRIVILEGED_LIVE_EVENT_TYPES.has(eventType);
+}
+
+/** Routes admin-only events to the GVCN-write-restricted private topic (`class10t4-admin-v1`). */
+export function getRealtimeTopicForEvent(eventType: string): string {
+  return isPrivilegedLiveEventType(eventType)
+    ? SUPABASE_ADMIN_CHANNEL_NAME
+    : SUPABASE_CHANNEL_NAME;
+}
+
+/**
+ * Prevents spoofed Realtime Broadcasts: privileged events (`security-lockdown`,
+ * `accounts-reset`) are STRICTLY REJECTED if received on the general member channel
+ * (`class10t4-live-v1`); they are accepted ONLY from the teacher-write-only topic
+ * (`class10t4-admin-v1`, enforced by PostgreSQL `realtime.messages` RLS).
+ */
+export function isAllowedIncomingLiveEvent(topic: string, eventType: string): boolean {
+  if (topic === SUPABASE_ADMIN_CHANNEL_NAME) {
+    return isPrivilegedLiveEventType(eventType);
+  }
+  if (topic === SUPABASE_CHANNEL_NAME) {
+    return !isPrivilegedLiveEventType(eventType);
+  }
+  return false;
+}
 
 const MAX_PENDING_EVENTS = 25;
 const IDLE_TEARDOWN_MS = 12_000;
@@ -97,6 +128,8 @@ let cloudSubscriberCount = 0;
 
 let supaChannel: RealtimeChannel | null = null;
 let supaStatus: 'idle' | 'subscribing' | 'subscribed' = 'idle';
+let supaAdminChannel: RealtimeChannel | null = null;
+let supaAdminStatus: 'idle' | 'subscribing' | 'subscribed' = 'idle';
 let channelConnectSeq = 0;
 let reconnectAttempt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -486,6 +519,12 @@ function teardownSupabaseChannel(): void {
   if (existing) {
     supabase.removeChannel(existing).catch(() => {});
   }
+  const existingAdmin = supaAdminChannel;
+  supaAdminChannel = null;
+  supaAdminStatus = 'idle';
+  if (existingAdmin) {
+    supabase.removeChannel(existingAdmin).catch(() => {});
+  }
 }
 
 function scheduleIdleTeardown(): void {
@@ -515,8 +554,12 @@ function scheduleIdleTeardown(): void {
 function sendViaSupabaseChannel(event: LiveBroadcastEvent): void {
   if (!isSupabaseConfigured) return;
 
-  if (supaChannel && supaStatus === 'subscribed') {
-    supaChannel
+  const isPrivileged = isPrivilegedLiveEventType(event.type);
+  const targetChannel = isPrivileged ? supaAdminChannel : supaChannel;
+  const targetStatus = isPrivileged ? supaAdminStatus : supaStatus;
+
+  if (targetChannel && targetStatus === 'subscribed') {
+    targetChannel
       .send({
         type: 'broadcast',
         event: SUPABASE_EVENT_NAME,
@@ -537,18 +580,27 @@ function sendViaSupabaseChannel(event: LiveBroadcastEvent): void {
 }
 
 function flushPendingQueue(): void {
-  if (supaStatus !== 'subscribed' || !supaChannel || pendingQueue.length === 0) return;
-  const batch = pendingQueue.splice(0, pendingQueue.length);
-  for (const payload of batch) {
-    supaChannel
-      .send({
-        type: 'broadcast',
-        event: SUPABASE_EVENT_NAME,
-        payload,
-      })
-      .catch(() => {});
+  if (pendingQueue.length === 0) return;
+  const remaining: LiveBroadcastEvent[] = [];
+  for (const payload of pendingQueue.splice(0, pendingQueue.length)) {
+    const isPrivileged = isPrivilegedLiveEventType(payload.type);
+    const targetChannel = isPrivileged ? supaAdminChannel : supaChannel;
+    const targetStatus = isPrivileged ? supaAdminStatus : supaStatus;
+    if (targetChannel && targetStatus === 'subscribed') {
+      targetChannel
+        .send({
+          type: 'broadcast',
+          event: SUPABASE_EVENT_NAME,
+          payload,
+        })
+        .catch(() => {});
+    } else {
+      remaining.push(payload);
+    }
   }
-  if (!shouldKeepCloudRealtimeOpen()) {
+  if (remaining.length > 0) {
+    pendingQueue.push(...remaining);
+  } else if (!shouldKeepCloudRealtimeOpen()) {
     scheduleIdleTeardown();
   }
 }
@@ -749,6 +801,7 @@ function ensureSupabaseChannel(): void {
       .on('broadcast', { event: SUPABASE_EVENT_NAME }, (message: { payload?: unknown }) => {
         const payload = message?.payload;
         if (!isValidLiveEvent(payload)) return;
+        if (!isAllowedIncomingLiveEvent(SUPABASE_CHANNEL_NAME, payload.type)) return;
         if (payload.senderId === CLIENT_ID) return;
         dispatchToListeners(payload);
         // Leader relays incoming cloud broadcast to follower browser tabs at zero extra WS cost.
@@ -769,6 +822,40 @@ function ensureSupabaseChannel(): void {
           scheduleReconnect();
         }
       });
+
+    // Dedicated teacher-write-only channel (`class10t4-admin-v1`) for privileged
+    // `security-lockdown` & `accounts-reset` broadcasts (enforced by `realtime.messages` RLS).
+    if (!supaAdminChannel) {
+      supaAdminStatus = 'subscribing';
+      const adminChannel = supabase.channel(SUPABASE_ADMIN_CHANNEL_NAME, {
+        config: {
+          private: true,
+          broadcast: { self: false, ack: false },
+        },
+      });
+      supaAdminChannel = adminChannel;
+      adminChannel
+        .on('broadcast', { event: SUPABASE_EVENT_NAME }, (message: { payload?: unknown }) => {
+          const payload = message?.payload;
+          if (!isValidLiveEvent(payload)) return;
+          if (!isAllowedIncomingLiveEvent(SUPABASE_ADMIN_CHANNEL_NAME, payload.type)) return;
+          if (payload.senderId === CLIENT_ID) return;
+          dispatchToListeners(payload);
+          if (isWebBrowserWithBroadcast() && isTabLeader) {
+            postRawToTabChannel(payload);
+          }
+        })
+        .subscribe((status) => {
+          if (supaAdminChannel !== adminChannel) return;
+          if (status === 'SUBSCRIBED') {
+            supaAdminStatus = 'subscribed';
+            flushPendingQueue();
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            supaAdminChannel = null;
+            supaAdminStatus = 'idle';
+          }
+        });
+    }
   };
 
   // Sync the authenticated user's JWT into Realtime BEFORE joining a `private: true` channel

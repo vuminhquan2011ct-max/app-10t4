@@ -1826,13 +1826,14 @@ describe('Shield v3 FORTRESS (12-Layer Active Defense & Device Quarantine)', () 
       userJwt: 'jwt-stolen-123',
       endpoint: 'security-trap',
       eventType: 'trap_storage_tamper',
-      reason: '4D quarantine test',
+      reason: 'Spoof-safe quarantine test',
     });
     assert.equal(bansTable.has(identity.ipBanKey), true);
-    assert.equal(bansTable.has(identity.deviceBanKey), true);
-    assert.equal(bansTable.has(identity.fpBanKey), true);
+    assert.equal(bansTable.get(identity.ipBanKey)?.permanent, false);
+    assert.equal(bansTable.has(identity.deviceBanKey), false, 'Spoofable device header must not be auto-banned by default');
+    assert.equal(bansTable.has(identity.fpBanKey), false, 'Spoofable fp header must not be auto-banned by default');
     assert.equal(bansTable.has('user:uid-hacker-4d'), true);
-    assert.equal(devicesTable.get(identity.deviceHash)?.quarantined, true);
+    assert.equal(devicesTable.size, 0, 'Untrusted header must not auto-quarantine device rows by default');
     assert.equal(profileUpdates[0]?.patch.status, 'blocked');
     assert.equal(signOuts[0]?.scope, 'global');
     assert.equal(q.strikeCount, 1);
@@ -2390,8 +2391,16 @@ describe('Drive-First Photo Deletion & Open Timetable (drive.ts, drive-gallery.t
         { pending: false, uploaderUid: null, driveFileId: '1LegacyNoUidFileId12345', localOnly: false },
         { isTeacher: false, isOfficer: true, memberRole: 'student', authUserId: 'uid-officer-1' },
       ),
+      false,
+      'Regular student officer must NOT delete legacy/other classmates photos (least-privilege RBAC)',
+    );
+    assert.equal(
+      canDeleteDriveMediaItem(
+        { pending: false, uploaderUid: null, driveFileId: '1LegacyNoUidFileId12345', localOnly: false },
+        { isTeacher: false, isOfficer: false, memberRole: 'editor', authUserId: 'uid-editor-1' },
+      ),
       true,
-      'Ban cán sự officer must be able to moderate legacy photos',
+      'Explicit GVCN-appointed editor must be able to moderate legacy photos',
     );
     assert.equal(
       canDeleteDriveMediaItem(

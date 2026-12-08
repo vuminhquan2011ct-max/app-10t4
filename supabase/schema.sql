@@ -34,11 +34,11 @@ create table if not exists public.profiles (
   created_at timestamptz not null default now()
 );
 alter table public.profiles add column if not exists email text;
-alter table public.profiles add column if not exists status text not null default 'approved';
+alter table public.profiles add column if not exists status text not null default 'pending';
 alter table public.profiles add column if not exists can_view_private boolean not null default false;
 alter table public.profiles add column if not exists updated_at timestamptz not null default now();
 alter table public.profiles alter column role set default 'student';
-alter table public.profiles alter column status set default 'approved';
+alter table public.profiles alter column status set default 'pending';
 
 alter table public.profiles drop constraint if exists profiles_role_check;
 update public.profiles set role = 'student' where role is null or role not in ('teacher', 'editor', 'student');
@@ -130,33 +130,12 @@ $$;
 
 
 -- ---------------------------------------------------------------------
--- 6) Tự tạo hồ sơ & tự động duyệt khi đăng nhập Google lần đầu
+-- 6) Tự tạo hồ sơ chờ duyệt (`pending`) khi đăng nhập lần đầu (GV trong teacher_emails được duyệt)
+--    Lưu ý: Trigger chuẩn mới là `on_auth_user_created_profile` trong migrations;
+--    không còn tạo trigger `app_on_auth_user_created` hay tự duyệt học sinh lạ.
 -- ---------------------------------------------------------------------
-create or replace function public.app_handle_new_user() returns trigger
-language plpgsql security definer set search_path = public as $$
-declare
-  is_t boolean;
-begin
-  is_t := exists (select 1 from public.teacher_emails where lower(email) = lower(new.email));
-  insert into public.profiles (id, email, display_name, avatar_url, role, status, can_view_private)
-  values (
-    new.id,
-    new.email,
-    coalesce(new.raw_user_meta_data ->> 'full_name', new.raw_user_meta_data ->> 'name',
-             split_part(coalesce(new.email, ''), '@', 1), ''),
-    new.raw_user_meta_data ->> 'avatar_url',
-    case when is_t then 'teacher' else 'student' end,
-    'approved',
-    is_t
-  )
-  on conflict (id) do nothing;
-  return new;
-end $$;
-
 drop trigger if exists app_on_auth_user_created on auth.users;
-create trigger app_on_auth_user_created
-  after insert on auth.users
-  for each row execute function public.app_handle_new_user();
+drop function if exists public.app_handle_new_user();
 
 -- Thêm email giáo viên sau khi họ đã đăng nhập → tự nâng quyền
 create or replace function public.app_promote_teacher() returns trigger
@@ -193,10 +172,8 @@ update public.profiles p
  where p.status = 'pending' and p.role = 'teacher'
    and not exists (select 1 from public.teacher_emails t where lower(t.email) = lower(p.email));
 
--- Tự động duyệt tất cả tài khoản Google đang chờ duyệt (giữ nguyên tài khoản bị chặn)
-update public.profiles
-   set status = 'approved', updated_at = now()
- where status = 'pending';
+-- Giữ nguyên tài khoản đang chờ duyệt (`pending`) để GVCN duyệt thủ công trong `/members`
+-- (KHÔNG tự động chuyển `pending` thành `approved` khi chạy lại schema.sql!)
 
 -- Đồng bộ giáo viên theo danh sách email
 update public.profiles p
@@ -267,40 +244,8 @@ update public.class_state set data = data where id = 'class10t4';
 -- 8) Các thao tác an toàn qua máy chủ (RPC)
 -- ---------------------------------------------------------------------
 
--- Lấy (hoặc tạo & tự động duyệt) hồ sơ của chính mình
-create or replace function public.app_ensure_profile() returns json
-language plpgsql security definer set search_path = public as $$
-declare
-  p public.profiles;
-  u auth.users;
-  is_t boolean;
-begin
-  if auth.uid() is null then
-    raise exception 'Bạn chưa đăng nhập';
-  end if;
-  select * into p from public.profiles where id = auth.uid();
-  if not found then
-    select * into u from auth.users where id = auth.uid();
-    is_t := exists (select 1 from public.teacher_emails where lower(email) = lower(u.email));
-    insert into public.profiles (id, email, display_name, avatar_url, role, status, can_view_private)
-    values (
-      u.id, u.email,
-      coalesce(u.raw_user_meta_data ->> 'full_name', u.raw_user_meta_data ->> 'name',
-               split_part(coalesce(u.email, ''), '@', 1), ''),
-      u.raw_user_meta_data ->> 'avatar_url',
-      case when is_t then 'teacher' else 'student' end,
-      'approved',
-      is_t
-    )
-    returning * into p;
-  elsif p.status = 'pending' then
-    update public.profiles
-       set status = 'approved', updated_at = now()
-     where id = auth.uid()
-    returning * into p;
-  end if;
-  return row_to_json(p);
-end $$;
+-- Đã gỡ bỏ `public.app_ensure_profile()` vì cho phép người chờ duyệt tự nâng lên `approved`
+drop function if exists public.app_ensure_profile();
 
 -- Đổi tên hiển thị của chính mình (không đổi được vai trò)
 create or replace function public.app_rename_me(new_name text) returns void
@@ -517,12 +462,10 @@ revoke all on function public.app_my_student_id() from public, anon;
 revoke all on function public.app_can_view_private(text) from public, anon;
 revoke all on function public.app_can_view_notes() from public, anon;
 revoke all on function public.app_can_manage_private() from public, anon;
-revoke all on function public.app_ensure_profile() from public, anon;
 revoke all on function public.app_rename_me(text) from public, anon;
 revoke all on function public.app_admin_update_member(uuid, text, text, text, boolean, boolean) from public, anon;
 revoke all on function public.app_submit_entry(jsonb) from public, anon;
 revoke all on function public.app_like_announcement(text) from public, anon;
-revoke all on function public.app_handle_new_user() from public, anon, authenticated;
 revoke all on function public.app_promote_teacher() from public, anon, authenticated;
 revoke all on function public.app_strip_private() from public, anon, authenticated;
 revoke all on function public.app_stamp_row() from public, anon, authenticated;
@@ -534,7 +477,6 @@ grant execute on function public.app_my_student_id() to authenticated;
 grant execute on function public.app_can_view_private(text) to authenticated;
 grant execute on function public.app_can_view_notes() to authenticated;
 grant execute on function public.app_can_manage_private() to authenticated;
-grant execute on function public.app_ensure_profile() to authenticated;
 grant execute on function public.app_rename_me(text) to authenticated;
 grant execute on function public.app_admin_update_member(uuid, text, text, text, boolean, boolean) to authenticated;
 grant execute on function public.app_submit_entry(jsonb) to authenticated;
@@ -1015,15 +957,25 @@ alter table public.class_photos enable row level security;
 drop policy if exists "class_photos public read" on public.class_photos;
 drop policy if exists "class_photos public insert" on public.class_photos;
 drop policy if exists "class_photos public delete" on public.class_photos;
+drop policy if exists "class_photos member read" on public.class_photos;
+drop policy if exists "class_photos member insert" on public.class_photos;
+drop policy if exists "class_photos owner or teacher delete" on public.class_photos;
 
-create policy "class_photos public read" on public.class_photos
-  for select to anon, authenticated using (true);
-create policy "class_photos public insert" on public.class_photos
-  for insert to anon, authenticated with check (true);
-create policy "class_photos public delete" on public.class_photos
-  for delete to anon, authenticated using (true);
+revoke all on table public.class_photos from public, anon;
+grant select, insert, delete on table public.class_photos to authenticated;
 
-grant select, insert, delete on public.class_photos to anon, authenticated;
+create policy "class_photos member read" on public.class_photos
+  for select to authenticated using (public.app_is_member());
+create policy "class_photos member insert" on public.class_photos
+  for insert to authenticated
+  with check (public.app_is_member() and uploader_uid = auth.uid());
+create policy "class_photos owner or teacher delete" on public.class_photos
+  for delete to authenticated
+  using (
+    public.app_is_teacher()
+    or (public.app_is_member() and public.app_can_edit())
+    or (public.app_is_member() and uploader_uid = auth.uid())
+  );
 
 create index if not exists class_photos_created_at_idx
   on public.class_photos (created_at desc);
